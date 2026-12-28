@@ -266,6 +266,9 @@ fn compose_shortcut(controller: &mut WindowController, shortcut: ComposeShortcut
 pub(crate) fn run_window_shortcuts(controller: &mut WindowController, ctx: &egui::Context) {
     for (peer_id, chord) in controller.shell_extras_mut().saved_windows.take_pressed() {
         let commands = controller.active_shortcut_manager().commands_for(&chord);
+        for command in commands.iter().copied().filter(is_for_the_player) {
+            execute_workspace_command(controller, command, ctx, 0);
+        }
         let shortcut = commands.into_iter().find_map(|command| match command {
             ShortcutCommand::JustSendMessage => Some(ComposeShortcut::Send),
             ShortcutCommand::SendSilentMessage => Some(ComposeShortcut::SendSilent),
@@ -284,6 +287,19 @@ pub(crate) fn run_window_shortcuts(controller: &mut WindowController, ctx: &egui
             ctx.request_repaint();
         }
     }
+}
+
+/// The player is one for all windows, and so are its keys.
+fn is_for_the_player(command: &ShortcutCommand) -> bool {
+    matches!(
+        command,
+        ShortcutCommand::MediaPlay
+            | ShortcutCommand::MediaPause
+            | ShortcutCommand::MediaPlayPause
+            | ShortcutCommand::MediaStop
+            | ShortcutCommand::MediaPrevious
+            | ShortcutCommand::MediaNext
+    )
 }
 
 /// Executes a single workspace [`ShortcutCommand`] against `controller`, returning `true` if handled.
@@ -614,28 +630,22 @@ pub fn execute_workspace_command(
             shown
         }
         ShortcutCommand::MediaPlay => controller
-            .main_widget_mut()
-            .audio_player_bar_mut()
+            .player_bar_mut()
             .apply_smtc_command(SmtcCommand::Play),
         ShortcutCommand::MediaPause => controller
-            .main_widget_mut()
-            .audio_player_bar_mut()
+            .player_bar_mut()
             .apply_smtc_command(SmtcCommand::Pause),
         ShortcutCommand::MediaPlayPause => controller
-            .main_widget_mut()
-            .audio_player_bar_mut()
+            .player_bar_mut()
             .apply_smtc_command(SmtcCommand::PlayPause),
         ShortcutCommand::MediaStop => controller
-            .main_widget_mut()
-            .audio_player_bar_mut()
+            .player_bar_mut()
             .apply_smtc_command(SmtcCommand::Stop),
         ShortcutCommand::MediaPrevious => controller
-            .main_widget_mut()
-            .audio_player_bar_mut()
+            .player_bar_mut()
             .apply_smtc_command(SmtcCommand::Previous),
         ShortcutCommand::MediaNext => controller
-            .main_widget_mut()
-            .audio_player_bar_mut()
+            .player_bar_mut()
             .apply_smtc_command(SmtcCommand::Next),
         _ => false,
     }

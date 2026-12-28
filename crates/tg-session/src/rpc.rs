@@ -380,6 +380,16 @@ impl RpcClient for MtprotoRpc {
         self.inner.client.set_main_dc_id(dc_id);
     }
 
+    fn server_time_shift(&self) -> i64 {
+        self.inner.client.clock().time_shift_secs()
+    }
+
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        let keys = self.inner.client.export_persistent_keys();
+        let key = keys.iter().find(|(dc, _)| *dc == dc_id);
+        key.map(|(_, key)| i64::from_le_bytes(key.key_id()))
+    }
+
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {
         if let Ok(handle) = Handle::try_current() {
             self.ensure_updates_bridge(&handle);

@@ -314,11 +314,13 @@ pub(super) fn wait_submit(live: &mut LiveSession) -> FinishedSubmit {
 }
 
 fn shown(live: &LiveSession) -> Vec<(MsgId, bool)> {
-    live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 50)
-        .messages
-        .iter()
-        .map(|m| (m.id, m.extra.send_failed))
-        .collect()
+    crate::window_waits::in_background(|| {
+        live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 50)
+    })
+    .messages
+    .iter()
+    .map(|m| (m.id, m.extra.send_failed))
+    .collect()
 }
 
 #[test]
@@ -363,7 +365,9 @@ fn everything_sent_in_a_chat_shows_at_once_and_arrives_in_the_order_of_the_click
     assert!(matches!(&pending[3].media, Some(HistoryMedia::Poll(p)) if p.options.len() == 2));
     assert!(matches!(pending[5].media, Some(HistoryMedia::Location(_))));
     // They are part of the chat, in the same order, with what they send.
-    let slice = live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 50);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 50)
+    });
     let waiting: Vec<_> = slice.messages.iter().filter(|m| m.id.is_local()).collect();
     let ids: Vec<MsgId> = waiting.iter().map(|m| m.id).collect();
     assert_eq!(ids, pending.iter().map(|m| m.id).collect::<Vec<_>>());

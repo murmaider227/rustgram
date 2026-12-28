@@ -323,6 +323,49 @@ impl AppCallsHost {
         }
     }
 
+    /// Whether there is a call, from the first ring on (`Calls::Instance::currentCallValue`,
+    /// `currentGroupCallValue`). One that ended can still show its last page.
+    #[must_use]
+    pub fn is_in_call(&self) -> bool {
+        use tg_calls::CallState;
+        let is_over = |state| {
+            matches!(
+                state,
+                CallState::Ended | CallState::EndedByOtherDevice | CallState::Failed
+            )
+        };
+        let call = self.backend.active_call();
+        call.is_some_and(|call| !is_over(call.state)) || self.backend.active_group_call().is_some()
+    }
+
+    /// Follows a call of an account that is not on screen: nobody draws it, and it goes on and ends.
+    pub fn follow_unseen_call(&mut self) {
+        if self.backend.active_call().is_some() || self.backend.active_group_call().is_some() {
+            let now_ms = self.elapsed_ms();
+            self.advance(now_ms);
+        }
+    }
+
+    fn advance(&mut self, now_ms: u64) {
+        self.backend.tick(now_ms);
+        for ev in self.backend.drain_sound_events() {
+            match ev {
+                BackendSoundEvent::StartWaitingTrack { outgoing } => {
+                    self.ringtone.start_waiting_loop(outgoing, now_ms);
+                }
+                BackendSoundEvent::StopWaitingTrack => {
+                    self.ringtone.stop_waiting_loop();
+                }
+                BackendSoundEvent::CallSound(sound) => {
+                    self.ringtone.play_call_sound(sound);
+                }
+                BackendSoundEvent::GroupCallSound(sound) => {
+                    self.ringtone.play_group_sound(sound);
+                }
+            }
+        }
+    }
+
     /// Closes the Recent Calls dialog.
     pub fn close_recent_calls(&mut self) {
         self.recent_calls_box.open = false;
@@ -367,23 +410,7 @@ impl AppCallsHost {
             self.handle_demo_shortcuts(&ctx, now_ms);
         }
 
-        self.backend.tick(now_ms);
-        for ev in self.backend.drain_sound_events() {
-            match ev {
-                BackendSoundEvent::StartWaitingTrack { outgoing } => {
-                    self.ringtone.start_waiting_loop(outgoing, now_ms);
-                }
-                BackendSoundEvent::StopWaitingTrack => {
-                    self.ringtone.stop_waiting_loop();
-                }
-                BackendSoundEvent::CallSound(sound) => {
-                    self.ringtone.play_call_sound(sound);
-                }
-                BackendSoundEvent::GroupCallSound(sound) => {
-                    self.ringtone.play_group_sound(sound);
-                }
-            }
-        }
+        self.advance(now_ms);
 
         self.settle(now_ms);
         for toast in self.backend.drain_toasts() {

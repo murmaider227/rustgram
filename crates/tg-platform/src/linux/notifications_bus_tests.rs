@@ -16,9 +16,22 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
-    Notify { replaces: u32, title: String },
+    Notify {
+        replaces: u32,
+        title: String,
+    },
+    /// The buttons and the picture of a notification without a text of its own.
+    Bare {
+        replaces: u32,
+        text: String,
+        actions: Vec<String>,
+        has_picture: bool,
+    },
     Close(u32),
 }
+
+/// What a notification tells while the program is locked.
+const HIDDEN: &str = "a new message";
 
 struct Server {
     calls: Sender<Call>,
@@ -43,14 +56,23 @@ impl Server {
         replaces_id: u32,
         _icon: String,
         summary: String,
-        _body: String,
-        _actions: Vec<String>,
-        _hints: HashMap<String, OwnedValue>,
+        body: String,
+        actions: Vec<String>,
+        hints: HashMap<String, OwnedValue>,
         _timeout: i32,
     ) -> u32 {
-        let _ = self.calls.send(Call::Notify {
-            replaces: replaces_id,
-            title: summary,
+        let _ = self.calls.send(if body == HIDDEN {
+            Call::Bare {
+                replaces: replaces_id,
+                text: format!("{summary}: {body}"),
+                actions,
+                has_picture: hints.contains_key("image-path"),
+            }
+        } else {
+            Call::Notify {
+                replaces: replaces_id,
+                title: summary,
+            }
         });
         if replaces_id != 0 {
             return replaces_id;
@@ -128,4 +150,27 @@ fn notifications_are_shown_replaced_answered_and_closed() {
     toasts.clear(|id| id.msg_id == 10);
     assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Close(1));
     assert_eq!(toasts.active_count(), 1);
+
+    // The program is locked: what is on the screen tells nothing any more, and stays there once.
+    let manager = crate::notifications::ToastManager::from(toasts);
+    let mut with_picture = message(11, "second");
+    with_picture.image_path = Some("/tmp/face.png".into());
+    manager.show(&with_picture).unwrap();
+    assert_eq!(calls.recv_timeout(WAIT).unwrap(), notify(2, "second"));
+    manager.hide_text("Rustgram", HIDDEN);
+    let bare = Call::Bare {
+        replaces: 2,
+        text: format!("Rustgram: {HIDDEN}"),
+        actions: vec![ACTION_OPEN.to_owned(), String::new()],
+        has_picture: false,
+    };
+    assert_eq!(calls.recv_timeout(WAIT).unwrap(), bare);
+    assert_eq!(manager.active_count(), 1);
+    manager.clear_all();
+    assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Close(2));
+    manager.hide_text("Rustgram", HIDDEN);
+    // It may be closed twice when the answer to `Notify` was still on its way, and nothing opens.
+    while let Ok(call) = calls.recv_timeout(Duration::from_millis(100)) {
+        assert_eq!(call, Call::Close(2));
+    }
 }

@@ -2578,6 +2578,18 @@ impl HistoryBackend for MockHistoryStore {
         Ok(())
     }
 
+    fn schedule_message_views_increment(&mut self, peer_id: PeerId, msg_ids: &[MsgId]) {
+        self.ext.counted_views.push((peer_id, msg_ids.to_vec()));
+    }
+
+    fn remove_incremented_views(&mut self, peer_id: PeerId) {
+        self.ext.counted_views.push((peer_id, Vec::new()));
+    }
+
+    fn may_send_previews(&self, peer_id: PeerId) -> bool {
+        !self.ext.no_previews.contains(&peer_id)
+    }
+
     fn file_send_rights(&self, peer_id: PeerId, thread: Option<ThreadKey>) -> FileSendRights {
         let closed = matches!(thread, Some(ThreadKey::Topic { topic_root_id, .. })
             if self.forum_topics(peer_id).iter().any(|t| t.root_id == topic_root_id && t.is_closed));

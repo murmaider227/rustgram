@@ -725,7 +725,7 @@ impl LiveSession {
             let page = Box::new(crate::web_page_view::link_page(&page));
             return answer(LinkPreviewAnswer::Page(page));
         }
-        let left = i64::from(page.pending_till) - now_unix_i64();
+        let left = i64::from(page.pending_till) - self.server_unix_now();
         KnownLinkPage {
             answer: u32::try_from(left)
                 .ok()
@@ -733,6 +733,12 @@ impl LiveSession {
                 .map(|ask_in| LinkPreviewAnswer::BeingMade { ask_in }),
             is_being_made: true,
         }
+    }
+
+    /// The time of the server (`base::unixtime::now`): the clock of the computer may be wrong, and
+    /// times of the server are compared with it.
+    pub(crate) fn server_unix_now(&self) -> i64 {
+        now_unix_i64() + self.runtime().rpc().server_time_shift()
     }
 
     /// Every "there is no preview" is from long ago.
@@ -783,7 +789,7 @@ impl LiveSession {
                         _ => return nothing(),
                     };
                     let id = WebPageId::from_tl(id);
-                    let now = now_unix_i64();
+                    let now = self.server_unix_now();
                     let is_late = |page: &tg_data::WebPageData| {
                         page.is_pending() && i64::from(page.pending_till) <= now
                     };
@@ -882,8 +888,8 @@ impl LiveSession {
             .as_ref()
             .filter(|_| !request.no_webpage)
             .map(|lp| tl_types::InputMediaWebPage {
-                force_large_media: lp.large_media,
-                force_small_media: !lp.large_media,
+                force_large_media: lp.size_to_send() == Some(true),
+                force_small_media: lp.size_to_send() == Some(false),
                 optional: true,
                 url: lp.url.clone(),
             });

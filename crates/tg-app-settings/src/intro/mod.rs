@@ -41,7 +41,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use egui::{Align, Frame, Layout, Margin, Pos2, RichText, Ui, Vec2};
 use tg_api::error::{ApiError, LoginErrorKind};
 use tg_api::invoker::{InvokeResult, Invoker};
-use tg_api::login::{CallStatus, LoginStateMachine, LoginStep};
+use tg_api::login::{
+    CallStatus, LoginStateMachine, LoginStep, NewCloudPassword, PasswordCheckMode,
+};
 use tg_api::rpc::{DcId, InvocationError, RpcClient, RpcError};
 use tg_api::types::ApiCredentials;
 use tg_data::TimeId;
@@ -488,12 +490,6 @@ pub fn localized_login_error(kind: &LoginErrorKind) -> String {
     }
 }
 
-/// Passkey login outcome tracked alongside `LoginStateMachine`.
-enum PasskeyAuthState {
-    Authorized(Box<tl_types::User>),
-    PasswordCheck(Box<tg_api::login::CloudPasswordState>),
-}
-
 /// Stateful intro flow widget (`Intro::Widget`) backed by `tg_api::LoginStateMachine`.
 pub struct IntroWidget {
     runtime: tokio::runtime::Runtime,
@@ -514,7 +510,10 @@ pub struct IntroWidget {
     passkey_cable_generation: Arc<std::sync::atomic::AtomicU64>,
     passkey_window_hwnd: usize,
     passkey_login_cache: Option<(tg_platform::webauthn::LoginData, Instant, DcId)>,
-    passkey_auth: Option<PasskeyAuthState>,
+    /// Who logged in with a passkey alone.
+    passkey_user: Option<Box<tl_types::User>>,
+    /// The password was asked for after a passkey.
+    after_passkey: bool,
     /// Mirror of `LoginStateMachine`'s previous step kinds so QR <-> Phone toggling
     /// pops instead of growing the stack unboundedly.
     stack_kinds: Vec<IntroStep>,
@@ -542,6 +541,7 @@ pub struct IntroWidget {
     nearest_dc_fetched: bool,
     nearest_dc_rx: Option<std::sync::mpsc::Receiver<InvokeResult<tl_types::NearestDc>>>,
     language_link: language_link::LanguageLinkTasks,
+    password_news: Option<String>,
     work: login_work::LoginQueue,
 }
 
@@ -641,7 +641,8 @@ impl IntroWidget {
             passkey_cable_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             passkey_window_hwnd: 0,
             passkey_login_cache: None,
-            passkey_auth: None,
+            passkey_user: None,
+            after_passkey: false,
             stack_kinds: Vec::new(),
             slide_animation: None,
             cover_transition: None,
@@ -658,6 +659,7 @@ impl IntroWidget {
             nearest_dc_fetched: false,
             nearest_dc_rx: None,
             language_link: language_link::LanguageLinkTasks::default(),
+            password_news: None,
             work: login_work::LoginQueue::default(),
         }
     }
@@ -1036,8 +1038,9 @@ impl IntroWidget {
     /// Returns the authorized user produced by passkey login (including post-passkey 2FA), if any.
     #[must_use]
     pub fn passkey_authorized_user(&self) -> Option<&tl_types::User> {
-        match &self.passkey_auth {
-            Some(PasskeyAuthState::Authorized(user)) => Some(user.as_ref()),
+        match self.login.step() {
+            _ if self.passkey_user.is_some() => self.passkey_user.as_deref(),
+            LoginStep::Authorized { user, .. } if self.after_passkey => Some(user),
             _ => None,
         }
     }
@@ -1045,7 +1048,7 @@ impl IntroWidget {
     /// Returns `true` when passkey login completed with `SESSION_PASSWORD_NEEDED` and is awaiting 2FA.
     #[must_use]
     pub fn is_passkey_password_check(&self) -> bool {
-        matches!(self.passkey_auth, Some(PasskeyAuthState::PasswordCheck(_)))
+        self.after_passkey && self.current_step() == IntroStep::Password
     }
 
     /// Executes passkey sign-in (`auth.initPasskeyLogin` -> WebAuthn assertion -> `auth.finishPasskeyLogin`).
@@ -1096,12 +1099,14 @@ impl IntroWidget {
         self.nearest_dc_fetched = false;
         self.cancel_passkey_hybrid_login();
         self.passkey_login_cache = None;
-        self.passkey_auth = None;
+        self.passkey_user = None;
+        self.after_passkey = false;
     }
 
     /// Pops one step from `tg-api`'s [`LoginStateMachine`] navigation stack (`Intro::Widget::goBack`).
     pub fn go_back(&mut self) -> bool {
-        if self.login.step_stack_len() == 0 {
+        // The server may have the new password already, or none: the person has to hear which.
+        if self.login.step_stack_len() == 0 || self.work.changes_password() {
             return false;
         }
         let leaving = self.current_step();
@@ -1109,9 +1114,8 @@ impl IntroWidget {
 
         self.drop_login_work(now);
 
-        // The password after a passkey lies over the step the passkey was chosen in.
-        if matches!(self.passkey_auth, Some(PasskeyAuthState::PasswordCheck(_))) {
-            self.passkey_auth = None;
+        // The new password lies over the code of the letter, as its box does in Telegram Desktop.
+        if self.login.leave_new_password() {
             self.password.reset();
             self.error.clear();
             return true;
@@ -1298,16 +1302,8 @@ impl IntroWidget {
 
     /// Submits the 2FA cloud password via `LoginStateMachine::submit_password` (`tg-crypto::srp`).
     pub fn submit_password(&mut self, password: &str, now: Instant) -> Result<(), ApiError> {
-        let request = self.password_request(password);
-        self.ask(request, now).map(drop)
-    }
-
-    fn password_request(&self, password: &str) -> LoginRequest {
-        let password = password.to_owned();
-        match &self.passkey_auth {
-            Some(PasskeyAuthState::PasswordCheck(_)) => LoginRequest::PasskeyPassword(password),
-            _ => LoginRequest::Password(password),
-        }
+        self.ask(LoginRequest::Password(password.to_owned()), now)
+            .map(drop)
     }
 
     /// Initiates 2FA password recovery email (`PasswordCheckWidget::toRecover`).
@@ -1318,15 +1314,27 @@ impl IntroWidget {
         }
     }
 
-    /// Verifies the 2FA email recovery code and immediately finalizes recovery when valid.
+    /// Verifies the 2FA email recovery code. A right one opens the page of the new password:
+    /// the old one stays until [`Self::complete_password_recovery`].
     pub fn submit_recovery_code(&mut self, code: &str, now: Instant) -> Result<(), ApiError> {
         self.ask(LoginRequest::RecoveryCode(code.to_owned()), now)
             .map(drop)
     }
 
-    /// Completes 2FA password recovery via `auth.recoverPassword`.
-    pub fn complete_password_recovery(&mut self, now: Instant) -> Result<(), ApiError> {
-        self.ask(LoginRequest::CompleteRecovery, now).map(drop)
+    /// Completes 2FA password recovery via `auth.recoverPassword`: with a new password, or
+    /// without one from now on.
+    pub fn complete_password_recovery(
+        &mut self,
+        new: Option<NewCloudPassword>,
+        now: Instant,
+    ) -> Result<(), ApiError> {
+        self.ask(LoginRequest::CompleteRecovery(new), now).map(drop)
+    }
+
+    /// What became of the password during the login, to be told in the window that opens
+    /// (`cPasswordRecovered` in `MainWidget::showAll`).
+    pub fn take_password_news(&mut self) -> Option<String> {
+        self.password_news.take()
     }
 
     /// Resets the account after forgetting the 2FA password (`Intro::Widget::resetAccount`).
@@ -1555,7 +1563,7 @@ impl IntroWidget {
         }
 
         // If `LoginStateMachine` (or passkey auth) reached `Authorized`, emit `IntroAction::SignedIn`.
-        if let Some(PasskeyAuthState::Authorized(user)) = &self.passkey_auth {
+        if let Some(user) = &self.passkey_user {
             let auth_user = tl_user_to_auth_user(user, &self.phone);
             ensure_mock_backend_signed_in(backend);
             emitted = Some(IntroAction::SignedIn(auth_user));
@@ -1570,23 +1578,6 @@ impl IntroWidget {
 
     fn render_active_step(&mut self, ui: &mut Ui, width: f32, now: Instant, palette: &Palette) {
         let ctx = ui.ctx().clone();
-        if let Some(PasskeyAuthState::PasswordCheck(password_state)) = &self.passkey_auth {
-            let password_state = password_state.clone();
-            let err = self.error.clone();
-            if let Some(PasswordStepAction::SubmitPassword(pwd)) = self.password.show(
-                ui,
-                width,
-                &password_state,
-                &tg_api::login::PasswordCheckMode::Password,
-                &err,
-                now,
-                palette,
-            ) {
-                let request = self.password_request(&pwd);
-                self.send(request, now, &ctx);
-            }
-            return;
-        }
         match self.login.step().clone() {
             LoginStep::Start { .. } => {
                 if let Some(act) = self.start.show(ui, width, palette) {
@@ -1731,8 +1722,7 @@ impl IntroWidget {
                 {
                     match act {
                         PasswordStepAction::SubmitPassword(pwd) => {
-                            let request = self.password_request(&pwd);
-                            self.send(request, now, &ctx);
+                            self.send(LoginRequest::Password(pwd), now, &ctx);
                         }
                         PasswordStepAction::RequestRecovery => {
                             self.send(LoginRequest::AskRecovery, now, &ctx);
@@ -1740,8 +1730,16 @@ impl IntroWidget {
                         PasswordStepAction::SubmitRecoveryCode(code) => {
                             self.send(LoginRequest::RecoveryCode(code), now, &ctx);
                         }
-                        PasswordStepAction::CompleteRecovery => {
-                            self.send(LoginRequest::CompleteRecovery, now, &ctx);
+                        PasswordStepAction::LeaveRecovery => {
+                            self.drop_login_work(now);
+                            self.login.leave_recovery();
+                            self.error.clear();
+                        }
+                        PasswordStepAction::LeaveNewPassword => {
+                            self.go_back();
+                        }
+                        PasswordStepAction::CompleteRecovery(new) => {
+                            self.send(LoginRequest::CompleteRecovery(new), now, &ctx);
                         }
                         PasswordStepAction::ConfirmAccountReset => {
                             self.send(LoginRequest::ResetAccount, now, &ctx);
@@ -1796,6 +1794,19 @@ impl IntroWidget {
             self.stack_kinds.truncate(target_stack_len);
         }
 
+        if !matches!(
+            self.login.step(),
+            LoginStep::PasswordCheck { .. } | LoginStep::Authorized { .. }
+        ) {
+            self.after_passkey = false;
+        }
+        if prev == IntroStep::Qr && self.current_step() != IntroStep::Qr {
+            // Another device that agrees now does not log in behind the next page.
+            self.cancel_passkey_hybrid_login();
+        }
+        // Nothing typed on a page is kept when it is left.
+        self.password.reset();
+        self.code.prepare(0, now);
         match self.login.step() {
             LoginStep::CodeInput(state) => {
                 self.code.prepare(state.code_length, now);
@@ -1803,8 +1814,10 @@ impl IntroWidget {
             LoginStep::EmailVerify { code_length, .. } => {
                 self.code.prepare(*code_length, now);
             }
-            LoginStep::PasswordCheck { .. } => {
-                self.password.reset();
+            LoginStep::PasswordCheck { mode, .. } => {
+                if matches!(mode, PasswordCheckMode::RecoveryVerified { .. }) {
+                    self.password.ask_new_password();
+                }
             }
             LoginStep::SignUp { .. } => {
                 self.signup.reset();
@@ -1945,7 +1958,7 @@ mod tests {
     };
     use crate::intro::qr::{QrMatrix, qr_replace_elements, render_tdesktop_qr_rgba};
     use crate::intro::style::{render_tgfork_icon_rgba, shake_offset_at};
-    use tg_api::login::PasswordCheckMode;
+
     use tg_tl::enums::auth::SentCodeType;
 
     #[test]
@@ -2257,6 +2270,15 @@ mod tests {
             Err(ApiError::Login(LoginErrorKind::RecoveryCodeInvalid))
         );
         rec.submit_recovery_code(TEST_2FA_RECOVERY_CODE, now)
+            .expect("the code is right");
+        // The code alone takes no password away: a new one is asked for.
+        assert_eq!(rec.current_step(), IntroStep::Password);
+        assert!(rec.fake_rpc().expect("offline").recoveries().is_empty());
+        let new = NewCloudPassword {
+            password: "a new one".to_owned(),
+            hint: "what is new?".to_owned(),
+        };
+        rec.complete_password_recovery(Some(new), now)
             .expect("recover password");
         assert!(matches!(
             rec.login_step(),

@@ -16,7 +16,7 @@ use tg_ui::entity_link::EntityLink;
 use tg_ui::theme::ThemeManager;
 
 use crate::mock_session::{MockSession, SharedSessionHandle, session_peers};
-use crate::window::chat_preview::WindowShellExtras;
+use crate::window::chat_preview::{SavedWindowsManager, WindowShellExtras};
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
 use crate::window::deep_links::{
     DeepLinkOutcome, DeepLinkOverlayRequest, dispatch_unauthenticated_deep_link, split_fragment,
@@ -39,6 +39,7 @@ use tg_app_core::stand_in::settings::{ShellSettings, WindowPosition};
 use tg_app_core::stand_in::strings::{Strings, TgLangStrings};
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{AuthUser, FilterId, MsgId, PeerId};
+use tg_app_history::history::HistoryWidget;
 use tg_app_history::history::backend::{HistoryBackend, HistoryMedia};
 use tg_app_history::history::delete_box::{DeleteConfirmAction, DeleteConfirmBoxState};
 use tg_app_history::history::sections_ui::HistorySectionKind;
@@ -202,6 +203,8 @@ pub struct WindowController {
     shell_extras: WindowShellExtras,
     /// Links that open once the server has said whether they have an Instant View.
     waiting_pages: Vec<(String, Instant)>,
+    /// The media of a message that is not loaded yet, see [`WaitingMedia`].
+    waiting_media: Option<WaitingMedia>,
     /// What the window itself asked the server for.
     session_work: session_work::SessionWork,
     /// The whole chat list kept between frames for lookups by peer (TGB-2920).
@@ -217,6 +220,16 @@ pub struct WindowController {
     queued_open_settings: bool,
     /// Bots whose Mini App the user already confirmed (`isPeerTrustedOpenWebView`).
     trusted_open_webview: std::collections::HashSet<PeerId>,
+}
+
+/// Media that opens when its message is here, unless the person went to another chat meanwhile.
+#[derive(Debug, Clone, Copy)]
+struct WaitingMedia {
+    clicked_in: PeerId,
+    peer_id: PeerId,
+    msg_id: MsgId,
+    album_index: Option<usize>,
+    position_ms: i64,
 }
 
 impl WindowController {
@@ -334,6 +347,7 @@ impl WindowController {
             external_passcode_verifier: None,
             shell_extras: WindowShellExtras::new(),
             waiting_pages: Vec::new(),
+            waiting_media: None,
             session_work: session_work::SessionWork::default(),
             dialogs_snapshot: crate::window::dialogs_snapshot::DialogsSnapshot::default(),
             native_hwnd: 0,
@@ -1104,6 +1118,7 @@ impl WindowController {
         self.pending_overlay_requests.clear();
         // They belong to the account that is left.
         self.waiting_link = None;
+        self.waiting_media = None;
         self.waiting_phone_code = None;
         self.waiting_logins.clear();
     }
@@ -1148,6 +1163,27 @@ impl WindowController {
         self.enter_passcode_lock();
     }
 
+    pub(super) fn with_windows_and_main(
+        &mut self,
+        change: impl FnOnce(&mut SavedWindowsManager, &mut HistoryWidget),
+    ) {
+        change(
+            &mut self.shell_extras.saved_windows,
+            self.main_widget.history_mut(),
+        );
+    }
+
+    pub(super) fn request_account(&mut self, account: i32) {
+        self.pending_account_switch = Some(account);
+    }
+
+    pub(super) fn with_main_and_backend(
+        &mut self,
+        change: impl FnOnce(&mut HistoryWidget, &dyn HistoryBackend),
+    ) {
+        change(self.main_widget.history_mut(), &*self.session_backend);
+    }
+
     /// The window shows something else than this account: nothing goes on being recorded unseen.
     pub fn pause_recordings(&mut self) {
         self.main_widget.history_mut().pause_recording();
@@ -1161,6 +1197,7 @@ impl WindowController {
             self.passcode_lock
                 .set_system_unlock_enabled(settings.core_settings.system_unlock_enabled);
         }
+        self.lock_player();
         self.close_additional_windows();
         self.passcode_lock.reset_on_lock();
         self.connection_indicator.set_force_hidden(true);
@@ -1444,6 +1481,18 @@ impl WindowController {
                 WaitingLink::Open { .. } | WaitingLink::SearchTag { .. } => {}
             }
         }
+        if let Some(media) = self.waiting_media.take()
+            && self.chat_on_screen() == media.clicked_in
+        {
+            let WaitingMedia {
+                peer_id,
+                msg_id,
+                album_index,
+                position_ms,
+                ..
+            } = media;
+            self.open_history_media_at(peer_id, msg_id, album_index, position_ms);
+        }
         for (url, since) in std::mem::take(&mut self.waiting_pages) {
             self.open_page(url, since);
         }
@@ -1502,7 +1551,7 @@ impl WindowController {
         loop {
             self.take_link_answers();
             let is_done = self.waiting_link.is_none() && self.waiting_logins.is_empty();
-            if is_done && self.waiting_pages.is_empty() {
+            if is_done && self.waiting_pages.is_empty() && self.waiting_media.is_none() {
                 return true;
             }
             if tg_app_core::clock::now() >= deadline {
@@ -1866,9 +1915,21 @@ impl WindowController {
         album_index: Option<usize>,
         position_ms: i64,
     ) {
-        let slice = self
+        self.waiting_media = None;
+        let page = self
             .session_backend
-            .load_slice_around(peer_id, msg_id, 0, 0);
+            .try_load_slice_around(peer_id, msg_id, 0, 0);
+        if page.is_loading() {
+            self.waiting_media = Some(WaitingMedia {
+                clicked_in: self.chat_on_screen(),
+                peer_id,
+                msg_id,
+                album_index,
+                position_ms,
+            });
+            return;
+        }
+        let slice = page.ready().unwrap_or_default();
         if let Some(msg) = slice.messages.into_iter().find(|m| m.id == msg_id)
             && matches!(msg.media, Some(HistoryMedia::Voice(_)))
         {
@@ -2546,6 +2607,7 @@ impl WindowController {
                 }
             }
             RootScreen::PasscodeLock => {
+                self.follow_locked_player(&ctx);
                 let act = if let Some(verifier) = self.external_passcode_verifier.clone() {
                     self.passcode_lock
                         .show_with(ui, |cand| verifier(cand), &palette, &self.strings)
@@ -2882,6 +2944,8 @@ impl WindowController {
                 &*self.session_backend,
                 hardware_audio,
             );
+            self.let_player_follow(&ctx);
+            self.open_player_click();
             let wide = self
                 .session
                 .as_ref()
@@ -2948,6 +3012,7 @@ impl WindowController {
             {
                 // The person stays, and so does the account.
                 self.pending_account_switch = None;
+                self.main_widget.take_player_click();
             }
             if !self.layer_stack.is_layer_shown()
                 && let Some(note) = self.session_backend.take_unsent_note()

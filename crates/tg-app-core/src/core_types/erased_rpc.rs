@@ -54,6 +54,12 @@ pub trait RawRpcClient: Send + Sync + Any {
     /// Switches the main DC ID.
     fn set_main_dc_id(&self, dc_id: DcId);
 
+    /// The id of the persistent authorization key of `dc_id`, if there is one.
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64>;
+
+    /// Seconds the clock of the server is ahead of the one of this computer.
+    fn server_time_shift(&self) -> i64;
+
     /// Subscribes to the live `tg_tl::enums::Updates` push stream, if supported.
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>>;
 
@@ -105,6 +111,14 @@ impl<C: RpcClient + Send + Sync + 'static> RawRpcClient for C {
 
     fn set_main_dc_id(&self, dc_id: DcId) {
         RpcClient::set_main_dc_id(self, dc_id);
+    }
+
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        RpcClient::auth_key_id(self, dc_id)
+    }
+
+    fn server_time_shift(&self) -> i64 {
+        RpcClient::server_time_shift(self)
     }
 
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {
@@ -188,6 +202,14 @@ impl RpcClient for ErasedRpcClient {
 
     fn set_main_dc_id(&self, dc_id: DcId) {
         self.0.set_main_dc_id(dc_id);
+    }
+
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        self.0.auth_key_id(dc_id)
+    }
+
+    fn server_time_shift(&self) -> i64 {
+        self.0.server_time_shift()
     }
 
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {

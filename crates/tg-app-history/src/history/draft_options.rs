@@ -18,7 +18,7 @@ use tg_app_core::info::backend::SharedMediaThumb;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_history::TextSelection;
 use tg_lang::tr;
-use tg_text::{EntityInText, EntityType, TextWithEntities};
+use tg_text::TextWithEntities;
 use tg_ui::style::{FontSpec, RoundButtonStyle, SettingsSliderStyle, px};
 use tg_ui::tg_style::{Icon, st};
 use tg_ui::theme::resolve_color_ref;
@@ -29,7 +29,7 @@ use super::HistoryWidget;
 use super::attach_look::BoxColors;
 use super::bubble::{MessagePaintEvent, paint_message_element_full};
 use super::compose::{ComposeControls, ComposeMode};
-use super::compose_extras::{link_ranges, shown_as};
+use super::compose_extras::{links_to_send, shown_as};
 use super::inline_media::HistoryMediaRuntime;
 use super::media::{MediaAssetCache, VoicePlaybackState};
 use super::paint_cache::MessagePaintCache;
@@ -244,10 +244,10 @@ impl DraftOptionsBox {
         } else {
             return None;
         };
-        let text = compose.field_text();
+        let text = compose.text_to_send();
         Some(Self {
             shown,
-            links: link_ranges(&text.text),
+            links: links_to_send(&text),
             text,
             link,
             switching: None,
@@ -326,14 +326,7 @@ impl DraftOptionsBox {
 
     /// The message as it will be sent (`_draftItem`).
     fn draft_message(&self, link: &Link, backend: &dyn HistoryBackend) -> HistoryMessage {
-        let mut text = self.text.clone();
-        for (range, _) in &self.links {
-            let start = tg_text::utf16_len(&text.text[..range.start]);
-            let length = tg_text::utf16_len(&text.text[range.clone()]);
-            let link = EntityInText::new(EntityType::Url, start as i32, length as i32);
-            text.entities.push(link);
-        }
-        text.sort_entities();
+        let text = self.text.clone();
         let (own, name) = backend.self_peer();
         let now = backend.current_unix_time().unwrap_or(1_795_340_000);
         HistoryMessage {

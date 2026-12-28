@@ -166,10 +166,16 @@ impl ComposeControls {
                 ),
             },
             ComposeMode::Forward {
-                summary, msg_ids, ..
+                summary,
+                msg_ids,
+                options,
+                ..
             } => (
                 st::history_forward_icon,
-                if msg_ids.len() == 1 {
+                // `ForwardPanel::updateTexts`.
+                if options.drop_author {
+                    tr::lng_forward_sender_names_removed()
+                } else if msg_ids.len() == 1 {
                     tr::lng_forward_title()
                 } else {
                     tr::lng_forward_many_title(msg_ids.len() as i64)

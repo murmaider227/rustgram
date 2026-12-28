@@ -422,7 +422,9 @@ fn a_pinned_message_that_is_not_loaded_is_fetched_for_the_text() {
             })
         };
         let in_chat = || {
-            let page = live.load_slice_around(group(), MsgId::SHOW_AT_END, 20, 0);
+            let page = crate::window_waits::in_background(|| {
+                live.load_slice_around(group(), MsgId::SHOW_AT_END, 20, 0)
+            });
             let notice = page.messages.last().expect("the notice").clone();
             let service = notice.service.expect("a service message");
             service.display_text(&notice.sender_name)

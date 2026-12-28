@@ -135,7 +135,9 @@ fn a_voice_send_shows_its_pending_bubble_at_once_and_becomes_the_server_message(
     // The window keeps drawing while the part is held: the chat reads and the uploads bar
     // answer, the bubble is in the history with its media, and nothing is resolved yet.
     let started = Instant::now();
-    let slice = HistoryBackend::load_slice_around(&live, h.bob_peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        HistoryBackend::load_slice_around(&live, h.bob_peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     let uploads = HistoryBackend::pending_media_uploads(&live, h.bob_peer);
     let updates = HistoryBackend::drain_history_updates(&mut live, h.bob_peer);
     assert!(started.elapsed() < UI_CALL_LIMIT);
@@ -193,7 +195,9 @@ fn a_voice_send_shows_its_pending_bubble_at_once_and_becomes_the_server_message(
     );
 
     // The local message is gone from the history.
-    let slice = HistoryBackend::load_slice_around(&live, h.bob_peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        HistoryBackend::load_slice_around(&live, h.bob_peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(slice.messages.iter().all(|m| m.id != pending.id));
 
     h.shutdown();
@@ -259,7 +263,9 @@ fn a_failed_media_send_marks_the_pending_bubble_failed() {
     );
 
     // The failed bubble stays in the history with its media, as in tdesktop.
-    let slice = HistoryBackend::load_slice_around(&live, h.bob_peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        HistoryBackend::load_slice_around(&live, h.bob_peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     let shown = slice
         .messages
         .iter()

@@ -82,6 +82,8 @@ pub struct ToastContent {
     pub send_label: String,
     /// Visibility options for actions and photo.
     pub options: DisplayOptions,
+    /// Takes the place of a toast that is shown, and does not come up again for it.
+    pub is_quiet: bool,
 }
 
 impl ToastContent {
@@ -102,7 +104,20 @@ impl ToastContent {
             mark_as_read_label: "Mark as read".to_string(),
             send_label: "Send".to_string(),
             options: DisplayOptions::default(),
+            is_quiet: false,
         }
+    }
+
+    /// The same toast without anything about the chat: no text, no picture, no buttons.
+    fn without_text(id: NotificationId, title: &str, message: &str) -> Self {
+        let mut content = Self::simple(id, title, message);
+        content.options = DisplayOptions {
+            hide_reply_button: true,
+            hide_mark_as_read: true,
+            hide_name_and_photo: true,
+        };
+        content.is_quiet = true;
+        content
     }
 }
 
@@ -511,6 +526,13 @@ pub struct ToastManager {
     >,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl From<crate::linux::notifications::Toasts> for ToastManager {
+    fn from(inner: crate::linux::notifications::Toasts) -> Self {
+        Self { inner }
+    }
+}
+
 impl std::fmt::Debug for ToastManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToastManager")
@@ -574,6 +596,38 @@ impl ToastManager {
                     .insert(content.id.msg_id, ());
             }
             Ok(())
+        }
+    }
+
+    /// Puts `title` and `message` in the place of what the toasts on the screen and in the list of
+    /// the system tell. A click still leads to the chat.
+    pub fn hide_text(&self, title: &str, message: &str) {
+        for id in self.shown_ids() {
+            if let Err(err) = self.show(&ToastContent::without_text(id, title, message)) {
+                // Better no notification than one with its text.
+                tracing::warn!("a notification keeps no place: {err}");
+                self.clear_item(id.context, id.msg_id);
+            }
+        }
+    }
+
+    fn shown_ids(&self) -> Vec<NotificationId> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.shown_ids()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let Ok(map) = self.active.lock() else {
+                return Vec::new();
+            };
+            map.iter()
+                .flat_map(|(&context, items)| {
+                    items
+                        .keys()
+                        .map(move |&msg_id| NotificationId { context, msg_id })
+                })
+                .collect()
         }
     }
 
@@ -1187,6 +1241,10 @@ mod win_notif {
                 ),
             );
 
+            if content.is_quiet {
+                let _ = toast.SetSuppressPopup(true);
+            }
+
             // Replace any existing toast for the same message.
             self.clear_item(content.id.context, content.id.msg_id);
 
@@ -1200,6 +1258,21 @@ mod win_notif {
                     .insert(content.id.msg_id, toast);
             }
             Ok(())
+        }
+
+        pub(crate) fn shown_ids(&self) -> Vec<NotificationId> {
+            let Ok(map) = self.tracked.lock() else {
+                return Vec::new();
+            };
+            let mut ids = Vec::new();
+            for (&context, items) in map.iter() {
+                ids.extend(
+                    items
+                        .keys()
+                        .map(|&msg_id| NotificationId { context, msg_id }),
+                );
+            }
+            ids
         }
 
         fn try_hide(&self, toast: &ToastNotification) {

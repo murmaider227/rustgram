@@ -33,8 +33,8 @@ use crate::history::backend::{
 use crate::history::compose_extras::{
     ComposeSpellchecker, InlineBotPanelState, InlineBotQueryHook, LinkPreviewEditorState,
     MessageEffectsPickerState, RecordButtonMode, RecordedVoice, RoundVideoRecorderState,
-    SendAsChooserState, VoiceBarAction, VoiceRecorderController, paint_slow_mode_badge,
-    paint_voice_recording_bar,
+    SendAsChooserState, VoiceBarAction, VoiceRecorderController, each_once, links_to_send,
+    paint_slow_mode_badge, paint_voice_recording_bar,
 };
 use crate::history::field_bar::{BarPicture, field_bar_height};
 use crate::history::file_places::section_field_id;
@@ -45,7 +45,7 @@ use crate::history::rich_compose::{
 };
 use crate::history::sections_model::{
     CopiedRichText, DraftPage, ForwardOptions, InlineBotResult, ReplyQuote, RoundVideoAttachment,
-    SendAsPeer,
+    SendAsPeer, SizeToSend,
 };
 use crate::history::send_flight::SendingFieldText;
 use crate::history::text_bridge::parse_compose_markdown;
@@ -438,6 +438,8 @@ pub struct ComposeControls {
     pub spellchecker: ComposeSpellchecker,
     /// Link preview detector & editor above the compose field.
     pub link_preview: LinkPreviewEditorState,
+    /// The links of the field, and the text they were found in.
+    linked_text: Option<(TextWithEntities, Vec<String>)>,
     /// The picture of its page in the bar.
     pub(super) bar_picture: BarPicture,
     /// Inline bot `@bot query` results panel state & hook.
@@ -545,6 +547,7 @@ impl Default for ComposeControls {
             record_mode: RecordButtonMode::Voice,
             spellchecker: ComposeSpellchecker::new(),
             link_preview: LinkPreviewEditorState::default(),
+            linked_text: None,
             bar_picture: BarPicture::default(),
             inline_bot: InlineBotPanelState::new(),
             send_as: SendAsChooserState::default(),
@@ -905,9 +908,10 @@ impl ComposeControls {
         );
         let page = refused.link_preview.as_ref().map(|page| DraftPage {
             url: page.url.clone(),
-            large: Some(page.large_media),
+            large: page.size_to_send(),
             above: page.above_text,
-            manual: false,
+            // One that is not here yet has to be waited for by its address.
+            manual: page.facts.size != SizeToSend::AsShown,
         });
         self.link_preview.apply_draft(page, refused.no_webpage);
     }
@@ -1097,14 +1101,33 @@ impl ComposeControls {
         }
     }
 
-    /// Builds a [`SendMessageExtended`] payload from the current compose controls (without clearing).
-    #[must_use]
-    pub fn build_pending_extended(&self, silent_override: Option<bool>) -> SendMessageExtended {
-        let parsed = if self.text != self.rich_edit.text {
+    /// The text of the field as a message has it: marked words are formatted, links are found.
+    pub(super) fn text_to_send(&self) -> TextWithEntities {
+        if self.text != self.rich_edit.text {
             parse_compose_markdown(self.text.trim())
         } else {
             self.rich_edit.to_send_text_with_entities()
-        };
+        }
+    }
+
+    /// Looks for the page of the links in the field; whether it has to be looked for again soon.
+    fn sync_link_preview(&mut self, now_ms: u64, backend: &dyn HistoryBackend) -> bool {
+        let field = self.field_text();
+        if self.linked_text.as_ref().is_none_or(|(of, _)| *of != field) {
+            let links = each_once(links_to_send(&self.text_to_send()));
+            self.linked_text = Some((field, links));
+        }
+        let links = self.linked_text.as_ref();
+        let links = links.map(|(_, links)| links.clone()).unwrap_or_default();
+        let has_text = !self.text.trim().is_empty();
+        self.link_preview
+            .sync_links_debounced(links, has_text, now_ms, backend)
+    }
+
+    /// Builds a [`SendMessageExtended`] payload from the current compose controls (without clearing).
+    #[must_use]
+    pub fn build_pending_extended(&self, silent_override: Option<bool>) -> SendMessageExtended {
+        let parsed = self.text_to_send();
         let (reply_to, reply_quote) = match &self.mode {
             ComposeMode::Reply { msg_id, quote, .. } => (Some(*msg_id), quote.clone()),
             _ => (None, None),
@@ -1117,8 +1140,8 @@ impl ComposeControls {
             schedule_date: None,
             send_as: self.send_as.selected,
             effect_id: self.effects.selected_effect_id,
-            no_webpage: self.link_preview.is_disabled(),
-            link_preview: self.link_preview.preview.clone(),
+            no_webpage: self.link_preview.sends_none(),
+            link_preview: self.link_preview.page_to_send(),
             via_bot: None,
             media: None,
             thread_key: None,
@@ -1395,10 +1418,9 @@ impl ComposeControls {
         // Sync link preview (debounced), inline bot results, & `@mention` autocomplete with current text.
         let self_user_id = backend.map_or(1000, |be| be.self_peer().0.bare());
         if let Some(be) = backend {
-            if !matches!(self.mode, ComposeMode::Edit { .. })
-                && self
-                    .link_preview
-                    .sync_from_text_debounced(&self.text, now_ms, be)
+            self.link_preview
+                .set_forbidden(!be.may_send_previews(peer_id));
+            if !matches!(self.mode, ComposeMode::Edit { .. }) && self.sync_link_preview(now_ms, be)
             {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(120));

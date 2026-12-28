@@ -737,6 +737,7 @@ impl MockSessionState {
                     session_peers::CHANNEL_DEV_LOG.0,
                 ],
                 shareable: true,
+                has_own_links: true,
                 ..SettingsChatFolder::default()
             },
             SettingsChatFolder {

@@ -7,7 +7,7 @@ use egui::{
     Area, Color32, CornerRadius, CursorIcon, Frame, Id, Order, Pos2, Rect, Sense, Stroke, Ui,
     UiBuilder, Vec2,
 };
-use tg_audio::AudioMsgId;
+use tg_audio::{AudioMsgId, FullMsgId};
 use tg_core::settings::{AutoplaySettings, CoreSettings, PowerSavingFlags};
 use tg_emoji::EmojiTextureCache;
 use tg_theme::{Color as ThemeColor, EmbeddedType};
@@ -318,6 +318,8 @@ pub struct MainWidget {
     autocomplete: FieldAutocompleteView,
     emoji_cache: EmojiTextureCache,
     last_jumped_msg: Option<(PeerId, MsgId)>,
+    /// See [`Self::player_click`].
+    player_click: Option<(i32, FullMsgId)>,
     /// The chat the pane showed last, [`PeerId::ZERO`] for none.
     chat_on_screen: PeerId,
     pending_compose_prefill: Option<(PeerId, String)>,
@@ -398,6 +400,7 @@ impl MainWidget {
             autocomplete: FieldAutocompleteView::new(),
             emoji_cache: EmojiTextureCache::new(),
             last_jumped_msg: None,
+            player_click: None,
             chat_on_screen: PeerId::ZERO,
             pending_compose_prefill: None,
             shortcuts_tdata_dir: None,
@@ -477,6 +480,21 @@ impl MainWidget {
     /// Returns a mutable reference to the single unified [`AudioPlayerBar`].
     pub fn audio_player_bar_mut(&mut self) -> &mut AudioPlayerBar {
         self.history.media_runtime_mut().audio_player_bar_mut()
+    }
+
+    /// The clicked message of the player that is of another account, with that account.
+    #[must_use]
+    pub const fn player_click(&self) -> Option<(i32, FullMsgId)> {
+        self.player_click
+    }
+
+    /// Takes [`Self::player_click`]: its account is open now, or will not be.
+    pub fn take_player_click(&mut self) -> Option<(i32, FullMsgId)> {
+        self.player_click.take()
+    }
+
+    pub(super) fn set_player_click(&mut self, account: i32, message: FullMsgId) {
+        self.player_click = Some((account, message));
     }
 
     /// Returns `true` if any panel transition animation owned by [`MainWidget`] is active.
@@ -581,6 +599,37 @@ impl MainWidget {
         self.third_info.chat_effects_paused = pause_effects;
         self.dialogs.apply_core_settings(settings);
         self.last_applied_core_settings = Some(settings.clone());
+    }
+
+    /// Stores the volume and the speeds that were chosen in the bar of the player
+    /// (`Core::Settings::setSongVolume`, `setVoicePlaybackSpeed`, `setAudioPlaybackSpeed`).
+    pub(super) fn keep_sound(&mut self, sound: tg_app_media::media::player_bar::SoundChoice) {
+        let (Some(ctrl), Some(applied)) =
+            (&mut self.settings, &mut self.last_applied_core_settings)
+        else {
+            return;
+        };
+        let stored = &mut ctrl.core_settings;
+        let of = |s: &CoreSettings| {
+            let speeds = (s.voice_playback_speed, s.audio_playback_speed);
+            (s.song_volume, speeds)
+        };
+        // What the settings say is not in the bar yet.
+        if of(stored) != of(applied) {
+            return;
+        }
+        for settings in [stored, applied] {
+            settings.song_volume = sound.volume;
+            for (kept, chosen) in [
+                (&mut settings.voice_playback_speed, sound.voice_speed),
+                (&mut settings.audio_playback_speed, sound.audio_speed),
+            ] {
+                kept.enabled = chosen != 1.0;
+                if kept.enabled {
+                    kept.value = chosen;
+                }
+            }
+        }
     }
 
     /// Synchronizes live `CoreSettings` (including Advanced Power Saving flags and Chat Settings
@@ -1693,6 +1742,12 @@ impl MainWidget {
                 match ev {
                     AudioPlayerBarEvent::Closed => {
                         self.history.media_runtime_mut().clear_unmuted_round_video();
+                    }
+                    AudioPlayerBarEvent::ShowItem(full_id)
+                        if let Some(account) =
+                            self.history.media_runtime().account_of_message(full_id) =>
+                    {
+                        self.player_click = Some((account, full_id));
                     }
                     AudioPlayerBarEvent::ShowItem(full_id) => {
                         let pid = PeerId(full_id.peer.0);

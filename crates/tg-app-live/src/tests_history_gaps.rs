@@ -288,7 +288,8 @@ fn jump_to_the_first_message_then_scroll_up_from_the_end(kind: Kind) {
     let first_open = View::open(&live, peer, MsgId::SHOW_AT_END);
     assert_eq!(first_open.ids.last(), Some(&TOTAL), "{kind:?}");
 
-    let jump = live.load_slice_around(peer, MsgId(1), 40, 40);
+    let jump =
+        crate::window_waits::in_background(|| live.load_slice_around(peer, MsgId(1), 40, 40));
     assert_eq!(
         jump.messages.first().map(|m| m.id.0),
         Some(1),

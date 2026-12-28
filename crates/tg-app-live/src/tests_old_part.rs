@@ -430,13 +430,16 @@ fn scrolling_up_goes_on_into_the_old_group_and_down_again() {
 #[test]
 fn the_blocking_reads_join_both_parts_too() {
     let (_rpc, live, peer) = setup(3, true);
-    let open = live.load_slice_around(peer, MsgId::SHOW_AT_END, 60, 40);
+    let open = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 60, 40)
+    });
     assert_eq!(open.messages.last().unwrap().text.text, "new 3");
     assert!(open.messages.first().unwrap().id.is_old_part() || !open.loaded_at_top);
     let first = open.messages.first().unwrap().id;
-    let above = live.load_slice_before(peer, first, 40);
+    let above = crate::window_waits::in_background(|| live.load_slice_before(peer, first, 40));
     assert!(above.messages.iter().all(|m| m.id.is_old_part()));
-    let below = live.load_slice_after(peer, old(OLD_TOTAL - 2), 10);
+    let below =
+        crate::window_waits::in_background(|| live.load_slice_after(peer, old(OLD_TOTAL - 2), 10));
     assert_eq!(texts(&below), ["old 149", "new 2", "new 3"]);
     assert!(below.loaded_at_bottom);
 }
@@ -993,7 +996,8 @@ fn a_view_whose_older_part_is_gone_gets_no_message_twice() {
         let above = ready(|| live.try_load_slice_before(peer, old(120), 40));
         assert_eq!(texts(&above), [""; 0]);
         assert!(above.loaded_at_top);
-        let above = live.load_slice_before(peer, old(120), 40);
+        let above =
+            crate::window_waits::in_background(|| live.load_slice_before(peer, old(120), 40));
         assert_eq!(texts(&above), [""; 0]);
         let below = ready(|| live.try_load_slice_after(peer, old(149), 40));
         assert_eq!(texts(&below), ["new 2", "new 3", "new 4", "new 5"]);

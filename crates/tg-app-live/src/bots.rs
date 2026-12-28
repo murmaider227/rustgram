@@ -866,15 +866,10 @@ impl BotsBackend for LiveSession {
         let state = bots_state_for_session(self.runtime().session());
         let already_loaded = state.lock().map(|s| s.attach_menu_loaded).unwrap_or(false);
         if !already_loaded {
-            match self.fetch_attach_menu_bots() {
-                Ok(store) => return store,
-                Err(err) => {
-                    debug!(error = %err, "messages.getAttachMenuBots failed");
-                    if let Ok(mut guard) = state.lock() {
-                        guard.attach_menu_loaded = true;
-                    }
-                }
-            }
+            // The main menu asks in every frame while it is open.
+            self.load_named("attach menu bots", |live| {
+                live.fetch_attach_menu_bots().map(drop)
+            });
         }
         state
             .lock()

@@ -1743,9 +1743,12 @@ mod tests {
         let (title, message, _) = text(&sys);
         assert!(!title.contains("Chat"), "{title}");
         assert_eq!(message, tg_lang::tr::lng_notification_preview());
+        // The notifications of the system are told so once, not in every frame.
+        assert!(!sys.was_just_locked(true));
         focus.passcode_locked = false;
         sys.tick(&mut backend, &focus, 2_200, NOW);
         assert_eq!(text(&sys).1, "secret 10");
+        assert!(sys.was_just_locked(true), "locked again");
     }
 
     #[test]

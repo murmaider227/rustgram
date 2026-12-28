@@ -67,6 +67,8 @@ pub const TEST_2FA_PASSWORD: &str = "rustgram-2fa";
 pub const TEST_2FA_HINT: &str = "project name + 2fa";
 /// Masked recovery email pattern returned by `auth.requestPasswordRecovery`.
 pub const TEST_2FA_RECOVERY_EMAIL: &str = "t***@example.test";
+/// The key of a DC of the fake server has this id plus the number of the DC.
+pub const TEST_AUTH_KEY_ID: i64 = 0x5EED_0000;
 /// Expected 2FA email recovery code.
 pub const TEST_2FA_RECOVERY_CODE: &str = "654321";
 
@@ -171,6 +173,8 @@ struct FakeServerInner {
     next_password_error: Option<RpcError>,
     /// Last email entered during email setup.
     pending_setup_email: Option<String>,
+    /// Hint of the password set by each `auth.recoverPassword`; `None` left the account without.
+    recoveries: Vec<Option<String>>,
     /// Count of `auth.cancelCode` invocations (verified by tests).
     cancel_code_calls: u32,
     /// Whether `auth.finishPasskeyLogin` should require 2FA (`SESSION_PASSWORD_NEEDED`).
@@ -181,6 +185,8 @@ struct FakeServerInner {
     passkey_init_calls: u32,
     /// Last DC ID passed to `auth.finishPasskeyLogin`.
     last_passkey_finish_dc: Option<DcId>,
+    /// The DC and the key the last login with a passkey began with.
+    last_passkey_from: Option<(DcId, i64)>,
     /// Language suggested through `help.getConfig` (none by default).
     language_suggestion: Option<FakeLanguageSuggestion>,
 }
@@ -209,11 +215,13 @@ impl FakeServerInner {
             next_send_code_error: None,
             next_password_error: None,
             pending_setup_email: None,
+            recoveries: Vec::new(),
             cancel_code_calls: 0,
             passkey_require_2fa: false,
             next_passkey_error: None,
             passkey_init_calls: 0,
             last_passkey_finish_dc: None,
+            last_passkey_from: None,
             language_suggestion: None,
         }
     }
@@ -382,6 +390,13 @@ impl FakeRpcClient {
         }
     }
 
+    /// The hint of the password set by each `auth.recoverPassword`; `None` for no password.
+    #[must_use]
+    pub fn recoveries(&self) -> Vec<Option<String>> {
+        let inner = self.inner.lock();
+        inner.map(|g| g.recoveries.clone()).unwrap_or_default()
+    }
+
     /// Sets whether the 2FA demo account has Telegram Passport data.
     pub fn set_has_secure_values(&self, has_secure_values: bool) {
         if let Ok(mut g) = self.inner.lock() {
@@ -462,6 +477,12 @@ impl FakeRpcClient {
             .lock()
             .ok()
             .and_then(|g| g.last_passkey_finish_dc)
+    }
+
+    /// The DC and the key that `auth.finishPasskeyLogin` named as its beginning.
+    #[must_use]
+    pub fn last_passkey_from(&self) -> Option<(DcId, i64)> {
+        self.inner.lock().ok().and_then(|g| g.last_passkey_from)
     }
 
     fn dispatch_bytes(
@@ -897,10 +918,32 @@ impl FakeRpcClient {
         &self,
         req: tl_fns::auth::RecoverPassword,
     ) -> Result<tl_enums::auth::Authorization, InvocationError> {
-        let g = self.inner.lock().map_err(|_| InvocationError::Dropped)?;
+        let mut g = self.inner.lock().map_err(|_| InvocationError::Dropped)?;
         if req.code.trim() != TEST_2FA_RECOVERY_CODE {
             return Err(InvocationError::Rpc(RpcError::new(400, "CODE_INVALID")));
         }
+        let mut hint = None;
+        if let Some(tl_enums::account::PasswordInputSettings::PasswordInputSettings(new)) =
+            req.new_settings
+        {
+            let bad = || InvocationError::Rpc(RpcError::new(400, "NEW_SETTINGS_INVALID"));
+            let Some(
+                tl_enums::PasswordKdfAlgo::SHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(m),
+            ) = new.new_algo
+            else {
+                return Err(bad());
+            };
+            let hash = new.new_password_hash.filter(|hash| !hash.is_empty());
+            g.srp_verifier = BigUint::from_bytes_be(&hash.ok_or_else(bad)?);
+            g.srp_algo = PasswordKdfAlgoModPow {
+                salt1: m.salt1,
+                salt2: m.salt2,
+                g: m.g,
+                p: m.p,
+            };
+            hint = new.hint;
+        }
+        g.recoveries.push(hint);
         Ok(g.demo_authorization(TEST_PHONE_2FA, "Recovered", Some("Account".to_owned())))
     }
 
@@ -1070,6 +1113,7 @@ impl FakeRpcClient {
     ) -> Result<tl_enums::auth::Authorization, InvocationError> {
         let mut g = self.inner.lock().map_err(|_| InvocationError::Dropped)?;
         g.last_passkey_finish_dc = Some(dc_id);
+        g.last_passkey_from = req.from_dc_id.zip(req.from_auth_key_id);
         if let Some(err) = g.next_passkey_error.take() {
             return Err(InvocationError::Rpc(err));
         }
@@ -1105,6 +1149,10 @@ impl RpcClient for FakeRpcClient {
 
     fn set_main_dc_id(&self, dc_id: DcId) {
         self.dc_id.store(dc_id, Ordering::Release);
+    }
+
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        Some(TEST_AUTH_KEY_ID + i64::from(dc_id))
     }
 
     async fn invoke<R: RemoteCall + Send + Sync>(

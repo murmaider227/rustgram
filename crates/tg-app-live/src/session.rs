@@ -4817,6 +4817,10 @@ impl HistoryBackend for LiveSession {
         Ok(())
     }
 
+    fn may_send_previews(&self, peer_id: PeerId) -> bool {
+        self.may_send_previews_live(peer_id)
+    }
+
     fn file_send_rights(
         &self,
         peer_id: PeerId,
@@ -7509,6 +7513,18 @@ impl SettingsBackend for LiveSession {
         })
     }
 
+    fn chats_for_timer(&self) -> Vec<PeerRef> {
+        let mut chats = SettingsBackend::people_and_groups(self);
+        self.read_session(|s| {
+            let ctx = s.send_context();
+            chats.retain(|chat| {
+                let peer = s.peer(DataPeerId(chat.id));
+                peer.is_some_and(|peer| crate::send_rights::may_set_timer(peer, ctx))
+            });
+        });
+        chats
+    }
+
     fn count_users(&self, peers: &[i64]) -> usize {
         self.read_session(|s| {
             let members = |id: &i64| match s.peer(DataPeerId(*id)) {
@@ -8398,6 +8414,27 @@ impl SettingsBackend for LiveSession {
 
     fn are_faq_suggestions_loading(&self, faq_url: &str) -> bool {
         self.is_reading(&format!("faq {faq_url}"))
+    }
+
+    fn chats_of_joined_folder(&self, filter_id: i32) -> Vec<PeerRef> {
+        let now = now_unix_i32();
+        self.read_session(|s| {
+            let filter = s.filters().get(filter_id);
+            let Some(filter) = filter.filter(|filter| filter.is_chatlist()) else {
+                return Vec::new();
+            };
+            let peers = filter.always.iter().filter_map(|id| s.peer(*id));
+            let channels = peers.filter(|peer| peer.as_channel().is_some());
+            channels.map(|peer| exception_ref(peer, now)).collect()
+        })
+    }
+
+    fn delete_folder_and_leave(&mut self, filter_id: i32, peers: &[i64]) -> Result<(), String> {
+        if peers.is_empty() {
+            return self.delete_folder(filter_id);
+        }
+        let peers: Vec<PeerId> = peers.iter().map(|&raw| PeerId(raw)).collect();
+        self.leave_chatlist(filter_id, &peers)
     }
 
     fn leave_folder_suggestions(&self, filter_id: i32) -> Result<Vec<i64>, String> {

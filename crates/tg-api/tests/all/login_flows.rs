@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use crate::common::{FakeRpcClient, SrpTestServer, rpc_err, sample_tl_auth, sample_tl_self_user};
 use tg_api::error::{ApiError, LoginErrorKind, map_login_error};
 use tg_api::login::{
-    CallStatus, HANDLE_SRP_ID_INVALID_TIMEOUT, LoginStateMachine, LoginStep, PasswordCheckMode,
-    encode_base64url, format_qr_login_url,
+    CallStatus, HANDLE_SRP_ID_INVALID_TIMEOUT, LoginStateMachine, LoginStep, NewCloudPassword,
+    PasswordCheckMode, encode_base64url, format_qr_login_url,
 };
 use tg_api::rpc::{RpcClient, RpcError};
 use tg_api::types::ApiCredentials;
@@ -388,8 +388,10 @@ async fn login_2fa_recovery_via_email_and_account_reset() {
         None,
     ));
     client.enqueue_err::<tl_fns::auth::SignIn>(rpc_err(401, "SESSION_PASSWORD_NEEDED"));
+    let mut password = srp.tl_account_password(None, true);
+    password.new_algo = password.current_algo.clone().expect("it has a password");
     client.enqueue_ok::<tl_fns::account::GetPassword>(&tl_enums::account::Password::Password(
-        srp.tl_account_password(None, true),
+        password,
     ));
     client.enqueue_ok::<tl_fns::auth::RequestPasswordRecovery>(
         &tl_enums::auth::PasswordRecovery::PasswordRecovery(tl_types::auth::PasswordRecovery {
@@ -413,7 +415,28 @@ async fn login_2fa_recovery_via_email_and_account_reset() {
         Err(ApiError::Login(LoginErrorKind::RecoveryCodeInvalid))
     );
     sm.check_recovery_code(&client, " 654321 ").await.unwrap();
-    let step = sm.complete_password_recovery(&client).await.unwrap();
+    // The code alone changes nothing: a new password is asked for, and it can be left.
+    assert_eq!(client.calls_of::<tl_fns::auth::RecoverPassword>().len(), 0);
+    assert!(!format!("{:?}", sm.step()).contains("654321"));
+    assert!(sm.leave_new_password() && !sm.leave_new_password());
+    client.enqueue_ok::<tl_fns::auth::CheckRecoveryPassword>(&true);
+    sm.check_recovery_code(&client, "654321").await.unwrap();
+    let empty = NewCloudPassword {
+        password: String::new(),
+        hint: String::new(),
+    };
+    let refused = sm.complete_password_recovery(&client, Some(&empty)).await;
+    assert!(refused.is_err());
+    assert_eq!(client.calls_of::<tl_fns::auth::RecoverPassword>().len(), 0);
+    let new = NewCloudPassword {
+        password: "a new one".into(),
+        hint: "what is new?".into(),
+    };
+    assert!(!format!("{new:?}").contains("a new one"));
+    let step = sm
+        .complete_password_recovery(&client, Some(&new))
+        .await
+        .unwrap();
     assert!(matches!(
         step,
         LoginStep::Authorized {
@@ -421,6 +444,23 @@ async fn login_2fa_recovery_via_email_and_account_reset() {
             ..
         }
     ));
+    let sent = client.calls_of::<tl_fns::auth::RecoverPassword>();
+    let [(_, sent)] = sent.as_slice() else {
+        panic!("one request");
+    };
+    let Some(tl_enums::account::PasswordInputSettings::PasswordInputSettings(set)) =
+        &sent.new_settings
+    else {
+        panic!("the new password goes along");
+    };
+    assert_eq!(set.hint.as_deref(), Some("what is new?"));
+    assert!(
+        set.new_password_hash
+            .as_ref()
+            .is_some_and(|h| h.len() == 256)
+    );
+    // Without `f_email`, as in Telegram Desktop: the recovery email is not touched.
+    assert!(set.new_algo.is_some() && set.email.is_none());
 
     // Also test reset_account path.
     let client2 = FakeRpcClient::new(2);

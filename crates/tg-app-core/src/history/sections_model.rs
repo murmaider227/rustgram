@@ -1204,6 +1204,38 @@ pub struct LinkPreviewData {
     pub facts: PageFacts,
 }
 
+impl LinkPreviewData {
+    /// A page of which nothing is known yet but its address and what somebody chose for it.
+    #[must_use]
+    pub fn awaited(choice: &DraftPage) -> Self {
+        Self {
+            url: choice.url.clone(),
+            site_name: String::new(),
+            title: String::new(),
+            description: String::new(),
+            thumb_rgb: None,
+            large_media: choice.large == Some(true),
+            above_text: choice.above,
+            photo: None,
+            button: None,
+            facts: PageFacts {
+                size: SizeToSend::OnlyChosen(choice.large),
+                ..PageFacts::default()
+            },
+        }
+    }
+
+    /// Whether the picture is sent as large (`force_large_media`), as small (`force_small_media`),
+    /// or as the server likes.
+    #[must_use]
+    pub fn size_to_send(&self) -> Option<bool> {
+        match self.facts.size {
+            SizeToSend::AsShown => Some(self.large_media),
+            SizeToSend::OnlyChosen(size) => size,
+        }
+    }
+}
+
 /// How far the preview of a typed link is (`WebpageResolver`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkPreviewAnswer {
@@ -1257,6 +1289,18 @@ pub struct PageFacts {
     pub opens_inside: bool,
     /// The page is a video (`WebPageType::Video`); its length in seconds, 0 when not known.
     pub video_secs: Option<u32>,
+    /// What a message says about the size of the picture when it goes out with this page.
+    pub size: SizeToSend,
+}
+
+/// See [`PageFacts::size`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeToSend {
+    /// The size that is on screen.
+    #[default]
+    AsShown,
+    /// The page is not here yet: large, small, or nothing when nobody chose.
+    OnlyChosen(Option<bool>),
 }
 
 /// The picture of a link preview (`WebPageData::photo`).

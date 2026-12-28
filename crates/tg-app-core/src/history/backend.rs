@@ -1790,6 +1790,9 @@ pub trait HistoryBackend: Send {
     fn peer_info(&self, peer_id: PeerId) -> Option<HistoryPeerInfo>;
 
     /// Loads a slice centered around `around_id` (or newest messages if `around_id == MsgId::SHOW_AT_END` / `SHOW_AT_UNREAD`).
+    ///
+    /// This one waits for the server: the window asks with [`Self::try_load_slice_around`], and so it
+    /// is with the other two.
     fn load_slice_around(
         &self,
         peer_id: PeerId,
@@ -2422,6 +2425,11 @@ pub trait HistoryBackend: Send {
     /// Saves the default "Send As" peer for `peer_id` (`messages.saveDefaultSendAs`).
     fn save_default_send_as(&mut self, _peer_id: PeerId, _send_as: PeerId) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether a message to `peer_id` may have a link preview (`ChatRestriction::EmbedLinks`).
+    fn may_send_previews(&self, _peer_id: PeerId) -> bool {
+        true
     }
 
     /// What kinds of files can be sent to `peer_id`, in `thread` if it is given.

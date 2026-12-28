@@ -5,18 +5,21 @@
 //! The state machine works on a copy, which takes the place of the shown one with the answer.
 //! Going back drops what is on its way (`Step::cancelled`), so a late answer changes nothing.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tg_api::error::{ApiError, LoginErrorKind};
-use tg_api::login::{CallStatus, CloudPasswordState, LoginStateMachine, LoginStep};
-use tg_api::rpc::{DcId, InvocationError};
+use tg_api::login::{CallStatus, LoginStateMachine, LoginStep, NewCloudPassword};
+use tg_api::rpc::DcId;
 use tg_api::types::ApiCredentials;
 use tg_data::TimeId;
 use tg_lang::tr;
 use tg_platform::webauthn::{LoginData, LoginResult, WebAuthnErrorKind, WebAuthnProvider};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
+use tokio::sync::oneshot;
 
 use super::{IntroInvokerHandle, IntroStep, IntroWidget, current_unix_time, passkey_rpc};
 
@@ -37,11 +40,10 @@ pub(super) enum LoginRequest {
     /// The time until the call is over.
     CallTimer,
     Password(String),
-    /// The password after a login with a passkey.
-    PasskeyPassword(String),
     AskRecovery,
     RecoveryCode(String),
-    CompleteRecovery,
+    /// The new password, or none from now on.
+    CompleteRecovery(Option<NewCloudPassword>),
     ResetAccount,
     Email(String),
     SignUp(String, String),
@@ -87,8 +89,6 @@ pub(super) enum Answer {
     Call(CallStatus),
     /// Whether the QR code changed.
     Token(bool),
-    /// The password after a passkey was right.
-    User(Box<tl_types::User>),
     Passkey(Option<PasskeyOptions>, Result<PasskeyEnd, ApiError>),
 }
 
@@ -98,6 +98,8 @@ type Outcome = Result<Answer, ApiError>;
 pub(super) struct LoginWork {
     request: Arc<LoginRequest>,
     rx: Receiver<(LoginStateMachine, Outcome)>,
+    /// Gone with this: nothing more is sent (`Step::cancelled`).
+    _wanted: oneshot::Sender<()>,
 }
 
 /// The request that runs, and what waits for it.
@@ -114,45 +116,16 @@ impl LoginQueue {
     pub(super) const fn is_free(&self) -> bool {
         self.running.is_none()
     }
+
+    /// Whether the password of the account is being replaced or removed right now.
+    pub(super) fn changes_password(&self) -> bool {
+        let running = self.running.as_ref();
+        running.is_some_and(|work| matches!(*work.request, LoginRequest::CompleteRecovery(_)))
+    }
 }
 
 fn told(text: &str) -> PasskeyEnd {
     PasskeyEnd::Told(text.to_owned())
-}
-
-/// The password check of [`LoginRequest::PasskeyPassword`].
-async fn check_passkey_password(rpc: &IntroInvokerHandle, password: &str) -> Outcome {
-    // The server takes the numbers of one question for one try (`PasswordCheckWidget` asks for new
-    // ones after every try): with the old ones the right password is refused after a wrong one.
-    let state = rpc.0.account_get_password().await;
-    let state = state.map_err(ApiError::Invocation)?;
-    let state = CloudPasswordState::from_account_password(&state);
-    let Some(algo) = &state.current_algo else {
-        return Err(ApiError::Login(LoginErrorKind::OutdatedClient));
-    };
-    let hash = tg_crypto::srp::compute_hash(algo, password.as_bytes());
-    let check = tg_crypto::srp::compute_check_with_hash(algo, &state.srp_b, state.srp_id, &hash)
-        .map_err(ApiError::from)?;
-    let password =
-        tl_enums::InputCheckPasswordSRP::InputCheckPasswordSRP(tl_types::InputCheckPasswordSRP {
-            srp_id: check.srp_id,
-            a: check.a.to_vec(),
-            m1: check.m1.to_vec(),
-        });
-    let request = tl_fns::auth::CheckPassword { password };
-    match rpc.0.auth_check_password(request).await {
-        Ok(tl_enums::auth::Authorization::Authorization(auth)) => match auth.user {
-            tl_enums::User::User(user) => Ok(Answer::User(Box::new(user))),
-            tl_enums::User::Empty(_) => Err(ApiError::ServerError("PASSKEY_USER_EMPTY".to_owned())),
-        },
-        Ok(tl_enums::auth::Authorization::SignUpRequired(_)) => {
-            Err(ApiError::ServerError("PASSKEY_SIGNUP_REQUIRED".to_owned()))
-        }
-        Err(InvocationError::Rpc(rpc)) => {
-            Err(ApiError::Login(tg_api::error::map_login_error(&rpc)))
-        }
-        Err(other) => Err(ApiError::Invocation(other)),
-    }
 }
 
 /// `auth.finishPasskeyLogin`, and the question for the password when the account has one.
@@ -161,7 +134,7 @@ async fn finish_passkey(
     dc: DcId,
     assertion: &LoginResult,
 ) -> Result<PasskeyEnd, ApiError> {
-    match passkey_rpc::finish_passkey_login_async(&*rpc.0, dc, None, assertion).await {
+    match passkey_rpc::finish_passkey_login_async(&*rpc.0, dc, assertion).await {
         Ok(tl_enums::auth::Authorization::Authorization(auth)) => Ok(match auth.user {
             tl_enums::User::User(user) => PasskeyEnd::User(Box::new(user)),
             tl_enums::User::Empty(_) => told("PASSKEY_USER_EMPTY"),
@@ -225,9 +198,6 @@ async fn perform(
         LoginRequest::Password(password) => {
             login.submit_password(rpc, password, now).await?;
         }
-        LoginRequest::PasskeyPassword(password) => {
-            return check_passkey_password(rpc, password).await;
-        }
         LoginRequest::AskRecovery => {
             return login
                 .request_password_recovery(rpc)
@@ -236,9 +206,10 @@ async fn perform(
         }
         LoginRequest::RecoveryCode(code) => {
             login.check_recovery_code(rpc, code).await?;
-            login.complete_password_recovery(rpc).await?;
         }
-        LoginRequest::CompleteRecovery => drop(login.complete_password_recovery(rpc).await?),
+        LoginRequest::CompleteRecovery(new) => {
+            login.complete_password_recovery(rpc, new.as_ref()).await?;
+        }
         LoginRequest::ResetAccount => drop(login.reset_account(rpc).await?),
         LoginRequest::Email(email) => drop(login.submit_email_setup(rpc, email).await?),
         LoginRequest::SignUp(first, last) => drop(login.submit_sign_up(rpc, first, last).await?),
@@ -248,7 +219,10 @@ async fn perform(
             window,
         } => {
             let options = passkey_options(rpc, credentials, options).await?;
-            let end = match provider.get_assertion(*window, &options.0) {
+            let agreed = provider.get_assertion(*window, &options.0);
+            // The dialog is open for long: the person may have left the page.
+            tokio::task::yield_now().await;
+            let end = match agreed {
                 Ok(assertion) => finish_passkey(rpc, options.1, &assertion).await,
                 Err(WebAuthnErrorKind::Cancelled) => Ok(PasskeyEnd::Cancelled),
                 Err(WebAuthnErrorKind::UnsignedBuild) => {
@@ -268,6 +242,22 @@ async fn perform(
         }
     }
     Ok(Answer::Done)
+}
+
+/// `work`, or nothing as soon as the other end of `wanted` is gone. What was clicked goes out, but a
+/// request that was left must not go on: it would move the program to another data center, or send
+/// one more code.
+async fn while_wanted<F: Future>(work: F, mut wanted: oneshot::Receiver<()>) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    let mut is_sent = false;
+    std::future::poll_fn(move |cx| {
+        if Pin::new(&mut wanted).poll(cx).is_ready() && is_sent {
+            return Poll::Ready(None);
+        }
+        is_sent = true;
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
 }
 
 /// Runs `work` on a thread with a runtime of its own.
@@ -333,6 +323,7 @@ impl IntroWidget {
         }
         self.before_asking(&request);
         let (tx, rx) = channel();
+        let (keep, wanted) = oneshot::channel();
         let request = Arc::new(request);
         let sent = Arc::clone(&request);
         let mut login = self.login.clone();
@@ -340,12 +331,19 @@ impl IntroWidget {
         let credentials = self.credentials.clone();
         let ctx = ctx.clone();
         let started = on_a_thread(move || async move {
-            let answer = perform(&sent, &mut login, &rpc, &credentials, now).await;
+            let work = perform(&sent, &mut login, &rpc, &credentials, now);
+            let Some(answer) = while_wanted(work, wanted).await else {
+                return;
+            };
             let _ = tx.send((login, answer));
             ctx.request_repaint();
         });
         if started {
-            self.work.running = Some(LoginWork { request, rx });
+            self.work.running = Some(LoginWork {
+                request,
+                rx,
+                _wanted: keep,
+            });
         }
     }
 
@@ -439,15 +437,17 @@ impl IntroWidget {
                 Ok(Answer::Letter(address))
             }
             Ok(Answer::Call(status)) => Ok(Answer::Call(status)),
-            Ok(Answer::User(user)) => {
-                self.passkey_auth = Some(super::PasskeyAuthState::Authorized(user));
-                Ok(Answer::Done)
-            }
             Ok(Answer::Passkey(options, end)) => {
                 let other = !matches!(request, LoginRequest::Passkey { .. });
                 self.passkey_answered(options, end, other, now)
             }
             Ok(Answer::Done) => {
+                if let LoginRequest::CompleteRecovery(new) = request {
+                    self.password_news = Some(match new {
+                        Some(_) => tr::lng_cloud_password_updated(),
+                        None => tr::lng_cloud_password_removed(),
+                    });
+                }
                 if matches!(request, LoginRequest::Resend) {
                     if let LoginStep::CodeInput(state) = self.login.step() {
                         self.code.prepare(state.code_length, now);
@@ -469,6 +469,26 @@ impl IntroWidget {
                             self.password.modal = Some(super::PasswordModal::ResetNotice(text));
                             return Err(err);
                         }
+                    }
+                    // The code is not good any more: another one is needed, nothing changed.
+                    (
+                        LoginRequest::CompleteRecovery(_),
+                        ApiError::Login(
+                            LoginErrorKind::RecoveryCodeInvalid
+                            | LoginErrorKind::PasswordRecoveryExpired,
+                        ),
+                    ) => {
+                        self.login.leave_new_password();
+                        self.password.reset();
+                    }
+                    (
+                        LoginRequest::RecoveryCode(_),
+                        ApiError::Login(LoginErrorKind::PasswordRecoveryExpired),
+                    ) => {
+                        // `codeSubmitFail` calls `toPassword`.
+                        self.password.reset();
+                        self.password.modal = Some(super::PasswordModal::CantEmailForgot);
+                        return Err(err);
                     }
                     _ if moved => self.sync_after_transition(before, Back, now),
                     _ => {}
@@ -526,14 +546,15 @@ impl IntroWidget {
                 return self.begin_other_device(&data).map(|()| Answer::Done);
             }
             Ok(PasskeyEnd::User(user)) => {
-                self.passkey_auth = Some(super::PasskeyAuthState::Authorized(user));
+                self.passkey_user = Some(user);
                 None
             }
             Ok(PasskeyEnd::Password(password)) => {
-                let state = CloudPasswordState::from_account_password(&password);
-                self.password.reset();
-                let state = super::PasskeyAuthState::PasswordCheck(Box::new(state));
-                self.passkey_auth = Some(state);
+                // The same step as after a code: "Forgot password?" and "Reset account" work.
+                let before = self.current_step();
+                self.login.enter_password_after_passkey(&password);
+                self.sync_after_transition(before, super::Animate::Forward, now);
+                self.after_passkey = true;
                 None
             }
             Ok(PasskeyEnd::Told(text)) => {

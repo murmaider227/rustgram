@@ -4159,18 +4159,20 @@ pub(super) fn history_contacts(live: &LiveSession) -> Vec<ContactAttachment> {
     if loaded {
         return cached;
     }
-    match live.load_contacts_live() {
-        Ok(list) => list,
-        Err(err) => {
+    live.load_named("contacts to share", |live| {
+        if let Err(err) = live.load_contacts_live() {
             debug!(error = %err, "contacts.getContacts failed; falling back to session contacts");
             let fallback = collect_session_contacts(live);
             with_state(live, |st| {
                 st.contacts_loaded = true;
-                st.contacts = fallback.clone();
+                st.contacts = fallback;
             });
-            fallback
         }
-    }
+        Ok(())
+    });
+    let loaded = with_state(live, |st| st.contacts_loaded.then(|| st.contacts.clone()));
+    // Those that are known, until all of them are here.
+    loaded.unwrap_or_else(|| collect_session_contacts(live))
 }
 
 /// Hook for [`tg_app_core::history::backend::HistoryBackend::nearby_venues`].
@@ -4189,32 +4191,36 @@ pub(super) fn nearby_venues_for_coords(
     query: &str,
 ) -> Vec<VenueItem> {
     let key = format!("{lat:.3},{lon:.3}:{}", query.trim().to_ascii_lowercase());
-    if let Some(cached) = with_state(live, |st| st.venues.get(&key).cloned()) {
+    let known = |live: &LiveSession| with_state(live, |st| st.venues.get(&key).cloned());
+    if let Some(cached) = known(live) {
         return cached;
     }
-
-    let mut found =
-        match live.load_nearby_venues_via_bot(DEFAULT_VENUE_BOT_USERNAME, lat, lon, query) {
-            Ok(list) => list,
-            Err(err) => {
-                debug!(error = %err, "inline venue bot query failed; trying contacts.getLocated");
-                Vec::new()
-            }
-        };
-
-    if found.is_empty() {
-        match live.load_nearby_venues_located(lat, lon) {
-            Ok(list) => found = list,
-            Err(err) => {
-                debug!(error = %err, "contacts.getLocated failed");
-            }
-        }
-    }
-
-    with_state(live, |st| {
-        st.venues.insert(key, found.clone());
+    // Asked again in every frame while the box is open.
+    let (query, place) = (query.to_owned(), key.clone());
+    live.load_named(format!("venues {key}"), move |live| {
+        let found = find_nearby_venues(live, lat, lon, &query);
+        with_state(live, |st| st.venues.insert(place, found));
+        Ok(())
     });
-    found
+    known(live).unwrap_or_default()
+}
+
+fn find_nearby_venues(live: &LiveSession, lat: f64, lon: f64, query: &str) -> Vec<VenueItem> {
+    let found = match live.load_nearby_venues_via_bot(DEFAULT_VENUE_BOT_USERNAME, lat, lon, query) {
+        Ok(list) => list,
+        Err(err) => {
+            debug!(error = %err, "inline venue bot query failed; trying contacts.getLocated");
+            Vec::new()
+        }
+    };
+    if !found.is_empty() {
+        return found;
+    }
+    live.load_nearby_venues_located(lat, lon)
+        .unwrap_or_else(|err| {
+            debug!(error = %err, "contacts.getLocated failed");
+            Vec::new()
+        })
 }
 
 fn search_public_posts_for_dialogs(live: &LiveSession, request: &SearchRequest) -> SearchResults {

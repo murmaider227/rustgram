@@ -1128,3 +1128,194 @@ fn cpal_device_enumeration_skips_when_no_audio_device() {
         .open_cpal_device(DeviceType::Playback)
         .expect("open default playback device");
 }
+
+/// A player as a chat, a window or an account has one, with a song and a voice message to play.
+fn player_with(
+    first: u64,
+) -> (
+    PlayerInstance,
+    Arc<Mutex<MixerCore>>,
+    AudioMsgId,
+    AudioMsgId,
+) {
+    let source = Arc::new(MemoryAudioSource::new());
+    let wav = |secs| {
+        encode_wav_pcm_s16le(
+            &f32_to_i16(&generate_sine_f32(330.0, 44_100, secs, 2, 0.4)),
+            44_100,
+            2,
+        )
+    };
+    let song = make_audio(first, first as i64, MediaKind::AudioFile);
+    let voice = make_audio(first + 1, first as i64 + 1, MediaKind::VoiceMessage);
+    source.insert(song.document_id, wav(5.0), Some("wav".into()));
+    source.insert(voice.document_id, wav(0.3), Some("wav".into()));
+    let mixer = Arc::new(Mutex::new(MixerCore::new()));
+    let player = PlayerInstance::new(
+        Arc::clone(&mixer),
+        None,
+        source,
+        Arc::new(InMemoryPositionStore::new()),
+        Arc::new(InMemoryPlaylistProvider::new()),
+    );
+    (player, mixer, song, voice)
+}
+
+/// `Media::Player::Instance` is one for the program: a song takes the place of the one that another
+/// chat, window or account plays.
+#[test]
+fn two_players_never_sound_together() {
+    let sounds =
+        |player: &PlayerInstance| player.get_state(AudioType::Song).state.show_pause_icon();
+    let (mut one, _, first, _) = player_with(1);
+    let (mut two, _, second, _) = player_with(11);
+    one.play_item(first, None).unwrap();
+    two.play_item(second, None).unwrap();
+    assert!(sounds(&two) && !sounds(&one));
+    assert!(one.is_taken_over() && !one.current(AudioType::Song).is_valid());
+    // The keys of the first one have nothing to start any more.
+    one.play_pause(AudioType::Song).unwrap();
+    assert!(sounds(&two) && !sounds(&one));
+
+    // A paused song is replaced too, and does not come back by itself.
+    two.pause(AudioType::Song);
+    one.play_item(first, None).unwrap();
+    assert!(sounds(&one) && two.is_taken_over());
+    drop(two);
+    assert!(sounds(&one) && !one.is_taken_over());
+}
+
+#[test]
+fn a_song_waits_for_the_voice_message_of_another_player() {
+    let (mut one, _, song, _) = player_with(1);
+    let (mut two, mixer, _, voice) = player_with(11);
+    let song_state = |player: &PlayerInstance| player.get_state(AudioType::Song).state;
+    one.play_item(song, None).unwrap();
+    two.play_item(voice, None).unwrap();
+    assert!(song_state(&one).is_paused_or_pausing());
+
+    // It ends on a device that nobody tells about it.
+    let mut buffer = vec![0.0_f32; 4800 * 2];
+    for _ in 0..10 {
+        let _ = mixer.lock().unwrap().render_stereo_48k(&mut buffer);
+        two.follow_mixer().unwrap();
+    }
+    assert!(two.get_state(AudioType::Voice).state.is_stopped());
+    assert!(song_state(&one).show_pause_icon(), "the song goes on");
+
+    // A song that the person stopped while it waited stays silent.
+    two.play_item(voice, None).unwrap();
+    one.stop(AudioType::Song, false);
+    two.stop(AudioType::Voice, false);
+    assert!(song_state(&one).is_stopped());
+}
+
+/// One chat with three songs and two voice messages, for a device that nobody tells about an end.
+struct Playlist {
+    player: PlayerInstance,
+    mixer: Arc<Mutex<MixerCore>>,
+    source: Arc<MemoryAudioSource>,
+    songs: [AudioMsgId; 3],
+    voices: [AudioMsgId; 2],
+}
+
+fn playlist_player() -> Playlist {
+    let source = Arc::new(MemoryAudioSource::new());
+    let playlists = Arc::new(InMemoryPlaylistProvider::new());
+    let mixer = Arc::new(Mutex::new(MixerCore::new()));
+    let wav = |seconds: f64| {
+        let sound = generate_sine_f32(330.0, 44_100, seconds, 2, 0.4);
+        encode_wav_pcm_s16le(&f32_to_i16(&sound), 44_100, 2)
+    };
+    let songs = [1, 2, 3].map(|id| make_audio(300 + id, id as i64, MediaKind::AudioFile));
+    let voices = [4, 5].map(|id| make_audio(300 + id, id as i64, MediaKind::VoiceMessage));
+    let ctx = PlaylistContext {
+        peer_id: PeerId(100),
+        ..PlaylistContext::default()
+    };
+    for (kind, tracks) in [
+        (AudioType::Song, &songs[..]),
+        (AudioType::Voice, &voices[..]),
+    ] {
+        for track in tracks {
+            source.insert(track.document_id, wav(0.2), Some("wav".into()));
+        }
+        let entries = tracks.iter().copied().map(PlaylistEntry::new).collect();
+        playlists.set_playlist(ctx, kind, entries);
+    }
+    let player = PlayerInstance::new(
+        Arc::clone(&mixer),
+        None,
+        Arc::clone(&source) as _,
+        Arc::new(InMemoryPositionStore::new()),
+        playlists,
+    );
+    Playlist {
+        player,
+        mixer,
+        source,
+        songs,
+        voices,
+    }
+}
+
+fn sound_for(mixer: &Arc<Mutex<MixerCore>>, player: &mut PlayerInstance, ms: usize) {
+    let mut buffer = vec![0.0_f32; 480 * 2];
+    for _ in 0..ms / 10 {
+        let _ = mixer.lock().unwrap().render_stereo_48k(&mut buffer);
+        player.follow_mixer().unwrap();
+    }
+}
+
+#[test]
+fn every_song_of_a_list_starts_after_the_one_before() {
+    let Playlist {
+        mut player,
+        mixer,
+        songs,
+        ..
+    } = playlist_player();
+    player.play_item(songs[0], None).unwrap();
+    let mut heard = vec![songs[0]];
+    for _ in 0..100 {
+        sound_for(&mixer, &mut player, 10);
+        let now = player.current(AudioType::Song);
+        if heard.last() != Some(&now) {
+            heard.push(now);
+        }
+    }
+    assert_eq!(heard, songs);
+}
+
+#[test]
+fn a_file_that_does_not_open_ends_the_list_once_and_the_song_goes_on() {
+    let Playlist {
+        mut player,
+        mixer,
+        source,
+        songs,
+        voices,
+    } = playlist_player();
+    let long = f32_to_i16(&generate_sine_f32(330.0, 44_100, 9.0, 2, 0.4));
+    let long = encode_wav_pcm_s16le(&long, 44_100, 2);
+    source.insert(songs[0].document_id, long, Some("wav".into()));
+    source.remove(voices[1].document_id);
+    player.play_item(songs[0], None).unwrap();
+    player.play_item(voices[0], None).unwrap();
+    let song = |player: &PlayerInstance| player.get_state(AudioType::Song).state;
+    assert!(song(&player).is_paused_or_pausing());
+    let _ = player.take_events();
+    sound_for(&mixer, &mut player, 1_000);
+    let events = player.take_events();
+    let tried = |event: &&PlayerEvent| matches!(event, PlayerEvent::SwitchToNext { .. });
+    assert_eq!(
+        events.iter().filter(tried).count(),
+        1,
+        "not again and again"
+    );
+    assert!(song(&player).show_pause_icon(), "the song waits no longer");
+
+    // Clicked by the person, it does not silence the song either.
+    assert!(player.play_item(voices[1], None).is_err());
+    assert!(song(&player).show_pause_icon());
+}

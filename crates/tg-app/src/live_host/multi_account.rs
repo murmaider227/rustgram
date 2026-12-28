@@ -811,6 +811,26 @@ impl MultiAccountWorkspaceHost {
         }
     }
 
+    /// Before the account in `slot_index` goes: its music stops, that of another one goes back.
+    fn leave_player(&mut self, slot_index: i32) {
+        let mut owner = None;
+        for (&slot, entry) in &mut self.accounts {
+            let window = entry.workspace.controller_mut();
+            if slot == slot_index {
+                owner = window
+                    .main_widget()
+                    .history()
+                    .media_runtime()
+                    .visiting_account();
+            } else {
+                window.stop_player_of(slot_index);
+            }
+        }
+        if let Some(owner) = owner {
+            self.carry_player(slot_index, owner);
+        }
+    }
+
     /// Removes an account slot, shutting down its auxiliary hosts and `SessionRuntime`.
     ///
     /// If the removed slot was active, automatically switches `active_slot` to another remaining
@@ -819,6 +839,7 @@ impl MultiAccountWorkspaceHost {
         if let Ok(mut guard) = self.notify_state.lock() {
             guard.remove_slot(slot_index);
         }
+        self.leave_player(slot_index);
         if let Some(mut removed) = self.accounts.remove(&slot_index) {
             removed.workspace.controller_mut().set_native_hwnd(0);
             // Release SQLite/blob file handles before AccountManager wipes the cache directory,
@@ -881,6 +902,7 @@ impl MultiAccountWorkspaceHost {
                 prev.workspace.controller_mut().set_native_hwnd(0);
                 prev.workspace.controller_mut().pause_recordings();
             }
+            self.carry_player(self.active_slot, slot_index);
             self.active_slot = slot_index;
             if let Some(next) = self.accounts.get_mut(&slot_index) {
                 next.workspace
@@ -902,6 +924,21 @@ impl MultiAccountWorkspaceHost {
             self.sync_tray_and_menus();
         }
         true
+    }
+
+    /// What plays goes on in the window of the account that comes (`Media::Player::Instance`).
+    fn carry_player(&mut self, from: i32, to: i32) {
+        let mut windows = [None, None];
+        for (&slot, entry) in &mut self.accounts {
+            if slot == from {
+                windows[0] = Some(entry.workspace.controller_mut());
+            } else if slot == to {
+                windows[1] = Some(entry.workspace.controller_mut());
+            }
+        }
+        if let [Some(left), Some(next)] = windows {
+            left.carry_player_to(next, (from, to));
+        }
     }
 
     /// Returns the currently active account slot index.
@@ -1210,6 +1247,18 @@ impl MultiAccountWorkspaceHost {
             }
         }
 
+        // A call of any account: what sounds waits for its end.
+        for (slot, entry) in &mut self.accounts {
+            if *slot != self.active_slot {
+                entry.workspace.calls_host_mut().follow_unseen_call();
+            }
+        }
+        let mut entries = self.accounts.values();
+        let in_call = entries.any(|entry| entry.workspace.calls_host().is_in_call());
+        for entry in self.accounts.values_mut() {
+            entry.workspace.controller_mut().set_in_call(in_call);
+        }
+
         // 2. Sync MainMenu accounts list, tray accounts menu, and summed unread counters.
         self.sync_tray_and_menus();
 
@@ -1364,8 +1413,16 @@ impl MultiAccountWorkspaceHost {
                     .workspace
                     .live_session()
                     .settings_changed_elsewhere(&ev);
-                if matches!(ev, SessionEvent::Ready) {
-                    entry.workspace.live_session_mut().refresh_cached_views();
+                match ev {
+                    SessionEvent::Ready => {
+                        entry.workspace.live_session_mut().refresh_cached_views();
+                    }
+                    // `show` logs out, as soon as the accounts are on screen again.
+                    SessionEvent::ForceLogout { .. } => {
+                        let state = entry.workspace.live_session().bridge_state();
+                        state.push_session_event(ev);
+                    }
+                    _ => {}
                 }
             }
         }

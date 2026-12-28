@@ -99,7 +99,9 @@ fn a_reply_to_a_photo_shows_the_media_text_and_the_inline_thumbnail() {
             reply_to(22, 12),
         ],
     );
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
 
     let photo = reply_header(&slice.messages, 20);
     assert_eq!(photo.preview_text, tg_lang::tr::lng_in_dlg_photo());

@@ -8,7 +8,9 @@
 
 use std::borrow::Cow;
 
-use tg_app_core::history::sections_model::{LinkPage, LinkPreviewData, PageFacts, PreviewPhoto};
+use tg_app_core::history::sections_model::{
+    LinkPage, LinkPreviewData, PageFacts, PreviewPhoto, SizeToSend,
+};
 use tg_data::{DocumentKind, MediaWebPageFlags, Session, WebPageData};
 
 /// Site-name line of the preview block (`WebPageData::displayedSiteName`): the page's own site
@@ -208,6 +210,7 @@ pub fn preview_photo(page: &WebPageData) -> Option<PreviewPhoto> {
 #[must_use]
 pub fn page_facts(page: &WebPageData) -> PageFacts {
     PageFacts {
+        size: SizeToSend::AsShown,
         opens_inside: page.flags.contains(MediaWebPageFlags::HAS_IV)
             || page.kind == "telegram_botapp",
         video_secs: (page.kind == "video").then_some(page.duration),

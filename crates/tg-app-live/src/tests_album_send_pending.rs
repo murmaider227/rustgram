@@ -276,11 +276,13 @@ fn local_bubbles(
     live: &LiveSession,
     peer: PeerId,
 ) -> Vec<tg_app_core::history::backend::HistoryMessage> {
-    HistoryBackend::load_slice_around(live, peer, MsgId::SHOW_AT_END, 50, 0)
-        .messages
-        .into_iter()
-        .filter(|m| crate::convert::to_data_msg(m.id).is_client())
-        .collect()
+    crate::window_waits::in_background(|| {
+        HistoryBackend::load_slice_around(live, peer, MsgId::SHOW_AT_END, 50, 0)
+    })
+    .messages
+    .into_iter()
+    .filter(|m| crate::convert::to_data_msg(m.id).is_client())
+    .collect()
 }
 
 fn drain_until(

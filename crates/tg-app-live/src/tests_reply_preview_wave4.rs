@@ -423,12 +423,14 @@ pub(super) fn tl_photo_media(id: i64) -> tl_enums::MessageMedia {
 }
 
 fn header(live: &crate::LiveSession, id: i32) -> ReplyHeader {
-    live.load_slice_around(user_peer(), MsgId::SHOW_AT_END, 50, 0)
-        .messages
-        .iter()
-        .find(|m| m.id.0 == id)
-        .and_then(|m| m.reply.clone())
-        .unwrap_or_else(|| panic!("message {id} has no reply header"))
+    crate::window_waits::in_background(|| {
+        live.load_slice_around(user_peer(), MsgId::SHOW_AT_END, 50, 0)
+    })
+    .messages
+    .iter()
+    .find(|m| m.id.0 == id)
+    .and_then(|m| m.reply.clone())
+    .unwrap_or_else(|| panic!("message {id} has no reply header"))
 }
 
 fn file_answer(bytes: &[u8]) -> Vec<u8> {

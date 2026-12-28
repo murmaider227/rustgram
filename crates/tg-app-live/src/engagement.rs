@@ -36,6 +36,7 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, warn};
 
+use crate::bridge::LiveBridgeState;
 use crate::chat_actions::{Change, Lane, Thing};
 use crate::convert::{
     from_data_msg, from_data_peer, message_to_history_message, to_data_msg, to_data_peer,
@@ -109,6 +110,8 @@ struct LiveEngagementState {
     incremented_views: HashMap<PeerId, HashSet<MsgId>>,
     to_increment_views: HashMap<PeerId, BTreeSet<MsgId>>,
     views_due_at_ms: HashMap<PeerId, u64>,
+    /// Chats whose posts are being counted (`ViewsManager::_incrementRequests`, `_incrementTimer`).
+    counting_views: HashSet<PeerId>,
     extended_media_polls: HashMap<PeerId, PendingExtendedMediaPoll>,
     // UnreadThings (`api_unread_things.cpp` / `history_unread_things.cpp`)
     unread_mentions: HashMap<UnreadThingsScope, UnreadThingsListState>,
@@ -437,6 +440,73 @@ pub(crate) fn schedule_message_views_increment(
             .views_due_at_ms
             .insert(peer_id, now.saturating_add(VIEWS_SEND_TIMEOUT_MS));
     }
+    let Some(peer) = live.input_peer(peer_id) else {
+        return;
+    };
+    if !guard.counting_views.insert(peer_id) {
+        return;
+    }
+    drop(guard);
+    let work = count_views(
+        live.runtime().rpc().clone(),
+        Arc::downgrade(live.runtime().session()),
+        Arc::clone(live.bridge_state()),
+        state,
+        peer_id,
+        peer,
+    );
+    live.runtime().tokio_handle().spawn(work);
+}
+
+/// Sends the views of `peer_id` that are collected each second, one request at a time, until there
+/// are none (`ViewsManager::viewsIncrement`). What is refused is not sent again.
+async fn count_views<C: RpcClient>(
+    rpc: C,
+    session: Weak<RwLock<Session>>,
+    bridge: Arc<LiveBridgeState>,
+    state: Arc<Mutex<LiveEngagementState>>,
+    peer_id: PeerId,
+    peer: tl_enums::InputPeer,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(VIEWS_SEND_TIMEOUT_MS)).await;
+        let ids: Vec<MsgId> = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.views_due_at_ms.remove(&peer_id);
+            let ids = guard.to_increment_views.remove(&peer_id);
+            let ids = ids.map(|ids| ids.into_iter().collect::<Vec<_>>());
+            let ids = ids.unwrap_or_default();
+            if ids.is_empty() {
+                guard.counting_views.remove(&peer_id);
+                return;
+            }
+            ids
+        };
+        let request = tl_fns::messages::GetMessagesViews {
+            peer: peer.clone(),
+            id: ids.iter().map(|id| id.0).collect(),
+            increment: true,
+        };
+        let answer = tokio::time::timeout(ENGAGEMENT_RPC_TIMEOUT, rpc.invoke(&request)).await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        match answer {
+            Ok(Ok(answer)) => {
+                let mut session = session.write().await;
+                let changed = !apply_views(&mut session, peer_id, &ids, answer).is_empty();
+                drop(session);
+                if changed {
+                    bridge.notify_ui();
+                }
+            }
+            Ok(Err(error)) => {
+                let error: InvocationError = error.into();
+                debug!(%error, "views were not counted");
+            }
+            Err(_) => debug!("views were not counted: no answer"),
+        }
+    }
 }
 
 /// Clears the per-peer incremented views deduplication cache
@@ -509,68 +579,76 @@ pub(crate) fn get_messages_views(
         },
     )?;
 
-    let tl_enums::messages::MessageViews::MessageViews(data) = resp;
-    let data_peer = to_data_peer(peer_id);
-    let mut infos = Vec::new();
-
-    live.write_session(|session| {
-        apply_tl_users_and_chats(session, &data.users, &data.chats);
-        // Exact tdesktop length guard (`api/api_views.cpp:208`).
-        if msg_ids.len() != data.views.len() {
-            warn!(
-                requested = msg_ids.len(),
-                received = data.views.len(),
-                "messages.getMessagesViews returned mismatched views vector length"
-            );
-            return;
-        }
-        for (&msg_id, mv) in msg_ids.iter().zip(data.views.iter()) {
-            let tl_enums::MessageViews::MessageViews(v) = mv;
-            let full_id = DataFullMsgId::new(data_peer, to_data_msg(msg_id));
-            if let Some(views) = v.views {
-                session.update_message_views(full_id, views);
-            }
-            if let Some(forwards) = v.forwards {
-                session.update_message_forwards(full_id, forwards);
-            }
-            let (replies_count, comments, discussion_channel_id, max_id, read_max_id) =
-                match v.replies.as_ref() {
-                    Some(tl_enums::MessageReplies::MessageReplies(r)) => {
-                        if let Some(msg) = session.message_mut(full_id)
-                            && msg.replies_count != Some(r.replies)
-                        {
-                            msg.replies_count = Some(r.replies);
-                            session
-                                .changes()
-                                .message_updated(full_id, MessageUpdateFlags::EDITED);
-                        }
-                        (
-                            Some(r.replies),
-                            r.comments,
-                            r.channel_id,
-                            r.max_id.map(MsgId),
-                            r.read_max_id.map(MsgId),
-                        )
-                    }
-                    None => (None, false, None, None, None),
-                };
-            infos.push(MessageViewsInfo {
-                msg_id,
-                views: v.views,
-                forwards: v.forwards,
-                replies_count,
-                comments,
-                discussion_channel_id,
-                max_id,
-                read_max_id,
-            });
-        }
-    });
-
+    let infos = live.write_session(|session| apply_views(session, peer_id, msg_ids, resp));
     if !infos.is_empty() {
         live.bridge_state().notify_ui();
     }
     Ok(infos)
+}
+
+/// Takes what the server says about the posts `msg_ids`: views, forwards and answers
+/// (`ViewsManager::done`).
+fn apply_views(
+    session: &mut Session,
+    peer_id: PeerId,
+    msg_ids: &[MsgId],
+    resp: tl_enums::messages::MessageViews,
+) -> Vec<MessageViewsInfo> {
+    let tl_enums::messages::MessageViews::MessageViews(data) = resp;
+    let data_peer = to_data_peer(peer_id);
+    let mut infos = Vec::new();
+    apply_tl_users_and_chats(session, &data.users, &data.chats);
+    // Exact tdesktop length guard (`api/api_views.cpp:208`).
+    if msg_ids.len() != data.views.len() {
+        warn!(
+            requested = msg_ids.len(),
+            received = data.views.len(),
+            "messages.getMessagesViews returned mismatched views vector length"
+        );
+        return infos;
+    }
+    for (&msg_id, mv) in msg_ids.iter().zip(data.views.iter()) {
+        let tl_enums::MessageViews::MessageViews(v) = mv;
+        let full_id = DataFullMsgId::new(data_peer, to_data_msg(msg_id));
+        if let Some(views) = v.views {
+            session.update_message_views(full_id, views);
+        }
+        if let Some(forwards) = v.forwards {
+            session.update_message_forwards(full_id, forwards);
+        }
+        let (replies_count, comments, discussion_channel_id, max_id, read_max_id) =
+            match v.replies.as_ref() {
+                Some(tl_enums::MessageReplies::MessageReplies(r)) => {
+                    if let Some(msg) = session.message_mut(full_id)
+                        && msg.replies_count != Some(r.replies)
+                    {
+                        msg.replies_count = Some(r.replies);
+                        session
+                            .changes()
+                            .message_updated(full_id, MessageUpdateFlags::EDITED);
+                    }
+                    (
+                        Some(r.replies),
+                        r.comments,
+                        r.channel_id,
+                        r.max_id.map(MsgId),
+                        r.read_max_id.map(MsgId),
+                    )
+                }
+                None => (None, false, None, None, None),
+            };
+        infos.push(MessageViewsInfo {
+            msg_id,
+            views: v.views,
+            forwards: v.forwards,
+            replies_count,
+            comments,
+            discussion_channel_id,
+            max_id,
+            read_max_id,
+        });
+    }
+    infos
 }
 
 /// Queues `msg_ids` for `messages.getExtendedMedia` polling (`ViewsManager::pollExtendedMedia`

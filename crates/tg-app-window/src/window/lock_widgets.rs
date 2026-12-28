@@ -87,6 +87,8 @@ impl PasscodeLockWidget {
         self.error.clear();
         self.deriving = false;
         self.request_focus = true;
+        // An answer to the question of an earlier lock does not open this one.
+        self.hello_pending = None;
     }
 
     /// Configures whether Windows Hello biometric/PIN unlock is enabled for this lock screen.
@@ -331,6 +333,7 @@ impl PasscodeLockWidget {
                                 .password(true)
                                 .hint_text(strings.passcode_placeholder()),
                         );
+                        tg_ui::widgets::input_field::forget_undo(ui.ctx(), edit.id);
                         // `setInnerFocus`: after Escape or a box it has the keyboard again.
                         // Not in the frame of Enter, which is looked at below.
                         let nobody = !ui.input(|i| i.key_pressed(Key::Enter))
@@ -470,5 +473,55 @@ mod tests {
             PasscodeAttempt::Unlocked
         );
         assert_eq!(lock.bad_tries, 0);
+    }
+
+    /// The question of Windows Hello can stay open while the passcode is typed: its answer does not
+    /// open the next lock.
+    #[test]
+    fn an_answer_of_windows_hello_does_not_open_a_later_lock() {
+        use tg_platform::windows_hello::FakeWindowsHelloVerifier;
+        let mut lock = PasscodeLockWidget::new();
+        lock.set_system_unlock_enabled(true);
+        let verifier = FakeWindowsHelloVerifier::available_verified();
+        lock.set_windows_hello_verifier(Some(Arc::new(verifier)));
+        assert_eq!(lock.start_windows_hello_unlock(None), PasscodeAttempt::Busy);
+        lock.input = "4242".to_owned();
+        let typed = lock.try_passcode("4242", Instant::now(), &EnglishStrings);
+        assert_eq!(typed, PasscodeAttempt::Unlocked);
+        lock.reset_on_lock();
+        let late = lock.wait_windows_hello_unlock(Duration::from_secs(5), &EnglishStrings);
+        assert_eq!(late, None);
+    }
+
+    /// The passcode that opened the program does not come back with Ctrl+Z when it is locked again.
+    #[test]
+    fn the_typed_passcode_cannot_be_brought_back() {
+        use tg_app_core::stand_in::theme::ThemeMode;
+        let palette = Palette::for_mode(ThemeMode::Day);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(500.0, 600.0))
+            .build_ui_state(
+                move |ui, (lock, opened): &mut (PasscodeLockWidget, u32)| {
+                    if lock.show(ui, "4242", &palette, &EnglishStrings).is_some() {
+                        *opened += 1;
+                        lock.reset_on_lock();
+                    }
+                },
+                (PasscodeLockWidget::new(), 0),
+            );
+        h.run_steps(3);
+        for digit in ["4", "2", "4", "2"] {
+            h.event(egui::Event::Text(digit.to_owned()));
+            h.run_steps(20);
+        }
+        h.run_steps(60);
+        h.key_press(Key::Enter);
+        h.run_steps(5);
+        assert_eq!(h.state().1, 1, "the passcode is right");
+        for _ in 0..3 {
+            h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Z);
+            h.run_steps(2);
+            assert!(h.state().0.input.is_empty(), "nothing comes back");
+        }
     }
 }

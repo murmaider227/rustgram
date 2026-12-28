@@ -1239,6 +1239,9 @@ fn history_contacts_live_fetches_get_contacts() {
         }),
     );
 
+    let limit = std::time::Duration::from_secs(10);
+    let _ = HistoryBackend::contacts(&h.live);
+    assert!(h.live.wait_for_lists(limit));
     let contacts = HistoryBackend::contacts(&h.live);
     assert_eq!(contacts.len(), 2);
     assert_eq!(contacts[0].first_name, "Beta");
@@ -1312,7 +1315,12 @@ fn history_nearby_venues_inline_bot_and_get_located_fallback() {
         }),
     );
 
-    let venues = HistoryBackend::nearby_venues_for_coords(&h.live, 37.7749, -122.4194, "coffee");
+    let near = |lat, lon, query| {
+        let _ = HistoryBackend::nearby_venues_for_coords(&h.live, lat, lon, query);
+        assert!(h.live.wait_for_lists(std::time::Duration::from_secs(10)));
+        HistoryBackend::nearby_venues_for_coords(&h.live, lat, lon, query)
+    };
+    let venues = near(37.7749, -122.4194, "coffee");
     assert_eq!(venues.len(), 1);
     assert_eq!(venues[0].id, "fsq_001");
     assert_eq!(venues[0].title, "Central Roastery");
@@ -1349,7 +1357,7 @@ fn history_nearby_venues_inline_bot_and_get_located_fallback() {
         }),
     );
 
-    let fallback_venues = HistoryBackend::nearby_venues_for_coords(&h.live, 48.8566, 2.3522, "");
+    let fallback_venues = near(48.8566, 2.3522, "");
     assert_eq!(fallback_venues.len(), 1);
     assert_eq!(fallback_venues[0].title, "Downtown Plaza Group");
     assert_eq!(fallback_venues[0].address, "250 m away");

@@ -421,7 +421,8 @@ fn live_send_and_edit_rich_message_request_shape_with_fake_rpc() {
     );
 
     // Confirm `load_slice_around` re-attaches the cached rich payload onto history messages.
-    let slice = live.load_slice_around(peer_id, MsgId(77), 5, 5);
+    let slice =
+        crate::window_waits::in_background(|| live.load_slice_around(peer_id, MsgId(77), 5, 5));
     assert!(
         slice
             .messages

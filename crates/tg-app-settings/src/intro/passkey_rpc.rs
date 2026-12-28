@@ -66,11 +66,11 @@ pub async fn init_passkey_login_async(
     Ok((login_data, initial_dc))
 }
 
-/// Calls `auth.finishPasskeyLogin` on the user's home DC encoded in `result.user_handle`.
+/// Calls `auth.finishPasskeyLogin` on the user's home DC encoded in `result.user_handle`. That DC
+/// is told where the login began, and with which key: it asks there for the challenge.
 pub async fn finish_passkey_login_async(
     rpc: &dyn DynIntroRpc,
     initial_dc: DcId,
-    from_auth_key_id: Option<i64>,
     result: &LoginResult,
 ) -> Result<tl_enums::auth::Authorization, ApiError> {
     let (user_dc, credential) = build_login_credential_tl(result).map_err(|_| {
@@ -79,11 +79,13 @@ pub async fn finish_passkey_login_async(
         ))
     })?;
 
+    // `0` when there is no key, as in Telegram Desktop.
+    let from_auth_key_id = rpc.auth_key_id(initial_dc).unwrap_or(0);
     rpc.set_main_dc_id(user_dc);
     let req = tl_fns::auth::FinishPasskeyLogin {
         credential,
-        from_dc_id: from_auth_key_id.map(|_| initial_dc),
-        from_auth_key_id,
+        from_dc_id: Some(initial_dc),
+        from_auth_key_id: Some(from_auth_key_id),
     };
     rpc.auth_finish_passkey_login(user_dc, req)
         .await

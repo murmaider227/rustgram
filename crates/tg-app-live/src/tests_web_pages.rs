@@ -135,7 +135,9 @@ fn chat_with(till: i32) -> (FakeRpcClient, LiveSession) {
 }
 
 fn shown(live: &LiveSession, id: i32) -> HistoryMessage {
-    let slice = live.load_slice_around(user(), MsgId::SHOW_AT_END, 30, 30);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(user(), MsgId::SHOW_AT_END, 30, 30)
+    });
     let message = slice.messages.into_iter().find(|m| m.id.0 == id);
     message.expect("message")
 }
@@ -336,6 +338,43 @@ fn a_typed_link_waits_for_its_page_and_shows_it_when_it_comes() {
     assert!(page.can_resize && !page.is_video);
     assert_eq!(page.shown.url, LINK);
     assert_eq!(asked_for_links(&rpc), [LINK], "asked for once");
+}
+
+/// The clock of the computer is an hour wrong: the server says until when a page is made, and its
+/// clock counts.
+#[test]
+fn a_wrong_clock_of_the_computer_changes_nothing() {
+    for shift in [-3600, 3600] {
+        let (rpc, live) = chat_with(now_unix_i32() + 7200);
+        rpc.set_time_shift(shift.into());
+        let server_now = now_unix_i32() + shift;
+        answers_with(&rpc, vec![pending(server_now + 60)]);
+        assert!(wait_until(|| matches!(
+            live.link_page(LINK),
+            LinkPreviewAnswer::BeingMade { ask_in: 50..=60 }
+        )));
+        rpc.push_updates(page_comes());
+        assert!(wait_until(|| matches!(
+            live.link_page(LINK),
+            LinkPreviewAnswer::Page(_)
+        )));
+        assert_eq!(asked_for_links(&rpc), [LINK], "asked for once");
+    }
+    // A page in a message whose time is over there is asked for, though not by the clock here.
+    let (rpc, live) = chat_with(now_unix_i32() + 7200);
+    rpc.set_time_shift(3600);
+    let late = tl_enums::WebPage::Pending(tl_types::WebPagePending {
+        id: PAGE + 1,
+        url: None,
+        date: now_unix_i32() + 1800,
+    });
+    let message = tl_message(12, tl_user_peer(PEER_ID), PEER_ID, LINK, None);
+    let message = linked(message, late);
+    live.write_session(|session| {
+        tg_api::convert::apply_tl_message(session, &message);
+    });
+    let asked = || rpc.calls::<tl_fns::messages::GetMessages>();
+    assert!(wait_until(|| !asked().is_empty()));
 }
 
 #[test]

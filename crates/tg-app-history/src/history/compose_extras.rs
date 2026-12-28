@@ -38,7 +38,7 @@ use tg_platform::spellcheck::{
     DEFAULT_MAX_SUGGESTIONS, MisspelledRange, SpellChecker, is_system_spellchecker_supported,
 };
 use tg_text::emoji::{self, Section as EmojiSection};
-use tg_text::{EntityType, TextParseFlags, parse_entities};
+use tg_text::{EntityInText, EntityType, TextParseFlags, TextWithEntities, parse_entities};
 use tg_ui::fonts::{family_regular, family_semibold};
 use tg_ui::icons::paint_style_icon;
 use tg_ui::tg_style::st;
@@ -1582,6 +1582,8 @@ pub struct LinkPreviewEditorState {
     waits: bool,
     /// It is being made, and is asked for after so many seconds.
     being_made: Option<u32>,
+    /// Members of this group may not send previews (`ChatRestriction::EmbedLinks`).
+    is_forbidden: bool,
 }
 
 impl LinkPreviewEditorState {
@@ -1626,6 +1628,35 @@ impl LinkPreviewEditorState {
     #[must_use]
     pub const fn is_disabled(&self) -> bool {
         self.disabled_url.is_some()
+    }
+
+    /// Whether the message goes out without a preview: it was removed, or none may be sent here.
+    #[must_use]
+    pub const fn sends_none(&self) -> bool {
+        self.is_disabled() || self.is_forbidden
+    }
+
+    /// The page that goes with the message. One that was chosen and is not here yet goes along
+    /// with its address and with what was chosen for it (`WebpageProcessor::draftForSend`).
+    #[must_use]
+    pub fn page_to_send(&self) -> Option<LinkPreviewData> {
+        if self.sends_none() {
+            return None;
+        }
+        let choice = &self.choice;
+        let is_chosen = choice.manual || choice.above || choice.large.is_some();
+        self.preview.clone().or_else(|| {
+            (is_chosen && !choice.url.is_empty()).then(|| LinkPreviewData::awaited(choice))
+        })
+    }
+
+    /// Whether members may send previews here. While they may not, none is shown and what was
+    /// chosen is forgotten (`WebpageProcessor::checkPreview`, `previewRestricted`).
+    pub fn set_forbidden(&mut self, is_forbidden: bool) {
+        if is_forbidden {
+            self.clear();
+        }
+        self.is_forbidden = is_forbidden;
     }
 
     /// Returns `true` if a debounced preview lookup is currently waiting to fire.
@@ -1770,8 +1801,27 @@ impl LinkPreviewEditorState {
         now_ms: u64,
         backend: &dyn HistoryBackend,
     ) -> bool {
-        let links = extract_links(text);
-        if links.is_empty() && !(self.choice.manual && !text.trim().is_empty()) {
+        self.sync_links_debounced(
+            extract_links(text),
+            !text.trim().is_empty(),
+            now_ms,
+            backend,
+        )
+    }
+
+    /// [`Self::sync_from_text_debounced`] with the links that were found in a text with formatting
+    /// ([`links_to_send`]).
+    pub fn sync_links_debounced(
+        &mut self,
+        links: Vec<String>,
+        has_text: bool,
+        now_ms: u64,
+        backend: &dyn HistoryBackend,
+    ) -> bool {
+        if self.is_forbidden {
+            return false;
+        }
+        if links.is_empty() && !(self.choice.manual && has_text) {
             // `checkPreview`: without a link nothing is removed any more.
             self.clear();
             return false;
@@ -1833,13 +1883,87 @@ pub fn extract_first_url(text: &str) -> Option<String> {
 /// The links of `text`, each once (`MessageLinksParser`).
 #[must_use]
 pub fn extract_links(text: &str) -> Vec<String> {
+    each_once(link_ranges(text))
+}
+
+/// The addresses in their order, each once.
+#[must_use]
+pub fn each_once(found: Vec<(std::ops::Range<usize>, String)>) -> Vec<String> {
     let mut links = Vec::new();
-    for (_, link) in link_ranges(text) {
+    for (_, link) in found {
         if !links.contains(&link) {
             links.push(link);
         }
     }
     links
+}
+
+/// Where the links of a text are that is about to be sent, in bytes, and their addresses, in
+/// their order: the ones behind words too, and none inside of code (`MessageLinksParser::parse`,
+/// which works on the tags of the field).
+#[must_use]
+pub fn links_to_send(text: &TextWithEntities) -> Vec<(std::ops::Range<usize>, String)> {
+    let length = tg_text::utf16_len(&text.text);
+    let place = |entity: &EntityInText| tg_ui::entity_bounds::entity_utf16_range(entity, length);
+    // A link that is seen may be bold or quoted; inside of anything else it is no link.
+    let hides_links = |kind: EntityType| {
+        matches!(
+            kind,
+            EntityType::Code
+                | EntityType::Pre
+                | EntityType::CustomUrl
+                | EntityType::MentionName
+                | EntityType::CustomEmoji
+                | EntityType::FormattedDate
+        )
+    };
+    let hiding: Vec<_> = text
+        .entities
+        .iter()
+        .filter(|entity| hides_links(entity.entity_type()))
+        .filter_map(place)
+        .collect();
+    let mut found = Vec::new();
+    for entity in &text.entities {
+        let Some(range) = place(entity) else {
+            continue;
+        };
+        let start = tg_text::utf16_to_utf8_offset(&text.text, range.start);
+        let end = tg_text::utf16_to_utf8_offset(&text.text, range.end);
+        let Some((start, end)) = start.zip(end) else {
+            continue;
+        };
+        let link = match entity.entity_type() {
+            EntityType::Url => {
+                let is_hidden =
+                    |h: &std::ops::Range<usize>| h.start < range.end && range.start < h.end;
+                if hiding.iter().any(is_hidden) {
+                    continue;
+                }
+                with_scheme(&text.text[start..end])
+            }
+            // `IsValidMarkdownLink`, and not a person (`IsMentionLink`).
+            EntityType::CustomUrl => {
+                let link = entity.data();
+                if !link.contains(['.', ':']) || link.starts_with("mention://") {
+                    continue;
+                }
+                link.to_owned()
+            }
+            _ => continue,
+        };
+        found.push((start..end, link));
+    }
+    found.sort_by_key(|(range, _)| range.start);
+    found
+}
+
+fn with_scheme(link: &str) -> String {
+    if link.contains("://") {
+        link.to_owned()
+    } else {
+        format!("https://{link}")
+    }
 }
 
 /// Where the links of `text` are, in bytes, and their addresses.
@@ -1852,13 +1976,7 @@ pub fn link_ranges(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
         let range = tg_ui::entity_bounds::entity_utf16_range(entity, tg_text::utf16_len(text))?;
         let start = tg_text::utf16_to_utf8_offset(text, range.start)?;
         let end = tg_text::utf16_to_utf8_offset(text, range.end)?;
-        let link = &text[start..end];
-        let link = if link.contains("://") {
-            link.to_owned()
-        } else {
-            format!("https://{link}")
-        };
-        Some((start..end, link))
+        Some((start..end, with_scheme(&text[start..end])))
     })
     .collect()
 }

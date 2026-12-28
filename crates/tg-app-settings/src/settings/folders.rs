@@ -25,11 +25,11 @@ use super::folder_links::{
 };
 
 use super::backend::{
-    ChatFolder, FOLDER_TAG_COLORS, FolderIcon, FolderInviteLink, MAX_FOLDER_TITLE_LEN,
+    ChatFolder, FOLDER_TAG_COLORS, FolderIcon, FolderInviteLink, MAX_FOLDER_TITLE_LEN, PeerRef,
     SettingsBackend, SettingsQueue, SettingsRead,
 };
 use super::boxes::{BoxButton, Pressed, SettingsBox, box_error, box_row, confirm_box};
-use super::people::{PeoplePicker, Picked, PickerLook};
+use super::people::{PeoplePicker, Picked, PickerLook, RowMark, person_row, visible_rows};
 use super::privacy_box::link_row;
 use super::strings;
 use super::widgets::{
@@ -56,6 +56,8 @@ pub struct FoldersState {
     pub links_box: Option<FolderLinksBoxState>,
     /// The folder with links that is asked about: "Are you sure?".
     pub asks_delete: Option<ChatFolder>,
+    /// The box that asks which chats of a joined folder are left with it.
+    leaving: Option<Leaving>,
     /// Last deleted folder held for quick Undo restoration.
     pub last_deleted: Option<ChatFolder>,
     /// Most recently exported shareable folder link `(folder_id, url)`.
@@ -65,6 +67,20 @@ pub struct FoldersState {
     work: PageWork<Self>,
 }
 
+/// `ToggleChatsController` with `ToggleAction::Removing`.
+#[derive(Debug, Clone)]
+struct Leaving {
+    folder: ChatFolder,
+    /// The groups and channels of the folder; those the server suggests to leave come first.
+    chats: Vec<PeerRef>,
+    chosen: Vec<i64>,
+    error: Option<String>,
+}
+
+/// The chats of a joined folder, and which of them are suggested to be left.
+type Chats = (Vec<PeerRef>, Vec<i64>);
+
+const LEAVE: Task = ("leave", 0);
 const RESTORE: Task = ("restore", 0);
 const TAGS: Task = ("tags", 0);
 /// The form of a link: a new one or a changed one.
@@ -85,6 +101,10 @@ impl Page for FoldersState {
     fn show_error(&mut self, task: Task, text: String) {
         if task == CARD {
             self.editor_error = Some(text);
+        } else if task == LEAVE {
+            if let Some(leaving) = &mut self.leaving {
+                leaving.error = Some(text);
+            }
         } else if let Some(links) = self.links_box.as_mut() {
             links.error = Some(text);
         }
@@ -180,11 +200,89 @@ impl FoldersState {
                 if let Err(raw) = answer {
                     return Some(user_error::toast_error("folders", &raw));
                 }
-                if page.editing.as_ref().is_some_and(|open| open.id == id) {
-                    page.close_editor();
+                Some(page.deleted(folder))
+            },
+        );
+    }
+
+    /// Deletes a shared folder. When there are chats to leave with it, a box asks which
+    /// (`RemoveComplexChatFilter::request`).
+    fn delete_shared(&mut self, backend: &mut dyn SettingsBackend, folder: ChatFolder) {
+        let id = folder.id;
+        if self.work.is_busy(deleting(id)) {
+            return;
+        }
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            deleting(id),
+            move |backend| -> Result<Option<Chats>, String> {
+                let mut chats = backend.chats_of_joined_folder(id);
+                // Without an answer nothing is suggested.
+                let suggested = backend.leave_folder_suggestions(id).unwrap_or_default();
+                if chats.is_empty() {
+                    backend.delete_folder(id)?;
+                    return Ok(None);
                 }
-                let note = format!("{}: '{}'", tr::lng_filters_remove_yes(), folder.title);
-                page.last_deleted = Some(folder);
+                chats.sort_by_key(|chat| !suggested.contains(&chat.id));
+                let chosen = chats.iter().map(|chat| chat.id);
+                let chosen = chosen.filter(|id| suggested.contains(id)).collect();
+                Ok(Some((chats, chosen)))
+            },
+            move |page, answer, _| match answer {
+                Err(raw) => Some(user_error::toast_error("folders", &raw)),
+                Ok(Some((chats, chosen))) => {
+                    page.leaving = Some(Leaving {
+                        folder,
+                        chats,
+                        chosen,
+                        error: None,
+                    });
+                    None
+                }
+                Ok(None) => Some(page.deleted(folder)),
+            },
+        );
+    }
+
+    /// Folder and note after it was deleted.
+    fn deleted(&mut self, folder: ChatFolder) -> String {
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|open| open.id == folder.id)
+        {
+            self.close_editor();
+        }
+        let note = format!("{}: '{}'", tr::lng_filters_remove_yes(), folder.title);
+        self.last_deleted = Some(folder);
+        note
+    }
+
+    fn leave(&mut self, backend: &mut dyn SettingsBackend) {
+        let Some(leaving) = &mut self.leaving else {
+            return;
+        };
+        leaving.error = None;
+        let (id, peers) = (leaving.folder.id, leaving.chosen.clone());
+        let is_kept = peers.is_empty();
+        let folder = leaving.folder.clone();
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            LEAVE,
+            move |backend| backend.delete_folder_and_leave(id, &peers),
+            move |page, (), is_open| {
+                if is_open {
+                    page.leaving = None;
+                }
+                let note = page.deleted(folder);
+                if !is_kept {
+                    // The chats do not come back with the folder.
+                    page.last_deleted = None;
+                }
                 Some(note)
             },
         );
@@ -459,6 +557,7 @@ pub fn render_folders_section(
 
     show_edit_box(ui.ctx(), state, backend, colors);
     show_delete_question(ui.ctx(), state, backend, colors);
+    show_leaving(ui.ctx(), state, backend, colors);
 
     // My Folders list with reorder & delete controls.
     subsection_title(ui, &tr::lng_filters_subtitle(), colors);
@@ -728,8 +827,10 @@ pub fn render_folders_section(
         }
         if let Some(target) = delete_target {
             // `lng_filters_delete_sure`: "Restore" brings the folder back, but not its links.
-            if target.shareable {
+            if target.has_own_links {
                 state.asks_delete = Some(target);
+            } else if target.shareable {
+                state.delete_shared(backend, target);
             } else {
                 state.delete(backend, target);
             }
@@ -890,7 +991,77 @@ fn show_delete_question(
     if pressed == Pressed::Button(0)
         && let Some(folder) = folder
     {
-        state.delete(backend, folder);
+        state.delete_shared(backend, folder);
+    }
+}
+
+/// `ProcessFilterRemove`: which chats of the folder are left with it.
+fn show_leaving(
+    ctx: &Context,
+    state: &mut FoldersState,
+    backend: &mut dyn SettingsBackend,
+    colors: &dyn Colors,
+) {
+    let busy = state.work.is_busy(LEAVE);
+    let Some(leaving) = &mut state.leaving else {
+        return;
+    };
+    let count = leaving.chosen.len();
+    let done = if count == 0 {
+        tr::lng_filters_by_link_remove_button()
+    } else {
+        tr::lng_filters_by_link_and_quit_button(count as i64)
+    };
+    let pressed = SettingsBox::new("folder_leave", tr::lng_filters_by_link_remove())
+        .button(BoxButton::new(done).busy(busy))
+        .button(BoxButton::new(tr::lng_cancel()))
+        .show(
+            ctx,
+            colors,
+            |_| {},
+            |ui| {
+                super::work::lock_fields(ui, busy);
+                let sure = tr::lng_filters_by_link_remove_sure(&leaving.folder.title);
+                settings_divider_text(ui, &sure, colors);
+                let all = leaving.chats.len();
+                let quit = tr::lng_filters_by_link_quit(all as i64);
+                subsection_title(ui, &quit, colors);
+                let is_all = count == all;
+                let toggle = if is_all {
+                    tr::lng_filters_by_link_deselect()
+                } else {
+                    tr::lng_filters_by_link_select()
+                };
+                if all > 1 && link_row(ui, &toggle, colors) {
+                    let chats = leaving.chats.iter().filter(|_| !is_all);
+                    leaving.chosen = chats.map(|chat| chat.id).collect();
+                }
+                let chats = &leaving.chats;
+                visible_rows(
+                    ui,
+                    all,
+                    |n| chats[n].id,
+                    |ui, n| {
+                        let chat = &chats[n];
+                        let at = leaving.chosen.iter().position(|id| *id == chat.id);
+                        let mark = RowMark::Check(at.is_some());
+                        if person_row(ui, chat, None, mark, false, colors).is_some() {
+                            match at {
+                                Some(at) => drop(leaving.chosen.remove(at)),
+                                None => leaving.chosen.push(chat.id),
+                            }
+                        }
+                    },
+                );
+                settings_divider_text(ui, &tr::lng_filters_by_link_about_quit(), colors);
+                box_error(ui, leaving.error.as_deref(), colors);
+            },
+        );
+    if pressed == Pressed::Button(0) {
+        state.leave(backend);
+    } else if pressed.closes(1) {
+        state.work.forget(LEAVE);
+        state.leaving = None;
     }
 }
 

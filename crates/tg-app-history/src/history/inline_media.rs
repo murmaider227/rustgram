@@ -27,7 +27,7 @@ use tg_audio::{
     MsgId as AudioMsgIdNum, PeerId as AudioPeerId, PlaylistContext, PlaylistEntry,
     PlaylistProvider, SPEED_MAX, SPEED_MIN, TrackState, encode_wav_pcm_s16le,
 };
-use tg_core::settings::{CoreSettings, PowerSavingFlags};
+use tg_core::settings::{CoreSettings, PlaybackSpeed, PowerSavingFlags};
 use tg_lottie::Composition;
 use tg_ui::effects::{InfiniteRadialAnimation, RadialAnimation, paint_image_spoiler};
 use tg_ui::style::InfiniteRadialAnimationStyle;
@@ -44,7 +44,7 @@ use tg_app_media::media::backend::{
 use tg_app_media::media::inline::{
     InlineDocumentData, InlineFrameState, InlineMediaSource, InlinePlayback, InlinePlaybackKind,
 };
-use tg_app_media::media::player_bar::{AudioPlayerBar, AudioPlayerBarEvent};
+use tg_app_media::media::player_bar::{AudioPlayerBar, AudioPlayerBarEvent, SoundChoice};
 
 mod asset_lru;
 mod decode_pool;
@@ -473,6 +473,16 @@ impl SharedAudioBackend {
             .insert_streamed(audio_id.document_id, open);
     }
 
+    fn remember_metadata(&self, audio_id: AudioMsgId, base: &dyn MediaBackend) {
+        if let Ok(mut guard) = self.metadata.lock()
+            && let std::collections::hash_map::Entry::Vacant(place) = guard.entry(audio_id)
+            && audio_id.is_valid()
+            && let Some(meta) = base.audio_track_metadata(audio_id)
+        {
+            place.insert(meta);
+        }
+    }
+
     fn forget_track(&self, audio_id: AudioMsgId) {
         self.overlay_source.remove(audio_id.document_id);
         if let Ok(mut guard) = self.metadata.lock() {
@@ -867,9 +877,9 @@ impl HistoryMediaRuntime {
     ) {
         self.audio_backend.attach_fallback(base);
         if self.hardware_audio_enabled != enable_hardware_audio {
-            let volume = self.audio_player_bar.volume();
+            let sound = self.audio_player_bar.sound();
             let mut bar = AudioPlayerBar::new(&self.audio_backend, enable_hardware_audio);
-            bar.set_volume(volume);
+            bar.set_sound(sound);
             self.audio_player_bar = bar;
             self.hardware_audio_enabled = enable_hardware_audio;
         }
@@ -883,6 +893,7 @@ impl HistoryMediaRuntime {
         next.leave_tracks();
         std::mem::swap(&mut self.downloads.left, &mut next.downloads.left);
         std::mem::swap(&mut self.downloads.away, &mut next.downloads.away);
+        std::mem::swap(&mut self.downloads.visiting, &mut next.downloads.visiting);
         std::mem::swap(&mut self.audio_backend, &mut next.audio_backend);
         std::mem::swap(&mut self.audio_player_bar, &mut next.audio_player_bar);
         std::mem::swap(&mut self.round_play, &mut next.round_play);
@@ -963,6 +974,12 @@ impl HistoryMediaRuntime {
     /// Applies [`CoreSettings`] autoplay, sticker loop, audio speed, and volume preferences.
     pub fn apply_core_settings(&mut self, settings: &CoreSettings) {
         self.set_autoplay_policy(AutoplayPolicy::from_core_settings(settings));
+        let speed = |chosen: PlaybackSpeed| if chosen.enabled { chosen.value } else { 1.0 };
+        self.audio_player_bar.set_sound(SoundChoice {
+            volume: self.policy.song_volume,
+            voice_speed: speed(settings.voice_playback_speed),
+            audio_speed: speed(settings.audio_playback_speed),
+        });
     }
 
     /// Replaces the active [`AutoplayPolicy`] and updates [`InlinePlayback`] & [`AudioPlayerBar`].
@@ -1393,6 +1410,13 @@ impl HistoryMediaRuntime {
     ) -> Option<AudioPlayerBarEvent> {
         if !self.audio_player_bar.is_visible() {
             return None;
+        }
+        if let Some(base) = base {
+            // The bar goes on elsewhere, where nobody knows the track.
+            for kind in [AudioType::Song, AudioType::Voice] {
+                let id = self.audio_player_bar.player().current(kind);
+                self.audio_backend.remember_metadata(id, base);
+            }
         }
         let composite = CompositeMetadataBackend {
             overlay: &self.audio_backend,

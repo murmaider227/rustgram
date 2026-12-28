@@ -673,7 +673,9 @@ fn deleting_does_not_wait_for_a_send_without_an_answer() {
 fn a_refused_deletion_brings_the_message_back() {
     let (_rpc, server, mut live) = chat();
     server.answer_now();
-    let before = live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 0);
+    let before = crate::window_waits::in_background(|| {
+        live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 0)
+    });
     // The fake server knows no deletions and drops the request.
     live.delete_messages(user(), &[MsgId(10), MsgId(11)], true)
         .expect("delete");
@@ -691,7 +693,9 @@ fn a_refused_deletion_brings_the_message_back() {
         updates.extend(live.drain_history_updates(user()));
         updates.contains(&HistoryLiveUpdate::ReloadRequired)
     }));
-    let after = live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 0);
+    let after = crate::window_waits::in_background(|| {
+        live.load_slice_around(user(), MsgId::SHOW_AT_END, 50, 0)
+    });
     assert_eq!(texts(&after.messages), texts(&before.messages));
 }
 

@@ -151,7 +151,7 @@ pub fn format_call_status_text(
 }
 
 /// Segmented verification code input model (`Ui::CodeInput` in `intro_code_input.cpp`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SegmentedCodeInput {
     digits: Vec<Option<u8>>,
     /// Active cursor slot index (`0..digits.len()`).
@@ -160,6 +160,15 @@ pub struct SegmentedCodeInput {
     pub error_border: bool,
     /// Shake animation triggered on invalid digit/code.
     pub shake: ShakeAnimation,
+}
+
+/// Without the digits: codes do not belong into a log.
+impl std::fmt::Debug for SegmentedCodeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentedCodeInput")
+            .field("length", &self.digits.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SegmentedCodeInput {
@@ -317,7 +326,7 @@ impl SegmentedCodeInput {
 }
 
 /// Actions emitted by [`CodeStepState::show`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CodeStepAction {
     /// Submit the completed verification code.
     SubmitCode(String),
@@ -329,8 +338,18 @@ pub enum CodeStepAction {
     OpenFragment(String),
 }
 
+impl std::fmt::Debug for CodeStepAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SubmitCode(_) => "SubmitCode",
+            Self::ResendViaSms => "ResendViaSms",
+            Self::TickCallTimer => "TickCallTimer",
+            Self::OpenFragment(_) => "OpenFragment",
+        })
+    }
+}
+
 /// UI state for the verification code step (`Intro::CodeWidget`).
-#[derive(Debug)]
 pub struct CodeStepState {
     /// Segmented digit input widget state.
     pub input: SegmentedCodeInput,
@@ -342,6 +361,14 @@ pub struct CodeStepState {
     pub last_submitted_code: String,
     /// Optional status note (e.g. after clicking Open Fragment).
     pub info_note: Option<String>,
+}
+
+impl std::fmt::Debug for CodeStepState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeStepState")
+            .field("input", &self.input)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CodeStepState {

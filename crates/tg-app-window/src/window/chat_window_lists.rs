@@ -36,7 +36,9 @@ fn place_of(window: &SavedChatWindow) -> SendPlace {
 /// The lists of the open windows, by chat.
 #[derive(Debug, Default)]
 pub(super) struct WindowLists {
-    views: HashMap<i64, Box<HistoryWidget>>,
+    pub(super) views: HashMap<i64, Box<HistoryWidget>>,
+    /// The window that has the focus.
+    pub(super) front: Option<i64>,
     /// The panel and the suggestions of each window.
     helpers: HashMap<i64, FieldHelpers>,
     files: Option<Arc<dyn FileSources>>,
@@ -159,6 +161,11 @@ impl WindowLists {
     /// The keys of `window`: Escape ends what was begun in it, one thing at a time; the rest are
     /// the shortcuts of the application.
     pub(super) fn take_keys(&mut self, ui: &Ui, window: &SavedChatWindow) {
+        if ui.input(|i| i.focused) {
+            self.front = Some(window.peer_id);
+        } else {
+            self.front.take_if(|peer_id| *peer_id == window.peer_id);
+        }
         let chords = super::shortcuts_wiring::collect_pressed_chords(ui.ctx());
         self.pressed
             .extend(chords.into_iter().map(|chord| (window.peer_id, chord)));
@@ -195,6 +202,7 @@ impl WindowLists {
                 tg_ui::over::is_covered(ui.ctx()),
             ),
         );
+        let rect = view.show_player_bar(ui, rect, look.palette, &*backend);
         view.show_place(ui, whole, rect, place_of(window), look, backend)
     }
 

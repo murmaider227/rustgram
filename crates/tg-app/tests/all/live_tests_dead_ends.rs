@@ -424,6 +424,86 @@ fn delete_in_the_viewer_asks_and_does_what_was_chosen() {
     assert!(harness.query_by_label(&question).is_none());
 }
 
+/// A photo of a message that is not loaded, from the list of shared media or a link: the window goes
+/// on while its page is on the way.
+#[test]
+fn media_of_a_message_that_is_not_loaded_opens_when_it_is_here() {
+    type GetHistory = tl_fns::messages::GetHistory;
+    let env = LiveTestEnv::boot(9_225, 9_226, 9_227);
+    let page = tl_enums::messages::Messages::Messages(tl_types::messages::Messages {
+        messages: Vec::new(),
+        topics: Vec::new(),
+        chats: Vec::new(),
+        users: Vec::new(),
+    });
+    let (fake, alice, channel) = (env.fake.clone(), env.alice_peer, env.channel_peer);
+    fake.enqueue_ok(GetHistory::CONSTRUCTOR_ID, &page);
+    fake.enqueue_ok(GetHistory::CONSTRUCTOR_ID, &page);
+    fake.hold(GetHistory::CONSTRUCTOR_ID, true);
+    let runtime = std::sync::Arc::clone(&env.runtime);
+    let insert = |id: i64| {
+        let peer = tg_data::PeerId(alice.0);
+        let mut msg = tg_data::Message::new_text(
+            peer,
+            tg_data::MsgId(id),
+            Some(peer),
+            now_unix(),
+            tg_data::TextWithEntities::default(),
+        );
+        msg.content = tg_data::MessageContent::Regular {
+            text: tg_data::TextWithEntities::default(),
+            media: tg_data::MessageMedia::Photo(Box::new(tg_data::PhotoData {
+                id: tg_data::PhotoId(id as u64),
+                ..tg_data::PhotoData::default()
+            })),
+        };
+        runtime.tokio_handle().block_on(async {
+            runtime.session().write().await.insert_message(msg);
+        });
+    };
+    // Nothing is known of the chat but what comes from now on.
+    let forget = || {
+        runtime.tokio_handle().block_on(async {
+            let mut session = runtime.session().write().await;
+            let history = session.history_mut(tg_data::PeerId(alice.0));
+            history.expect("the chat").loaded_ranges = tg_data::SparseIdsList::new();
+        });
+    };
+    forget();
+    let mut harness = build_live_harness(env.workspace);
+    harness.step();
+    let is_open = |h: &LiveHarness| h.state().controller().media_overlay().is_open();
+
+    let started = std::time::Instant::now();
+    let ctrl = harness.state_mut().controller_mut();
+    ctrl.open_history_media(alice, MsgId(4_000), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    step_until(&mut harness, "the page is not asked for", |_| {
+        fake.invoked_count(GetHistory::CONSTRUCTOR_ID) == 1
+    });
+    harness.step();
+    assert!(!is_open(&harness));
+    insert(4_000);
+    fake.hold(GetHistory::CONSTRUCTOR_ID, false);
+    step_until(&mut harness, "the photo did not open", |h| is_open(h));
+
+    // The person goes to another chat meanwhile: nothing opens over it.
+    let ctrl = harness.state_mut().controller_mut();
+    ctrl.media_overlay_mut().close();
+    forget();
+    fake.hold(GetHistory::CONSTRUCTOR_ID, true);
+    ctrl.open_history_media(alice, MsgId(3_000), None);
+    assert!(ctrl.layer_stack().toast_text().is_none(), "it is asked for");
+    if let Some(session) = ctrl.session_mut() {
+        session.show_peer_history(channel, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
+    }
+    harness.step();
+    insert(3_000);
+    fake.hold(GetHistory::CONSTRUCTOR_ID, false);
+    settle(&mut harness);
+    assert!(!is_open(&harness));
+}
+
 fn file_part(bytes: Vec<u8>) -> tl_enums::upload::File {
     tl_enums::upload::File::File(tl_types::upload::File {
         r#type: tl_enums::storage::FileType::FileUnknown,

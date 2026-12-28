@@ -19,6 +19,7 @@ pub mod output;
 pub mod player;
 pub mod sound_track;
 pub mod source;
+mod stage;
 pub mod types;
 pub mod waveform;
 

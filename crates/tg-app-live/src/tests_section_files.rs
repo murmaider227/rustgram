@@ -267,7 +267,9 @@ fn a_file_that_is_gone_when_its_turn_comes_is_reported_and_not_lost() {
         assert!(live.wait_media_sends(Duration::from_secs(10)));
     }
     assert!(rpc.calls::<tl_fns::messages::SendMedia>().is_empty());
-    let shown = live.load_slice_around(user(), MsgId::SHOW_AT_END, 10, 0);
+    let shown = crate::window_waits::in_background(|| {
+        live.load_slice_around(user(), MsgId::SHOW_AT_END, 10, 0)
+    });
     let kept = sent.is_err()
         || shown
             .messages
@@ -461,7 +463,9 @@ fn the_folder_of_a_file_is_not_part_of_its_name_in_the_chat() {
     );
     assert_eq!(alone.preview_snippet(), "a.txt");
     assert_eq!(topical.preview_snippet(), "d.txt");
-    let shown = live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0);
+    let shown = crate::window_waits::in_background(|| {
+        live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0)
+    });
     let names: Vec<String> = shown
         .messages
         .iter()

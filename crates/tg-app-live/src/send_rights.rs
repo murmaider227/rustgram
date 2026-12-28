@@ -20,6 +20,18 @@ struct Notes {
 }
 
 impl LiveSession {
+    /// `!PeerData::amRestricted(ChatRestriction::EmbedLinks)`.
+    pub(crate) fn may_send_previews_live(&self, peer_id: PeerId) -> bool {
+        self.read_session(|s| {
+            let ctx = s.send_context();
+            let peer = s.peer(to_data_peer(peer_id));
+            peer.is_none_or(|peer| {
+                let right = ChatBannedRights::EMBED_LINKS;
+                peer.am_restricted(right, ctx).is_allowed()
+            })
+        })
+    }
+
     pub(crate) fn file_send_rights_live(
         &self,
         peer_id: PeerId,
@@ -56,6 +68,33 @@ impl LiveSession {
                 });
             rights
         })
+    }
+}
+
+/// `TTLMenu::TTLValidator::can`: a person, or a group whose info the account may edit
+/// (`canEditInformation`).
+pub(crate) fn may_set_timer(peer: &Peer, ctx: SendCheckContext) -> bool {
+    let may_edit = || {
+        let right = ChatBannedRights::CHANGE_INFO;
+        peer.am_restricted(right, ctx).is_allowed()
+    };
+    match peer {
+        Peer::User(user) => {
+            !user.is_self()
+                && !user.is_notifications_user()
+                && !user.is_inaccessible()
+                && !user.is_verify_codes()
+                && user.stars_per_message == 0
+                && (!user.requires_premium_to_write() || ctx.account_premium)
+        }
+        Peer::Chat(chat) => chat.am_in() && may_edit(),
+        Peer::Channel(channel) if channel.is_megagroup() => channel.am_in() && may_edit(),
+        Peer::Channel(channel) => {
+            let may = channel
+                .admin_rights
+                .contains(tg_data::ChatAdminRights::CHANGE_INFO);
+            channel.am_in() && (channel.am_creator() || may)
+        }
     }
 }
 
@@ -143,6 +182,50 @@ mod tests {
         group.set_flags(ChannelFlags::MEGAGROUP);
         change(&mut group);
         rights_of(&Peer::Channel(Box::new(group)), SendCheckContext::default())
+    }
+
+    /// `TTLValidator::can`: members of a group may set the timer while they may edit its info.
+    #[test]
+    fn the_timer_is_for_people_and_for_groups_one_may_edit() {
+        let may = |change: &dyn Fn(&mut Channel)| {
+            let mut channel = Channel::new(ChannelId(77));
+            channel.set_flags(ChannelFlags::MEGAGROUP);
+            change(&mut channel);
+            let peer = Peer::Channel(Box::new(channel));
+            may_set_timer(&peer, SendCheckContext::default())
+        };
+        assert!(may(&|_| {}));
+        assert!(!may(
+            &|g| g.default_restrictions = ChatBannedRights::CHANGE_INFO
+        ));
+        assert!(!may(
+            &|g| g.restrictions.flags = ChatBannedRights::CHANGE_INFO
+        ));
+        assert!(!may(&|g| g.flags.insert(ChannelFlags::LEFT)));
+        // An admin may what members may not, and a channel is only for its admins.
+        let edits = tg_data::ChatAdminRights::CHANGE_INFO;
+        assert!(may(&|g| {
+            g.default_restrictions = ChatBannedRights::CHANGE_INFO;
+            g.admin_rights = edits;
+        }));
+        let as_channel = |g: &mut Channel| {
+            g.flags.remove(ChannelFlags::MEGAGROUP);
+            g.flags.insert(ChannelFlags::BROADCAST);
+        };
+        assert!(!may(&as_channel));
+        assert!(may(&|g| {
+            as_channel(g);
+            g.admin_rights = edits;
+        }));
+
+        let may = |change: &dyn Fn(&mut tg_data::User)| {
+            let mut user = tg_data::User::new(tg_data::UserId(7001), false);
+            change(&mut user);
+            may_set_timer(&Peer::User(Box::new(user)), SendCheckContext::default())
+        };
+        assert!(may(&|_| {}));
+        assert!(!may(&|u| u.stars_per_message = 5));
+        assert!(!may(&|u| u.flags.insert(tg_data::UserFlags::DELETED)));
     }
 
     #[test]

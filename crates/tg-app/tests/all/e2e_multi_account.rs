@@ -1070,6 +1070,67 @@ fn multi_account_tdata_persistence_roundtrip_across_restart() {
     }
 }
 
+/// "Add Account" with an account that is here already: it opens, and the second login ends.
+#[test]
+fn an_account_that_is_here_gets_no_second_place() {
+    let tmp = TempDir::new().expect("tempdir");
+    let creds = ApiCredentials {
+        api_id: 99_003,
+        api_hash: "11223344556677889900aabbccddeeff".to_owned(),
+    };
+    let opts = WorkingDirOpenOptions::new(tmp.path(), creds)
+        .with_transport_factory(Arc::new(FakeTransportFactory::new()))
+        .with_pfs(false)
+        .with_logout_timeout(Duration::from_millis(120))
+        .with_destroy_keys_timeout(Duration::from_millis(120));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let person = |id, name| synthetic_tl_user(id, name, "Acct", name, "+10000002001", true, false);
+    let (first, second) = (person(800_001, "first"), person(800_002, "second"));
+
+    let mut mgr = AccountManager::open_and_unlock(opts.clone(), b"").expect("open & unlock");
+    for (slot, user, key) in [(0, &first, 0xA1u8), (1, &second, 0xB2)] {
+        if slot > 0 {
+            assert_eq!(mgr.add_account(Environment::Production).ok(), Some(slot));
+        }
+        let live = mgr.account_mut(slot).expect("the slot");
+        live.client
+            .import_persistent_keys(vec![(2, AuthKey::new([key; 256]))]);
+        mgr.complete_login(slot, user).expect("login");
+    }
+    let new = mgr.add_account(Environment::Production).expect("a third");
+    let live = mgr.account_mut(new).expect("the slot");
+    live.client
+        .import_persistent_keys(vec![(2, AuthKey::new([0xC3; 256]))]);
+
+    assert_eq!(mgr.slot_of_same_user(new, &person(800_003, "third")), None);
+    assert_eq!(mgr.slot_of_same_user(new, &first), Some(0));
+    assert_eq!(mgr.slot_of_same_user(0, &first), None, "itself is no other");
+    let work = mgr.leave_second_login(new, 0).expect("left");
+    assert_eq!(mgr.active_index(), Some(0));
+    assert_eq!(mgr.accounts_authed_count(), 2);
+    assert!(mgr.account(new).is_none(), "gone before the server knows");
+    rt.block_on(work);
+    let kept = mgr.account(0).expect("the first one");
+    let keys = kept.client.export_persistent_keys();
+    assert!(matches!(keys.as_slice(), [(2, key)] if *key == AuthKey::new([0xA1; 256])));
+    assert!(mgr.leave_second_login(0, new).is_err(), "nobody is there");
+    assert!(mgr.account(0).is_some());
+    drop(mgr);
+
+    let mgr = AccountManager::open_and_unlock(opts, b"").expect("the next start");
+    assert_eq!(mgr.accounts_authed_count(), 2);
+    assert!(mgr.account(new).is_none());
+    let stale = &mgr.account(0).expect("the first one").keys_to_destroy;
+    assert_eq!(
+        stale.len(),
+        1,
+        "the key of the second login is not forgotten"
+    );
+}
+
 /// "Disable notifications" of the tray menu is a setting: it was gone at the next start, and the
 /// next change in Settings switched the notifications on again.
 #[test]
@@ -1158,4 +1219,118 @@ fn disabling_notifications_in_the_tray_is_saved() {
         harness.step();
         assert_eq!(saved(&mut harness), expected);
     }
+}
+
+/// `Media::Player::Instance::pauseOnCall`: a song does not sound over a call, whatever account it is
+/// of, and goes on after it.
+#[test]
+fn a_song_waits_for_the_end_of_a_call() {
+    use tg_app::stand_in::types::{MsgId, PeerId};
+
+    let rt = super::e2e_sec2a_lock::tokio_rt();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut host = super::e2e_sec2a_lock::two_accounts_over(&rt, dir.path(), &silent);
+    let entry = host.account_mut(0).expect("slot");
+    let main = entry.workspace.controller_mut().main_widget_mut();
+    let song = tg_app::history::backend::DocumentAttachment {
+        file_name: "Synth Ensemble - Nocturne.wav".to_owned(),
+        size_bytes: 1_900_000,
+        mime_type: "audio/x-wav".to_owned(),
+        thumb_rgb: None,
+    };
+    let runtime = main.history_mut().media_runtime_mut();
+    runtime.toggle_or_seek_music(PeerId::from_user(77), MsgId(5), &song, None);
+
+    let ctx = egui::Context::default();
+    let sounds = |host: &mut tg_app::live::MultiAccountWorkspaceHost| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx().clone();
+            let _ = host.show(&ctx, ui);
+        });
+        out.textures_delta.clear();
+        let window = host.account(0).expect("slot").workspace.controller();
+        let player = window.main_widget().audio_player_bar().player();
+        let state = player.get_state(tg_audio::AudioType::Song).state;
+        assert!(!state.is_stopped());
+        state.show_pause_icon()
+    };
+    assert!(sounds(&mut host));
+    let other = host.account_mut(1).expect("slot");
+    let calls = other.workspace.calls_host_mut();
+    calls.start_outgoing_call(PeerId::from_user(78), false);
+    assert!(calls.backend().active_call().is_some());
+    for _ in 0..3 {
+        assert!(!sounds(&mut host), "the call is heard alone");
+    }
+    silent.store(false, std::sync::atomic::Ordering::Relaxed);
+    let other = host.account_mut(1).expect("slot");
+    let calls = other.workspace.calls_host_mut().backend_mut();
+    calls.hangup_call(0);
+    // The end of the call is told to the server first, and its account is not on screen.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !sounds(&mut host) {
+        assert!(std::time::Instant::now() < deadline, "the song goes on");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `Media::Player::Instance` is one for all accounts: the song goes on in the window of the account
+/// that comes, stops with the account it is of, and is that of the last click.
+#[test]
+fn the_song_goes_along_to_another_account_and_ends_with_its_own() {
+    use tg_app::stand_in::types::{MsgId, PeerId};
+
+    let rt = super::e2e_sec2a_lock::tokio_rt();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut host = super::e2e_sec2a_lock::two_account_host(&rt, dir.path());
+    let play = |host: &mut tg_app::live::MultiAccountWorkspaceHost, slot, id| {
+        let entry = host.account_mut(slot).expect("slot");
+        let main = entry.workspace.controller_mut().main_widget_mut();
+        let song = tg_app::history::backend::DocumentAttachment {
+            file_name: "Synth Ensemble - Nocturne.wav".to_owned(),
+            size_bytes: 1_900_000,
+            mime_type: "audio/x-wav".to_owned(),
+            thumb_rgb: None,
+        };
+        main.history_mut().media_runtime_mut().toggle_or_seek_music(
+            PeerId::from_user(77),
+            MsgId(id),
+            &song,
+            None,
+        );
+    };
+    let plays = |host: &tg_app::live::MultiAccountWorkspaceHost, slot| {
+        let entry = host.account(slot).expect("slot");
+        let history = entry.workspace.controller().main_widget().history();
+        (
+            history.has_track(),
+            history.media_runtime().visiting_account(),
+        )
+    };
+    play(&mut host, 0, 5);
+    assert!(host.switch_to(1));
+    assert_eq!(plays(&host, 0), (false, None));
+    assert_eq!(plays(&host, 1), (true, Some(0)));
+    assert!(host.switch_to(0));
+    assert_eq!(plays(&host, 0), (true, None));
+    assert_eq!(plays(&host, 1), (false, None));
+
+    // A song of the account that came takes its place.
+    assert!(host.switch_to(1));
+    play(&mut host, 1, 6);
+    assert_eq!(plays(&host, 1), (true, None));
+
+    // It goes along too, and stops when its account is logged out.
+    assert!(host.switch_to(0));
+    assert_eq!(plays(&host, 0), (true, Some(1)));
+    host.remove_account(1);
+    assert_eq!(plays(&host, 0), (false, None));
 }

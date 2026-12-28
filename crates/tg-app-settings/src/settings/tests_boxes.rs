@@ -569,7 +569,6 @@ fn the_password_page_closes_itself_after_ten_idle_minutes() {
     let mut h = settings(SettingsSection::CloudPassword, backend);
     typed(&mut h, "old one");
     press(&mut h, Key::Enter);
-    click(&mut h, &tr::lng_continue());
     assert_eq!(
         h.state().ctrl.cloud_password.step,
         CloudPasswordStep::Manage
@@ -868,6 +867,95 @@ fn a_link_to_the_custom_timer_shows_the_timer_of_the_account() {
     assert_eq!(now.global_ttl_seconds, 604_800);
 }
 
+/// The page of the passcode of an account whose storage has one, opened with Windows Hello.
+fn opened_by_the_system() -> Settings {
+    use tg_platform::windows_hello::FakeWindowsHelloVerifier;
+    let mut h = settings(SettingsSection::LocalPasscode, MockSettingsBackend::new());
+    let ctrl = &mut h.state_mut().ctrl;
+    ctrl.sync_local_passcode_from_tdata(true, Some(std::sync::Arc::new(|typed| typed == "1234")));
+    ctrl.core_settings.system_unlock_enabled = true;
+    let hello = FakeWindowsHelloVerifier::available_verified();
+    let page = &mut ctrl.local_passcode;
+    page.set_windows_hello_verifier(std::sync::Arc::new(hello));
+    h.run_steps(4);
+    click(&mut h, &tr::lng_settings_use_winhello());
+    let started = std::time::Instant::now();
+    while !h.state().ctrl.local_passcode.unlocked_for_manage {
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "the system did not answer"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+    h.run_steps(4);
+    h
+}
+
+/// Types a new passcode twice into the box "Change passcode" and saves it.
+fn change_passcode(h: &mut Settings, new: &str) {
+    click(h, &tr::lng_passcode_change());
+    let page = &mut h.state_mut().ctrl.local_passcode;
+    page.new_input = new.to_owned();
+    page.confirm_input = new.to_owned();
+    h.run_steps(2);
+    click(h, &save());
+}
+
+/// Whom Windows Hello knows may change the passcode, and nothing is told before it is stored.
+#[test]
+fn the_system_proves_who_changes_the_passcode() {
+    use super::local_passcode::{LocalPasscodeCommand, PasscodeProof};
+    let told = |h: &Settings| {
+        let texts = [
+            super::strings::PASSCODE_CHANGED_TOAST,
+            super::strings::PASSCODE_DISABLED_TOAST,
+        ];
+        texts.iter().any(|text| has(h, text))
+    };
+    let mut h = opened_by_the_system();
+    change_passcode(&mut h, "567890");
+    let command = h.state_mut().ctrl.take_passcode_command();
+    let asked = LocalPasscodeCommand::Set {
+        proof: PasscodeProof::System,
+        new_passcode: "567890".to_owned(),
+    };
+    assert_eq!(command, Some(asked.clone()));
+    assert!(!format!("{asked:?}").contains("567890"));
+    assert!(!told(&h), "nobody knows yet whether it worked");
+
+    // The disk is full: it is told in the box, and what was typed stays.
+    let page = &mut h.state_mut().ctrl.local_passcode;
+    page.change_refused("no space left", false);
+    h.run_steps(4);
+    assert!(has(&h, "no space left"));
+    assert_eq!(h.state().ctrl.local_passcode.new_input, "567890");
+
+    // The proof does not count any more: the passcode is asked for.
+    let page = &mut h.state_mut().ctrl.local_passcode;
+    page.change_refused("", true);
+    h.run_steps(4);
+    assert!(!has(&h, &tr::lng_passcode_remove()) && has(&h, &tr::lng_passcode_wrong()));
+    let page = &h.state().ctrl.local_passcode;
+    assert!(page.new_input.is_empty() && page.is_enabled());
+
+    let mut h = opened_by_the_system();
+    click(&mut h, &tr::lng_passcode_remove());
+    click(&mut h, &tr::lng_passcode_remove_button());
+    let command = h.state_mut().ctrl.take_passcode_command();
+    let proof = PasscodeProof::System;
+    assert_eq!(command, Some(LocalPasscodeCommand::Remove { proof }));
+    let ctrl = &h.state().ctrl;
+    assert!(ctrl.local_passcode.is_enabled() && ctrl.core_settings.system_unlock_enabled);
+    assert!(!told(&h));
+
+    // The page was left: the system is asked again.
+    let page = &mut h.state_mut().ctrl.local_passcode;
+    page.clear_manage_session();
+    h.run_steps(4);
+    assert!(!has(&h, &tr::lng_passcode_remove()));
+}
+
 /// Whoever opens the page of the passcode after somebody left it is asked for the passcode.
 #[test]
 fn the_passcode_is_asked_again_when_its_page_was_left() {
@@ -944,6 +1032,179 @@ fn a_shared_folder_is_deleted_after_a_question() {
     assert!(!is_there(&h));
 }
 
+/// A folder that came from a link: which of its chats are left with it is asked, and the ones the
+/// server suggests are chosen (`ProcessFilterRemove`).
+#[test]
+fn a_joined_folder_asks_which_chats_to_leave() {
+    use std::cell::RefCell;
+    let chat = |id: i64, name: &str| super::backend::PeerRef {
+        id,
+        name: name.to_owned(),
+        username: String::new(),
+        subtitle: "channel".to_owned(),
+        is_group_or_channel: true,
+    };
+    let opened = |own_links: bool| {
+        let mut backend = MockSettingsBackend::new();
+        backend.leaves = vec![(chat(71, "News"), false), (chat(72, "Weather"), false)];
+        let shared = backend.folders().into_iter().find(|f| f.shareable);
+        let mut shared = shared.expect("a shared folder");
+        shared.has_own_links = own_links;
+        backend.save_folder(shared.clone()).expect("saved");
+        let size = Vec2::new(390.0, 1200.0);
+        let mut h = settings_in(size, SettingsSection::Folders, backend);
+        let row = place_of(&h, &format!("Manage Invite Links: {}", shared.title));
+        click_at(&mut h, row.expect("the row") + Vec2::new(33.0, 0.0));
+        (RefCell::new(h), shared.id)
+    };
+    let left = |h: &Settings, id: i32| {
+        let backend = &h.state().ctrl.backend;
+        let is_there = backend.folders().iter().any(|folder| folder.id == id);
+        let left = backend.chats_of_joined_folder(id);
+        (is_there, left.len())
+    };
+
+    // Without links of its own there is no question before.
+    let (h, id) = opened(false);
+    let h = &mut *h.borrow_mut();
+    assert!(!has(h, &tr::lng_filters_delete_sure()));
+    assert!(has(h, "News") && has(h, "Weather") && left(h, id).0);
+    // One is chosen: the button counts it. Escape gives the whole thing up.
+    let one = tr::lng_filters_by_link_and_quit_button(1);
+    assert!(has(h, &one));
+    press(h, Key::Escape);
+    assert!(!has(h, &one) && left(h, id).0);
+
+    let (h, id) = opened(false);
+    let h = &mut *h.borrow_mut();
+    click(h, "Weather");
+    assert!(has(h, &tr::lng_filters_by_link_and_quit_button(2)));
+    click(h, &tr::lng_filters_by_link_deselect());
+    let keep = tr::lng_filters_by_link_remove_button();
+    assert!(has(h, &keep), "it says that the chats stay");
+    click(h, "Weather");
+    press(h, Key::Enter);
+    assert!(!left(h, id).0, "the folder is gone");
+    assert!(!has(h, &one) && !has(h, &keep));
+
+    // With links of its own both are asked.
+    let (h, id) = opened(true);
+    let h = &mut *h.borrow_mut();
+    assert!(has(h, &tr::lng_filters_delete_sure()) && !has(h, "News"));
+    click(h, &tr::lng_box_delete());
+    assert!(has(h, "News") && left(h, id).0);
+}
+
+/// `PeerListContent::submitted`: Enter takes the first one that was found, and nothing without a
+/// search.
+#[test]
+fn enter_in_a_picker_takes_the_first_one_that_was_found() {
+    use super::people::PeoplePicker;
+    let mut h = settings(SettingsSection::AutoDelete, MockSettingsBackend::new());
+    let auto_delete = &mut h.state_mut().ctrl.auto_delete;
+    auto_delete.chats = Some(PeoplePicker::default());
+    h.run_steps(4);
+    let chosen = |h: &Settings| {
+        let picker = h.state().ctrl.auto_delete.chats.as_ref();
+        picker.expect("the box").chosen.clone()
+    };
+    press(&mut h, Key::Enter);
+    assert!(chosen(&h).is_empty(), "nobody was searched");
+    let list = h.state().ctrl.backend.chats_for_timer();
+    let found: Vec<i64> = list
+        .iter()
+        .filter(|peer| super::people::matches(peer, "a"))
+        .map(|peer| peer.id)
+        .collect();
+    assert!(found.len() > 1, "more than one has this letter");
+    typed(&mut h, "a");
+    press(&mut h, Key::Enter);
+    assert_eq!(chosen(&h), found[..1]);
+}
+
+/// Only the groups where one may set the timer can be chosen for it.
+#[test]
+fn a_group_without_the_right_is_not_offered_for_the_timer() {
+    use super::people::PeoplePicker;
+    let mut backend = MockSettingsBackend::new();
+    let all = backend.people_and_groups();
+    let (first, second) = (all[0].clone(), all[1].clone());
+    backend.no_timer = vec![first.id];
+    let mut h = settings(SettingsSection::AutoDelete, backend);
+    h.state_mut().ctrl.auto_delete.chats = Some(PeoplePicker::default());
+    h.run_steps(4);
+    assert!(!has(&h, &first.name) && has(&h, &second.name));
+}
+
+#[test]
+fn enter_works_on_the_pages_of_the_passcode() {
+    use super::local_passcode::LocalPasscodeCommand;
+    let mut h = settings(SettingsSection::LocalPasscode, MockSettingsBackend::new());
+    let step = &mut h.state_mut().ctrl.local_passcode.step;
+    *step = LocalPasscodeStep::Create;
+    h.run_steps(4);
+    let page = |h: &Settings| h.state().ctrl.local_passcode.clone();
+    // The first Enter goes to the second field, the second one sets the passcode.
+    typed(&mut h, "1234");
+    press(&mut h, Key::Enter);
+    assert!(!page(&h).is_enabled());
+    typed(&mut h, "12345");
+    press(&mut h, Key::Enter);
+    assert!(page(&h).error.is_some() && !page(&h).is_enabled());
+    press(&mut h, Key::Backspace);
+    press(&mut h, Key::Enter);
+    assert!(page(&h).is_enabled());
+    let command = h.state_mut().ctrl.take_passcode_command();
+    assert!(matches!(command, Some(LocalPasscodeCommand::Set { .. })));
+
+    // A wrong one is told, and the field still has the keyboard for the right one.
+    h.state_mut().ctrl.local_passcode.clear_manage_session();
+    h.run_steps(4);
+    typed(&mut h, "12");
+    press(&mut h, Key::Enter);
+    assert!(page(&h).error.is_some() && !page(&h).unlocked_for_manage);
+    typed(&mut h, "34");
+    press(&mut h, Key::Enter);
+    assert!(page(&h).unlocked_for_manage);
+}
+
+#[test]
+fn enter_works_on_the_pages_of_the_two_step_password() {
+    let mut h = settings(SettingsSection::CloudPassword, MockSettingsBackend::new());
+    let step = |h: &Settings| h.state().ctrl.cloud_password.step;
+    let has_password = |h: &Settings| {
+        let backend = &h.state().ctrl.backend;
+        backend.cloud_password_state().has_password
+    };
+    assert!(!has_password(&h));
+    h.state_mut().ctrl.cloud_password.step = CloudPasswordStep::InputPassword;
+    h.run_steps(4);
+    for text in ["secret", "secret"] {
+        assert_eq!(step(&h), CloudPasswordStep::InputPassword);
+        typed(&mut h, text);
+        press(&mut h, Key::Enter);
+    }
+    assert_eq!(step(&h), CloudPasswordStep::Hint);
+    typed(&mut h, "a hint");
+    press(&mut h, Key::Enter);
+    assert_eq!(step(&h), CloudPasswordStep::Email);
+    // An empty address is not sent by Enter: "Skip" is a click of its own.
+    press(&mut h, Key::Enter);
+    assert!(h.state().ctrl.cloud_password.error.is_some() && !has_password(&h));
+    typed(&mut h, "me@example.org");
+    press(&mut h, Key::Enter);
+    assert_eq!(step(&h), CloudPasswordStep::EmailConfirm);
+
+    // The password that is there is asked for, and Enter answers.
+    let wizard = &mut h.state_mut().ctrl.cloud_password;
+    wizard.close();
+    wizard.step = CloudPasswordStep::EnterCurrent;
+    h.run_steps(4);
+    typed(&mut h, "wrong");
+    press(&mut h, Key::Enter);
+    assert!(h.state().ctrl.cloud_password.error.is_some());
+}
+
 /// The box over the page says why a passkey was not deleted.
 #[test]
 fn a_passkey_that_was_not_deleted_is_told_in_its_box() {
@@ -961,4 +1222,37 @@ fn a_passkey_that_was_not_deleted_is_told_in_its_box() {
     let title = h.get_by_label(&title).rect();
     let button = place_of(&h, &tr::lng_cancel()).expect("the box is open");
     assert!(title.bottom() < told.top() && told.bottom() < button.y);
+}
+
+/// Linux does not say how long nobody touched the computer: the input of the program counts then, or
+/// it would never lock by itself.
+#[test]
+#[cfg(not(windows))]
+fn the_auto_lock_counts_the_input_of_the_program_when_the_system_says_nothing() {
+    use crate::settings::local_passcode::AutoLockController;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let frame = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {});
+        out.textures_delta.clear();
+    };
+    let mut lock = AutoLockController::new();
+    let start = Instant::now();
+    let locks_at = |lock: &mut AutoLockController, seconds| {
+        let now = start + Duration::from_secs(seconds);
+        let idle = lock.idle(&ctx, now);
+        lock.check_with_idle(true, false, 60, idle, now)
+    };
+    frame(Vec::new());
+    assert!(!locks_at(&mut lock, 0));
+    assert!(!locks_at(&mut lock, 50));
+    frame(vec![egui::Event::Text("a".to_owned())]);
+    assert!(!locks_at(&mut lock, 55));
+    frame(Vec::new());
+    assert!(!locks_at(&mut lock, 100));
+    assert!(locks_at(&mut lock, 115));
 }

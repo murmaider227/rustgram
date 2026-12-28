@@ -366,8 +366,8 @@ impl PeoplePicker {
         self.at = None;
     }
 
-    /// Up and Down go through the rows, Enter chooses one or the only one that is shown
-    /// (`PeerListContent::submitted`), and Backspace in an empty search takes out the last one.
+    /// Up and Down go through the rows, Enter chooses the one they are at, or the first one that was
+    /// found (`PeerListContent::submitted`), and Backspace in an empty search takes out the last one.
     fn keys(&mut self, ctx: &Context, list: &[PeerRef]) {
         let key = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         let shown = || list.iter().filter(|peer| matches(peer, &self.query));
@@ -394,13 +394,9 @@ impl PeoplePicker {
             self.scrolls = self.at.is_some();
         }
         if key(Key::Enter) {
-            let only = || {
-                let mut shown = shown();
-                shown.next().filter(|_| shown.next().is_none())
-            };
-            let peer = self
-                .at
-                .map_or_else(only, |id| shown().find(|peer| peer.id == id));
+            let searches = !self.query.trim().is_empty();
+            let at = self.at.and_then(|id| shown().find(|peer| peer.id == id));
+            let peer = at.or_else(|| shown().next().filter(|_| searches));
             if let Some(id) = peer.map(|peer| peer.id) {
                 self.toggle(id);
             }

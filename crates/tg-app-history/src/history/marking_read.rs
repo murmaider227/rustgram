@@ -205,6 +205,63 @@ mod tests {
         );
     }
 
+    /// Views count for posts that are on screen, for a person who looks, and once
+    /// (`HistoryInner::paintEvent`, `scheduleIncrement`).
+    #[test]
+    fn only_posts_on_screen_are_counted_and_only_while_somebody_looks() {
+        use crate::history::tests_w4_text_snap::{group_peer, inner_harness, message};
+        use tg_app_core::stand_in::types::MsgId;
+
+        let peer = group_peer();
+        let text = "A post with some lines.\n".repeat(6);
+        let messages = (1..=12).map(|id| {
+            let mut post = message(peer, id, 1003, "News", &text);
+            // The fourth from the end is no post of a channel.
+            post.views = (id != 9).then_some(5);
+            post
+        });
+        let size = egui::Vec2::new(420.0, 460.0);
+        let mut view = inner_harness(messages.collect(), size);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        view.event(egui::Event::PointerMoved(rect.center()));
+        let wheel = |up: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Unknown,
+            delta: egui::Vec2::new(0.0, up),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        view.run_steps(4);
+        let counted = view.state().store.ext.counted_views.clone();
+        let [.., (of, ids)] = counted.as_slice() else {
+            panic!("the posts on screen count");
+        };
+        assert_eq!(*of, peer);
+        // The list is at its end; the first posts were never seen.
+        assert!(ids.contains(&MsgId(12)) && !ids.contains(&MsgId(1)));
+        assert!(!ids.contains(&MsgId(9)) && ids.len() < 6, "{ids:?}");
+        view.run_steps(6);
+        let now = &view.state().store.ext.counted_views;
+        assert_eq!(*now, counted, "the same posts are not told again");
+
+        // The window is behind another one, or a box covers the chat: other posts come on screen
+        // and nobody sees them.
+        view.state_mut().inner.set_marking_as_read(false);
+        view.event(wheel(600.0));
+        view.run_steps(20);
+        assert_eq!(view.state().store.ext.counted_views, counted);
+        view.state_mut().inner.set_marking_as_read(true);
+        view.state_mut().inner.set_host_overlay_open(true);
+        view.run_steps(4);
+        assert_eq!(view.state().store.ext.counted_views, counted);
+
+        view.state_mut().inner.set_host_overlay_open(false);
+        view.run_steps(4);
+        let now = &view.state().store.ext.counted_views;
+        let (_, ids) = now.last().expect("counted");
+        assert!(now.len() > counted.len() && !ids.contains(&MsgId(12)));
+    }
+
     #[test]
     fn a3_broadcast_posts_need_four_fifths_in_view() {
         // 100 px post at [0, 100): the 4/5 point is y = 80.

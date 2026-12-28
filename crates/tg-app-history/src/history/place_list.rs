@@ -18,6 +18,7 @@ use super::compose::ComposeMode;
 use super::file_entry::FilePlace;
 use super::sections_ui::{HistorySectionKind, paint_empty_section_pill};
 use super::*;
+use tg_audio::FullMsgId;
 
 /// What a list says while its first page is not there. A page that comes quickly brings no word
 /// with it.
@@ -220,16 +221,10 @@ impl PlaceList {
         if self.list.show_scroll_down_button()
             && paint_scroll_to_bottom_button(ui, rect, self.list.unread_count(), look.colors)
         {
-            if self.list.list().loaded_at_bottom {
-                self.list.request_scroll_to_bottom();
-            } else {
-                self.list.load_peer(
-                    self.list.peer_id(),
-                    MsgId::SHOW_AT_END,
-                    &*backend,
-                    info.summary.kind,
-                );
-            }
+            // Takes back a jump whose page is still on its way.
+            let kind = info.summary.kind;
+            self.list
+                .jump_to_message(MsgId::SHOW_AT_END, &*backend, kind, 0);
         }
     }
 
@@ -500,6 +495,111 @@ impl HistoryWidget {
             open.refresh(&*backend);
             self.open_place = Some(open);
         }
+    }
+
+    /// Whether something plays or is paused in the player of this view.
+    #[must_use]
+    pub fn has_track(&self) -> bool {
+        self.list().media_runtime().has_track()
+    }
+
+    /// The player follows what happened to it elsewhere, see [`AudioPlayerBar::settle`].
+    ///
+    /// [`AudioPlayerBar::settle`]: tg_app_media::media::player_bar::AudioPlayerBar::settle
+    pub fn settle_player(&mut self) {
+        self.list_mut()
+            .media_runtime_mut()
+            .audio_player_bar_mut()
+            .settle();
+    }
+
+    /// Stops what plays here.
+    pub fn stop_player(&mut self) {
+        let runtime = self.list_mut().media_runtime_mut();
+        runtime.audio_player_bar_mut().player_mut().stop_and_close();
+        runtime.audio_player_bar_mut().stop_and_close();
+        runtime.clear_unmuted_round_video();
+    }
+
+    /// The bar of the player over a separate window while something plays in it; what is left of
+    /// `rect` is for the messages.
+    pub fn show_player_bar(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        palette: &Palette,
+        backend: &dyn HistoryBackend,
+    ) -> Rect {
+        let now_ms = (ui.input(|i| i.time) * 1000.0) as i64;
+        let runtime = self.list_mut().media_runtime_mut();
+        if !runtime.audio_player_bar().is_visible() {
+            return rect;
+        }
+        let (bar, rest) = rect.split_top_bottom_at_y(rect.top() + MEDIA_PLAYER_HEIGHT);
+        let mut event = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+            event = runtime.show_top_audio_bar(ui, palette, now_ms);
+        });
+        if let Some(AudioPlayerBarEvent::ShowItem(id)) = event {
+            let of_another = runtime.account_of_message(id).is_some();
+            let place = self.open_place.as_ref().map(|open| open.place.thread);
+            let peer_id = place.map(|thread| thread.peer_id());
+            if !of_another
+                && peer_id == Some(PeerId(id.peer.0))
+                && let Ok(msg_id) = i32::try_from(id.msg.0)
+                && let Some(info) = peer_id.and_then(|peer_id| backend.peer_info(peer_id))
+            {
+                let kind = info.summary.kind;
+                self.list_mut()
+                    .jump_to_message(MsgId(msg_id), backend, kind, now_ms);
+            } else {
+                self.player_click = Some(id);
+            }
+        }
+        rest
+    }
+
+    /// The message of the track whose name was clicked in the bar of this window: it is of a chat
+    /// that is not here.
+    pub fn take_player_click(&mut self) -> Option<FullMsgId> {
+        self.player_click.take()
+    }
+
+    /// Gives the player to another view, that of the window the person looks at.
+    pub fn hand_player_to(&mut self, next: &mut Self) {
+        let list = next.list_mut();
+        self.list_mut()
+            .media_runtime_mut()
+            .hand_audio_to(list.media_runtime_mut());
+        list.show_what_plays();
+        self.list_mut().show_what_plays();
+    }
+
+    /// Gives the player to the view of another account; `backend` is that of this one, `account`
+    /// and `next_account` are their numbers.
+    pub fn carry_player_to(
+        &mut self,
+        next: &mut Self,
+        (account, next_account): (i32, i32),
+        backend: &dyn HistoryBackend,
+    ) {
+        if !self.has_track() {
+            return;
+        }
+        self.list_mut()
+            .media_runtime_mut()
+            .pack_tracks(account, &mut |id| {
+                let msg = i32::try_from(id.context_id.msg.0).ok()?;
+                backend.open_media_stream(PeerId(id.context_id.peer.0), MsgId(msg))
+            });
+        self.list_mut()
+            .media_runtime_mut()
+            .hand_audio_to(next.list_mut().media_runtime_mut());
+        next.list_mut()
+            .media_runtime_mut()
+            .unpack_tracks(next_account);
+        next.list_mut().show_what_plays();
+        self.list_mut().show_what_plays();
     }
 
     /// What flies or bursts over the list belongs to its messages: it ends with them.

@@ -281,6 +281,18 @@ pub trait RpcClient: Send + Sync {
     /// Switches the main data center ID (e.g. on `PHONE_MIGRATE_X` or `loginTokenMigrateTo`).
     fn set_main_dc_id(&self, _dc_id: DcId) {}
 
+    /// The id of the persistent authorization key of `dc_id`, if there is one
+    /// (`MTP::Instance::getKeysForWrite`).
+    fn auth_key_id(&self, _dc_id: DcId) -> Option<i64> {
+        None
+    }
+
+    /// Seconds the clock of the server is ahead of the one of this computer
+    /// (`base::unixtime::now`).
+    fn server_time_shift(&self) -> i64 {
+        0
+    }
+
     /// Subscribes to the live `tg_tl::enums::Updates` push stream from MTProto, if supported.
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tg_tl::enums::Updates>> {
         None
@@ -340,6 +352,14 @@ impl<C: RpcClient + ?Sized> RpcClient for &C {
         (**self).set_main_dc_id(dc_id);
     }
 
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        (**self).auth_key_id(dc_id)
+    }
+
+    fn server_time_shift(&self) -> i64 {
+        (**self).server_time_shift()
+    }
+
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tg_tl::enums::Updates>> {
         (**self).subscribe_updates()
     }
@@ -392,6 +412,14 @@ impl<C: RpcClient + ?Sized> RpcClient for Arc<C> {
 
     fn set_main_dc_id(&self, dc_id: DcId) {
         (**self).set_main_dc_id(dc_id);
+    }
+
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        (**self).auth_key_id(dc_id)
+    }
+
+    fn server_time_shift(&self) -> i64 {
+        (**self).server_time_shift()
     }
 
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tg_tl::enums::Updates>> {

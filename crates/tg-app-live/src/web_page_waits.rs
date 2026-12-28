@@ -44,7 +44,7 @@ pub(crate) async fn run_web_page_waits<C: RpcClient>(
             changed.notified().await;
             continue;
         };
-        let left = next.saturating_sub(now_unix_i32());
+        let left = next.saturating_sub(server_now(&rpc));
         if left > 0 {
             // `ApiWrap::resolveWebPages` sleeps a day at most.
             let left = Duration::from_secs(left.unsigned_abs().min(86_400).into());
@@ -61,8 +61,14 @@ pub(crate) async fn run_web_page_waits<C: RpcClient>(
     }
 }
 
+/// The times of pages are those of the server, whatever the clock of the computer says.
+fn server_now<C: RpcClient>(rpc: &C) -> i32 {
+    let shift = i32::try_from(rpc.server_time_shift()).unwrap_or_default();
+    now_unix_i32().saturating_add(shift)
+}
+
 async fn ask_for_due<C: RpcClient>(rpc: &C, session: &RwLock<Session>) {
-    let due = session.write().await.take_due_web_pages(now_unix_i32());
+    let due = session.write().await.take_due_web_pages(server_now(rpc));
     let mut places: HashMap<Option<ChannelId>, Vec<(WebPageId, FullMsgId)>> = HashMap::new();
     for (page, message) in due {
         let place = places.entry(message.peer.to_channel()).or_default();
@@ -108,7 +114,7 @@ async fn ask<C: RpcClient>(
         Ok(answer) => apply_pages_of(&mut session, answer),
         Err(error) => debug!(%error, "waiting link previews were not asked for"),
     }
-    session.web_pages_answered(&pages, came, now_unix_i32());
+    session.web_pages_answered(&pages, came, server_now(rpc));
 }
 
 /// `WebPageData::ApplyChanges`: takes the pages of the messages, and nothing else of them.

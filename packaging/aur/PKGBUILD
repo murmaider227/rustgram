@@ -1,7 +1,7 @@
 # Maintainer: Rustgram Authors <61215080+murmaider227@users.noreply.github.com>
 # The files come from the GitHub release: packaging/linux/package.sh of the same version made the archive.
 pkgname=rustgram-bin
-_version=0.2.0-alpha.14
+_version=0.2.0-alpha.15
 pkgver=${_version/-/}
 pkgrel=1
 pkgdesc='Unofficial Telegram desktop client written in Rust (pre-release)'
@@ -14,7 +14,7 @@ provides=(rustgram)
 conflicts=(rustgram)
 options=(!strip !debug)
 source=("$url/releases/download/v$_version/rustgram-$_version-linux-x64.tar.gz")
-sha256sums=('8b2e1dec3ccaec55ccae602f317f572f11ef9951fd4c984b4c905e8361ba6806')
+sha256sums=('52252541e000d7d1ebf255413fcc72c13fb869e9b87f0275b0afb94c690070f0')
 
 package() {
   local id=io.github.murmaider227.rustgram

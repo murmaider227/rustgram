@@ -37,8 +37,8 @@ use tg_storage::tdf::{
     clear_key, clear_name, compose_data_string, compute_data_name_key, to_file_part,
 };
 use tg_storage::{
-    LocalStorage, MtpAuthKeyEntry, MtpAuthorization, PasscodeKdf, StorageEncryptionKey,
-    StorageError, StoredSessionSettings,
+    DomainStorage, LocalStorage, MtpAuthKeyEntry, MtpAuthorization, PasscodeKdf,
+    PasscodeVerification, StorageEncryptionKey, StorageError, StoredSessionSettings,
 };
 use tg_tl::types as tl_types;
 use tracing::{debug, info, warn};
@@ -1171,6 +1171,28 @@ impl AccountManager {
         new_passcode: &[u8],
         kdf: PasscodeKdf,
     ) -> Result<()> {
+        self.change_local_passcode(new_passcode, kdf, |storage| {
+            current_passcode.and_then(|current| storage.verify_passcode(current))
+        })
+    }
+
+    /// [`Self::set_local_passcode`] for somebody whom the system knows (Windows Hello) and who
+    /// did not type the passcode. Refused with [`SessionError::IncorrectPasscode`] unless the
+    /// system may unlock the program (`CoreSettings::system_unlock_enabled`).
+    pub fn set_local_passcode_by_system(&mut self, new_passcode: &[u8]) -> Result<()> {
+        let is_allowed = self.core_settings.system_unlock_enabled;
+        let kdf = PasscodeKdf::default_argon2id();
+        self.change_local_passcode(new_passcode, kdf, |storage| {
+            is_allowed.then(|| storage.verified_by_system())
+        })
+    }
+
+    fn change_local_passcode(
+        &mut self,
+        new_passcode: &[u8],
+        kdf: PasscodeKdf,
+        prove: impl FnOnce(&mut DomainStorage) -> Option<PasscodeVerification>,
+    ) -> Result<()> {
         let old_local_key = self.domain.storage().local_key().cloned();
         let domain_storage = self
             .domain
@@ -1183,11 +1205,7 @@ impl AccountManager {
             })?;
 
         let verification = if domain_storage.has_passcode() {
-            let current = current_passcode.ok_or(SessionError::IncorrectPasscode)?;
-            let token = domain_storage
-                .verify_passcode(current)
-                .ok_or(SessionError::IncorrectPasscode)?;
-            Some(token)
+            Some(prove(domain_storage).ok_or(SessionError::IncorrectPasscode)?)
         } else {
             None
         };
@@ -1656,6 +1674,57 @@ impl AccountManager {
         self.domain.unread_badge()
     }
 
+    /// The slot in which `user` is logged in already, when `index` just logged in as the same
+    /// person on the same servers (`Intro::details::Step::finish`).
+    #[must_use]
+    pub fn slot_of_same_user(&self, index: i32, user: &tl_types::User) -> Option<i32> {
+        let environment = self.live_accounts.get(&index)?.environment;
+        let user_id = Some(UserId::from_tl(user.id));
+        let mut others = self.live_accounts.iter();
+        others
+            .find(|&(&slot, live)| {
+                slot != index && live.user_id == user_id && live.environment == environment
+            })
+            .map(|(&slot, _)| slot)
+    }
+
+    /// Goes to the account in slot `existing` instead of keeping the second login of the same
+    /// person in slot `index` (`_account->logOut()`, `domain().activate(raw)`). The slot is gone at
+    /// once; the returned work ends the second login on the server and may take its time. Its keys
+    /// are kept with the other account for [`Self::destroy_pending_keys`], should it not get there.
+    pub fn leave_second_login(
+        &mut self,
+        index: i32,
+        existing: i32,
+    ) -> Result<impl Future<Output = ()> + Send + 'static + use<>> {
+        if index == existing || !self.live_accounts.contains_key(&existing) {
+            return Err(SessionError::AccountNotFound(existing));
+        }
+        let live = self.live_accounts.remove(&index);
+        let live = live.ok_or(SessionError::AccountNotFound(index))?;
+        let client = live.client.clone();
+        let keys = client.export_persistent_keys();
+        if let Some(kept) = self.live_accounts.get_mut(&existing) {
+            kept.keys_to_destroy.extend(keys.iter().cloned());
+        }
+        if let Err(err) = self.save_account(existing) {
+            warn!(existing, error = %err, "the keys of the second login are not kept for later");
+        }
+        let destroyer = (!keys.is_empty())
+            .then(|| self.keys_destroyer(&client, live.environment, client.main_dc_id(), keys));
+        let logout_timeout = self.options.logout_timeout;
+        self.switch_account(existing)?;
+        Ok(async move {
+            if let Some(destroyer) = destroyer {
+                let _ = tokio::time::timeout(logout_timeout, client.logout()).await;
+                client.shutdown();
+                destroyer.destroy_all().await;
+            }
+            client.shutdown();
+            drop(live);
+        })
+    }
+
     /// Cancels an in-progress "Add Account" flow by switching back to `return_to_index`,
     /// which automatically prunes any redundant unauthenticated slot and wipes its `tdata`.
     pub fn cancel_pending_account(&mut self, return_to_index: i32) -> Result<()> {
@@ -2076,6 +2145,17 @@ impl AccountManager {
         main_dc_id: DcId,
         keys: Vec<(DcId, AuthKey)>,
     ) -> KeysDestroyResult {
+        let destroyer = self.keys_destroyer(client, environment, main_dc_id, keys);
+        destroyer.destroy_all().await
+    }
+
+    fn keys_destroyer(
+        &self,
+        client: &MtprotoClient,
+        environment: Environment,
+        main_dc_id: DcId,
+        keys: Vec<(DcId, AuthKey)>,
+    ) -> KeysDestroyer {
         let mut cfg = build_mtproto_client_config(
             &self.options.credentials,
             main_dc_id,
@@ -2088,10 +2168,8 @@ impl AccountManager {
             Some(f) => Arc::clone(f),
             None => Arc::new(TgTransportFactory::from_config(&cfg)),
         };
-        let destroyer =
-            KeysDestroyer::with_transport(cfg, client.dc_options().clone(), factory, keys)
-                .with_timeout(self.options.destroy_keys_timeout);
-        destroyer.destroy_all().await
+        KeysDestroyer::with_transport(cfg, client.dc_options().clone(), factory, keys)
+            .with_timeout(self.options.destroy_keys_timeout)
     }
 
     fn create_live_account_from_storage(

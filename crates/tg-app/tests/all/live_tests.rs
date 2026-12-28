@@ -4251,6 +4251,8 @@ fn live_session_bots_backend_all_rpcs() {
             users: vec![tl_enums::User::User(bot_tl.clone())],
         }),
     );
+    let _ = h.live.load_attach_menu();
+    assert!(h.live.wait_for_lists(std::time::Duration::from_secs(10)));
     let store = h.live.load_attach_menu();
     assert_eq!(store.bots_hash, 1234);
     assert_eq!(store.bots.len(), 1);

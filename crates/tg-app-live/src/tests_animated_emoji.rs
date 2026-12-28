@@ -96,7 +96,9 @@ fn the_sticker_of_an_emoji_is_loaded_when_it_stands_alone() {
     });
     let open = || {
         let user = PeerId(DataPeerId::from_user(DataUserId(PEER_ID as u64)).0);
-        live.load_slice_around(user, MsgId::SHOW_AT_END, 50, 0)
+        crate::window_waits::in_background(|| {
+            live.load_slice_around(user, MsgId::SHOW_AT_END, 50, 0)
+        })
     };
     open();
     assert!(wait_until(|| animated_emoji("🦩").is_some()));

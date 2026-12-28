@@ -517,3 +517,57 @@ fn a_round_video_the_player_goes_on_to_is_shown_as_playing() {
     let floating = rt.floating_round(&ctx, 100, 0).expect("it has its circle");
     assert_eq!((floating.peer_id, floating.msg_id), (PEER, SECOND));
 }
+
+/// What plays goes to the window of another account, whose chats have messages of the same numbers.
+#[test]
+fn a_song_goes_on_in_another_account_and_is_not_taken_for_its_messages() {
+    let mut left = HistoryMediaRuntime::new(false);
+    left.enter_peer(PEER);
+    for id in [FIRST, SECOND] {
+        left.register_descriptor(id, song_not_cached());
+    }
+    left.sync_peer_audio_tracks(PEER, &[song_message(FIRST), song_message(SECOND)]);
+    let song = left.ensure_music_registered(PEER, FIRST, &song());
+    left.toggle_or_seek_music(PEER, FIRST, &self::song(), None);
+
+    let mut asked = Vec::new();
+    left.pack_tracks(1, &mut |id| {
+        asked.push(id.context_id.msg.0);
+        let loader = GatedLoader::new(song_file(3.0));
+        loader.release_all();
+        Some(loader as Arc<dyn RangeLoader>)
+    });
+    asked.sort_unstable();
+    // The other account cannot ask for them.
+    assert_eq!(asked, [i64::from(FIRST.0), i64::from(SECOND.0)]);
+
+    let mut next = HistoryMediaRuntime::new(false);
+    left.hand_audio_to(&mut next);
+    next.unpack_tracks(2);
+    next.enter_peer(PEER);
+    assert_eq!(next.visiting_account(), Some(1));
+    assert_eq!(next.account_of_message(song.context_id), Some(1));
+    advance_until(&mut next, "sound", |rt| {
+        rt.audio_player_bar()
+            .player()
+            .get_state(AudioType::Song)
+            .position_ms()
+            >= 300
+    });
+    assert!(next.take_away_streams().is_empty());
+    assert_eq!(
+        song_position_ms(&next, FIRST),
+        0,
+        "not a message of this account"
+    );
+    assert!(!left.has_track());
+
+    next.hand_audio_to(&mut left);
+    left.unpack_tracks(1);
+    left.sync_peer_audio_tracks(PEER, &[song_message(FIRST)]);
+    assert_eq!(left.visiting_account(), None);
+    assert!(
+        song_position_ms(&left, FIRST) >= 300,
+        "its message shows it again"
+    );
+}

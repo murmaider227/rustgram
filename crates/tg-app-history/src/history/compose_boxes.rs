@@ -1479,6 +1479,8 @@ pub struct LocationPickerBoxState {
     pub tile_error: Option<String>,
     /// Signals host widgets to refresh `nearby_venues_for_coords` after a pin change.
     venues_dirty: bool,
+    /// Where the pin was put, and what was searched for then.
+    venues_at: Option<(f64, f64, String)>,
     /// Device location fix in flight on a worker thread (`ResolveCurrentGeoLocation`).
     location_pending: Option<PlatformCall<Result<Option<GeoLocation>, String>>>,
 }
@@ -1528,6 +1530,7 @@ impl LocationPickerBoxState {
             tile_texture: None,
             tile_error: None,
             venues_dirty: false,
+            venues_at: None,
             location_pending: None,
         }
     }
@@ -1676,6 +1679,14 @@ impl LocationPickerBoxState {
     /// can refresh nearby venues via `nearby_venues_for_coords`.
     pub fn take_venues_dirty(&mut self) -> bool {
         std::mem::take(&mut self.venues_dirty)
+    }
+
+    /// The place whose venues are listed: nothing until the pin was moved.
+    pub fn place_of_venues(&mut self) -> Option<&(f64, f64, String)> {
+        if self.take_venues_dirty() {
+            self.venues_at = Some((self.lat, self.lon, self.search_query.clone()));
+        }
+        self.venues_at.as_ref()
     }
 
     /// Decodes and installs static map tile PNG/JPEG bytes fetched via `upload.getWebFile`.
@@ -2256,6 +2267,23 @@ impl ShareContactBoxState {
             edit_first: first,
             edit_last: last,
         }
+    }
+
+    /// Takes the contacts that came meanwhile; the chosen one stays chosen.
+    pub fn set_contacts(&mut self, contacts: Vec<ContactAttachment>) {
+        if self.contacts == contacts {
+            return;
+        }
+        let chosen = self.selected_index.and_then(|i| self.contacts.get(i));
+        let chosen = chosen.map(|contact| contact.user_id);
+        let Some(id) = chosen else {
+            let search_query = std::mem::take(&mut self.search_query);
+            *self = Self::new(contacts);
+            self.search_query = search_query;
+            return;
+        };
+        self.selected_index = contacts.iter().position(|contact| contact.user_id == id);
+        self.contacts = contacts;
     }
 
     /// Renders the Share Contact modal.

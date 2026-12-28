@@ -237,6 +237,8 @@ pub(super) struct MediaDownloads {
     pub(super) left: HashMap<AudioMsgId, Arc<VoiceStreamSlot>>,
     /// Those of them that have to be asked from the backend.
     pub(super) away: Vec<AudioMsgId>,
+    /// The tracks that came with the player from another account, and which one.
+    pub(super) visiting: Option<(i32, HashSet<AudioMsgId>)>,
     /// The backend cannot stream: voice messages download in full before they play.
     streams_unavailable: bool,
     /// Streamed messages asked for again after their track stopped (TGB-3115).
@@ -760,7 +762,7 @@ impl HistoryMediaRuntime {
     pub(super) fn take_tracks_back(&mut self) {
         let peer = tg_audio::PeerId(self.active_peer.0);
         let back: Vec<AudioMsgId> = (self.downloads.left.keys())
-            .filter(|id| id.context_id.peer == peer)
+            .filter(|id| id.context_id.peer == peer && self.account_of(**id).is_none())
             .copied()
             .collect();
         for id in back {
@@ -775,11 +777,77 @@ impl HistoryMediaRuntime {
         }
         if let Some(play) = &self.round_play
             && play.peer_id == self.active_peer
+            && self.account_of(play.audio_id).is_none()
             && self.audio_player_bar.player().current(AudioType::Voice) == play.audio_id
         {
             self.unmuted_round_msg = Some(play.msg_id);
             self.registered_audio.insert(play.msg_id, play.audio_id);
         }
+    }
+
+    /// The account of a track that plays here and is not of this one.
+    #[must_use]
+    pub fn account_of(&self, id: AudioMsgId) -> Option<i32> {
+        let (account, tracks) = self.downloads.visiting.as_ref()?;
+        tracks.contains(&id).then_some(*account)
+    }
+
+    /// The same for the message a track is of.
+    #[must_use]
+    pub fn account_of_message(&self, id: tg_audio::FullMsgId) -> Option<i32> {
+        let player = self.audio_player_bar.player();
+        [AudioType::Song, AudioType::Voice]
+            .map(|kind| player.current(kind))
+            .into_iter()
+            .filter(|track| track.context_id == id)
+            .find_map(|track| self.account_of(track))
+    }
+
+    /// The account that is not this one and whose track the player has.
+    #[must_use]
+    pub fn visiting_account(&self) -> Option<i32> {
+        let player = self.audio_player_bar.player();
+        [AudioType::Song, AudioType::Voice]
+            .into_iter()
+            .filter(|&kind| !player.get_state(kind).state.is_stopped_or_stopping())
+            .find_map(|kind| self.account_of(player.current(kind)))
+    }
+
+    /// Whether something plays or is paused in the player of this list.
+    #[must_use]
+    pub fn has_track(&self) -> bool {
+        self.audio_player_bar.player().has_track()
+    }
+
+    /// The tracks that go on in another account: those of the playlists that play. The other
+    /// account cannot ask for their files, so `open` gives them their loaders now.
+    pub(crate) fn pack_tracks(
+        &mut self,
+        account: i32,
+        open: &mut dyn FnMut(AudioMsgId) -> Option<Arc<dyn RangeLoader>>,
+    ) {
+        if self.visiting_account().is_some() {
+            return;
+        }
+        self.leave_tracks();
+        self.downloads.away.clear();
+        for (id, slot) in &self.downloads.left {
+            if slot.is_waiting() {
+                slot.set(open(*id));
+            }
+        }
+        let player = self.audio_player_bar.player();
+        let mut tracks: HashSet<_> = self.downloads.left.keys().copied().collect();
+        tracks.extend([AudioType::Song, AudioType::Voice].map(|kind| player.current(kind)));
+        tracks.remove(&AudioMsgId::default());
+        self.downloads.visiting = Some((account, tracks));
+    }
+
+    /// The player is again in the account it belongs to, or plays something of this one.
+    pub(crate) fn unpack_tracks(&mut self, account: i32) {
+        self.downloads
+            .visiting
+            .take_if(|(owner, _)| *owner == account);
     }
 
     /// Tracks of other chats that wait for their loader: the player went on to them.

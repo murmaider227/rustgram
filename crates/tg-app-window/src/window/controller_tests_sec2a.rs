@@ -366,3 +366,95 @@ fn the_lock_has_the_keyboard_again_after_escape() {
     frame(vec![key(egui::Key::Enter)]);
     assert!(!frame(vec![]), "the passcode went nowhere");
 }
+
+fn song(name: &str) -> tg_app_core::history::backend::DocumentAttachment {
+    tg_app_core::history::backend::DocumentAttachment {
+        file_name: name.to_owned(),
+        size_bytes: 1_900_000,
+        mime_type: "audio/x-wav".to_owned(),
+        thumb_rgb: None,
+    }
+}
+
+/// The media flyout of the system shows song and sender over every window: not over the lock
+/// (`SystemMediaControlsManager::syncPlayerStateToControls`). A voice message is not read out to
+/// whoever came, and music goes on.
+#[test]
+fn the_lock_takes_song_and_sender_from_the_system_and_stops_a_voice_message() {
+    use tg_audio::AudioType;
+    let ctx = egui::Context::default();
+    let mut ctrl = controller();
+    ctrl.clear_passcode_lock();
+    run_frame(&mut ctrl, &ctx);
+    let chat = PeerId::from_user(77);
+    let runtime = ctrl.main_widget_mut().history_mut().media_runtime_mut();
+    runtime.toggle_or_seek_music(chat, MsgId(5), &song("Synth - Nocturne.wav"), None);
+    run_frame(&mut ctrl, &ctx);
+    let bar = |ctrl: &WindowController| {
+        let bar = ctrl.main_widget().audio_player_bar();
+        let sounds = |kind| bar.player().get_state(kind).state.show_pause_icon();
+        let voice = sounds(AudioType::Voice);
+        (bar.is_shown_by_system(), sounds(AudioType::Song), voice)
+    };
+    assert_eq!(bar(&ctrl), (true, true, false));
+    ctrl.setup_passcode_lock();
+    run_frame(&mut ctrl, &ctx);
+    assert_eq!(bar(&ctrl), (false, true, false));
+    ctrl.clear_passcode_lock();
+    run_frame(&mut ctrl, &ctx);
+    assert_eq!(bar(&ctrl), (true, true, false));
+
+    let runtime = ctrl.main_widget_mut().history_mut().media_runtime_mut();
+    runtime.toggle_or_seek_voice(chat, MsgId(6), "Ann", 60, None);
+    run_frame(&mut ctrl, &ctx);
+    assert_eq!(bar(&ctrl), (true, false, true));
+    ctrl.setup_passcode_lock();
+    run_frame(&mut ctrl, &ctx);
+    assert_eq!(bar(&ctrl), (false, false, false));
+    ctrl.clear_passcode_lock();
+    run_frame(&mut ctrl, &ctx);
+    assert_eq!(bar(&ctrl), (true, false, false), "it waits for a click");
+}
+
+/// Volume and speed are one choice for all windows, and it is stored
+/// (`Core::Settings::setSongVolume`, `setVoicePlaybackSpeed`).
+#[test]
+fn volume_and_speed_are_kept_and_the_same_in_every_window() {
+    use crate::window::chat_preview::SavedChatWindow;
+    use tg_app_media::media::player_bar::SoundChoice;
+    let ctx = egui::Context::default();
+    let mut ctrl = controller();
+    ctrl.clear_passcode_lock();
+    ctrl.open_settings();
+    run_frame(&mut ctrl, &ctx);
+    let chosen = SoundChoice {
+        volume: 0.25,
+        voice_speed: 1.7,
+        audio_speed: 1.0,
+    };
+    ctrl.main_widget_mut()
+        .audio_player_bar_mut()
+        .set_sound(chosen);
+    let window = SavedChatWindow::new(session_peers::CHANNEL_DEV_LOG, "News");
+    ctrl.shell_extras_mut().saved_windows.open_window(window);
+    for _ in 0..2 {
+        run_frame(&mut ctrl, &ctx);
+    }
+    let settings = ctrl.main_widget().settings().expect("settings");
+    let stored = &settings.core_settings;
+    assert_eq!(stored.song_volume, 0.25);
+    let speed = stored.voice_playback_speed;
+    assert!(speed.enabled && speed.value == 1.7);
+    assert!(!stored.audio_playback_speed.enabled);
+    let mut heard = Vec::new();
+    ctrl.with_windows_and_main(|windows, main| {
+        windows.each_player(main, |bar| heard.push(bar.sound()));
+    });
+    assert_eq!(heard, [chosen, chosen]);
+
+    // Another setting changes: the volume stays.
+    let settings = ctrl.main_widget_mut().settings_mut().expect("settings");
+    settings.core_settings.loop_animated_stickers ^= true;
+    run_frame(&mut ctrl, &ctx);
+    assert_eq!(ctrl.main_widget().audio_player_bar().sound(), chosen);
+}

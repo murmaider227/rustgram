@@ -13,10 +13,9 @@ use std::cell::Cell;
 use tg_app_core::core_types::drawing_thread;
 
 /// Requests that are still waited for: why, and their names.
-const OPEN: &[(&str, &[&str])] = &[(
-    "a message a chat is about to show or play, when it is not loaded",
-    &["LiveSession.ensure_history_loaded"],
-)];
+///
+/// Nothing is left in it, and nothing new belongs here.
+const OPEN: &[(&str, &[&str])] = &[];
 
 thread_local! {
     static STRICT: Cell<bool> = const { Cell::new(false) };
@@ -234,9 +233,8 @@ mod tests {
     }
 
     #[test]
-    fn requests_of_the_background_and_open_ones_are_let_through() {
+    fn requests_of_the_background_are_let_through() {
         watch_this_thread();
-        drawing_thread::waits_for("session::LiveSession::ensure_history_loaded");
         let other = std::thread::spawn(|| drawing_thread::waits_for("functions::x::Y"));
         other.join().expect("a thread that does not draw may wait");
     }

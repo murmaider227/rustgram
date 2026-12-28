@@ -109,6 +109,14 @@ impl<C: RpcClient + Clone + 'static> RpcClient for RuntimeBridgedRpc<C> {
         self.inner.set_main_dc_id(dc_id);
     }
 
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        self.inner.auth_key_id(dc_id)
+    }
+
+    fn server_time_shift(&self) -> i64 {
+        self.inner.server_time_shift()
+    }
+
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {
         let _guard = self.handle.enter();
         self.inner.subscribe_updates()
@@ -746,6 +754,15 @@ impl LiveBridgeState {
             return Vec::new();
         };
         guard.drain(..).collect()
+    }
+
+    /// Whether the server ended this session, and the window did not log out yet.
+    #[must_use]
+    pub fn is_logged_out(&self) -> bool {
+        let ended = |event: &SessionEvent| matches!(event, SessionEvent::ForceLogout { .. });
+        self.session_events
+            .lock()
+            .is_ok_and(|events| events.iter().any(ended))
     }
 
     /// What views keep under names that begin with `name` is out of date: it is read again when it

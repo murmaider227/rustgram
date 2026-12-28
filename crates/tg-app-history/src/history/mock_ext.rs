@@ -90,6 +90,11 @@ pub struct MockSectionsData {
     pub discussion_groups: HashMap<PeerId, PeerId>,
     /// Public groups and channels the account has not joined.
     pub outside: std::collections::HashSet<PeerId>,
+    /// The posts whose views were counted, as they were told; an empty list for a chat that was
+    /// opened anew.
+    pub counted_views: Vec<(PeerId, Vec<MsgId>)>,
+    /// Groups whose members may not send link previews.
+    pub no_previews: std::collections::HashSet<PeerId>,
     /// The person runs the topics: a closed one is open to them.
     pub manages_topics: bool,
     /// Saved "Send As" choices.
@@ -718,6 +723,8 @@ impl MockSectionsData {
             topic_searches: std::cell::RefCell::default(),
             reactors: HashMap::new(),
             outside: std::collections::HashSet::new(),
+            no_previews: std::collections::HashSet::new(),
+            counted_views: Vec::new(),
             manages_topics: false,
             default_send_as: HashMap::new(),
             reports_log: Vec::new(),

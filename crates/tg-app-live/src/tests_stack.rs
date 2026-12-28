@@ -306,7 +306,9 @@ fn a_text_fits_on_the_stack() {
         sent(h, tl_fns::messages::SendMessage::CONSTRUCTOR_ID, 1);
         let live = h.live.clone();
         wait(|| {
-            let shown = live.load_slice_around(h.bob_peer, MsgId::SHOW_AT_END, 5, 0);
+            let shown = crate::window_waits::in_background(|| {
+                live.load_slice_around(h.bob_peer, MsgId::SHOW_AT_END, 5, 0)
+            });
             shown.messages.iter().any(|m| m.id == MsgId(900))
         });
     });
@@ -348,9 +350,10 @@ fn a_download_fits_on_the_stack() {
 fn updates_fit_on_the_stack() {
     check("updates", |h, _| {
         let there = |id| {
-            let slice = h
-                .live
-                .load_slice_around(h.bob_peer, MsgId::SHOW_AT_END, 9, 0);
+            let slice = crate::window_waits::in_background(|| {
+                h.live
+                    .load_slice_around(h.bob_peer, MsgId::SHOW_AT_END, 9, 0)
+            });
             slice.messages.iter().any(|m| m.id == MsgId(id))
         };
         let pushed = make_updates_with_messages(vec![received(901, document())]);

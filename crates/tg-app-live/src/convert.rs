@@ -3720,6 +3720,7 @@ pub fn chat_filter_to_settings_folder(filter: &ChatFilter) -> SettingsChatFolder
         included_peers: filter.always.iter().map(|p| p.0).collect(),
         excluded_peers: filter.never.iter().map(|p| p.0).collect(),
         shareable: filter.is_chatlist(),
+        has_own_links: filter.flags.contains(ChatFilterFlags::HAS_MY_LINKS),
     }
 }
 

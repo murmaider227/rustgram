@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, CentralPanel, Color32, CornerRadius, Frame, Id, Key, Layout, Modifiers, Order, Pos2,
@@ -41,12 +41,13 @@ use crate::live::session::{LiveSession, start_mtproto_erased_on};
 use crate::live::settings_sync::{
     core_window_position_to_shell, persist_all_settings_to_tdata, shell_window_position_to_core,
 };
+use crate::media::VideoStreamDescriptor;
 use crate::notifications::AppNotifyTrayHost;
 use crate::notifications::settings::NotifySettingsStore;
 use crate::payments::PaymentsScreenHost;
 use crate::session_api::AppSession;
 use crate::settings::local_passcode::{
-    AutoLockController, LocalPasscodeCommand, PasscodeVerifierFn,
+    AutoLockController, LocalPasscodeCommand, PasscodeProof, PasscodeVerifierFn,
 };
 use crate::stand_in::backend::Backend;
 use crate::stand_in::settings::{ShellSettings, WindowPosition};
@@ -66,9 +67,14 @@ use crate::webview::backend::{
 use crate::webview::platform_win::PlatformClipboard;
 use crate::webview::theme::build_webview_theme_params;
 use crate::window::controller::{RootScreen, WebViewHostRequest, WindowController};
+use crate::window::lock_widgets::PasscodeLockWidget;
 
 /// How long the end of the program waits for changes that are still being sent.
 const SAVES_WAIT: Duration = Duration::from_millis(1500);
+/// How long it waits for an account that is logging out: both steps of that have a time limit.
+const LOGOUT_WAIT: Duration = tg_session::account::DEFAULT_LOGOUT_TIMEOUT
+    .saturating_add(tg_session::account::DEFAULT_DESTROY_KEYS_TIMEOUT)
+    .saturating_add(Duration::from_secs(1));
 
 /// High-level state discriminant of [`LiveAppHost`] (inspectable in tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +89,8 @@ pub enum LiveHostState {
     Intro,
     /// Authenticated multi-column workspace backed by [`LiveSession`].
     Active,
+    /// The server is told that an account logs out.
+    LoggingOut,
 }
 
 /// Minimal `Backend` shim passed to `IntroWidget::show` while unauthenticated in live mode.
@@ -194,7 +202,11 @@ pub struct LiveActiveWorkspace {
     pending_stories: Option<std::sync::mpsc::Receiver<StoriesStore>>,
     /// A link to a story that waits for them.
     story_link: Option<(tg_data::PeerId, Option<i32>)>,
+    /// What the server says about the live story with this call.
+    live_story_info: Option<(i64, std::sync::mpsc::Receiver<LiveStoryInfo>)>,
 }
+
+type LiveStoryInfo = Result<crate::live::dice_pack::ResolvedVideoStreamInfo, String>;
 
 /// Loads the stories lists (`stories.getAllStories` and read states) on a background thread, the
 /// way tdesktop's `Data::Stories` preloads them asynchronously: those requests take hundreds of
@@ -317,6 +329,7 @@ impl LiveActiveWorkspace {
             web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost::new(),
             pending_stories,
             story_link: None,
+            live_story_info: None,
         }
     }
 
@@ -366,6 +379,7 @@ impl LiveActiveWorkspace {
             web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost::new(),
             pending_stories: None,
             story_link: None,
+            live_story_info: None,
         }
     }
 
@@ -666,38 +680,10 @@ impl LiveActiveWorkspace {
         if self.pending_stories.is_none() || self.stories_host.has_open_window() {
             self.stories_host.update_and_render(ctx, &palette);
         }
-        if let Some(mut stream_desc) = self.stories_host.viewer_mut().take_pending_video_stream() {
-            let now_ms = self.controller.elapsed_ms();
-            let info_res = crate::live::dice_pack::fetch_video_stream_info(
-                &self.live_session,
-                stream_desc.call_id,
-                stream_desc.access_hash,
-            );
-            if let Ok(ref info) = info_res
-                && info.stream_dc_id > 0
-            {
-                stream_desc.stream_dc_id = info.stream_dc_id;
-            }
-            self.controller
-                .media_overlay_mut()
-                .open_video_stream(stream_desc, now_ms);
-            if let Some(stream) = self.controller.media_overlay_mut().video_stream_mut() {
-                stream.set_comments_unavailable();
-            }
-            if let Some(viewer) = self.controller.media_overlay_mut().video_stream_mut() {
-                match info_res {
-                    Ok(info) => {
-                        viewer.update_metadata(
-                            Some(info.title),
-                            info.participants_count.max(0) as u32,
-                            false,
-                        );
-                    }
-                    Err(err) if err.contains("has ended") => viewer.mark_finished(),
-                    Err(_) => {}
-                }
-            }
+        if let Some(stream_desc) = self.stories_host.viewer_mut().take_pending_video_stream() {
+            self.open_live_story(stream_desc, ctx);
         }
+        self.poll_live_story_info();
         if self.stories_host.take_open_premium_request() {
             // The page would lie under the story.
             self.stories_host.close_for_passcode_lock();
@@ -724,6 +710,55 @@ impl LiveActiveWorkspace {
         }
 
         request_logout
+    }
+
+    /// Opens a live story at once; its name and the number of viewers come later.
+    fn open_live_story(&mut self, stream: VideoStreamDescriptor, ctx: &egui::Context) {
+        let now_ms = self.controller.elapsed_ms();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (live, ctx) = (self.live_session.clone(), ctx.clone());
+        let (call_id, access_hash) = (stream.call_id, stream.access_hash);
+        let asked = std::thread::Builder::new()
+            .name("live-story-info".to_owned())
+            .spawn(move || {
+                let info =
+                    crate::live::dice_pack::fetch_video_stream_info(&live, call_id, access_hash);
+                let _ = tx.send(info);
+                ctx.request_repaint();
+            });
+        self.live_story_info = asked.ok().map(|_| (call_id, rx));
+        let overlay = self.controller.media_overlay_mut();
+        overlay.open_video_stream(stream, now_ms);
+        if let Some(viewer) = overlay.video_stream_mut() {
+            viewer.set_comments_unavailable();
+        }
+    }
+
+    /// Shows what the server said about the live story that is open.
+    fn poll_live_story_info(&mut self) {
+        let Some((call_id, rx)) = &self.live_story_info else {
+            return;
+        };
+        let call_id = *call_id;
+        let info = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            Ok(info) => Some(info),
+        };
+        self.live_story_info = None;
+        let viewer = self.controller.media_overlay_mut().video_stream_mut();
+        let Some(viewer) = viewer.filter(|viewer| viewer.descriptor().call_id == call_id) else {
+            return;
+        };
+        match info {
+            Some(Ok(info)) => viewer.update_metadata(
+                Some(info.title),
+                info.participants_count.max(0) as u32,
+                false,
+            ),
+            Some(Err(err)) if err.contains("has ended") => viewer.mark_finished(),
+            Some(Err(_)) | None => {}
+        }
     }
 
     /// Closes every window that could show account content over the passcode lock: Mini App and
@@ -1191,6 +1226,34 @@ fn make_passcode_verifier(manager: &ManagerSlot) -> PasscodeVerifierFn {
     })
 }
 
+/// Stores what the page of the local passcode asks for and says what is stored now. A person whom
+/// the system knows needs no passcode, as long as the system may unlock the program.
+pub fn store_passcode(
+    manager: &mut AccountManager,
+    command: &LocalPasscodeCommand,
+) -> tg_session::Result<&'static str> {
+    let (proof, new, told) = match command {
+        LocalPasscodeCommand::Set {
+            proof: proof @ PasscodeProof::NotNeeded,
+            new_passcode,
+        } => (proof, new_passcode.as_str(), "Local passcode enabled."),
+        LocalPasscodeCommand::Set {
+            proof,
+            new_passcode,
+        } => (proof, new_passcode.as_str(), "Local passcode changed."),
+        LocalPasscodeCommand::Remove { proof } => (proof, "", "Local passcode turned off."),
+    };
+    let new = new.as_bytes();
+    match proof {
+        PasscodeProof::NotNeeded => manager.set_local_passcode(None, new)?,
+        PasscodeProof::Typed(current) => {
+            manager.set_local_passcode(Some(current.as_bytes()), new)?;
+        }
+        PasscodeProof::System => manager.set_local_passcode_by_system(new)?,
+    }
+    Ok(told)
+}
+
 /// The folder of Settings > "Download path" (`Core::Settings::downloadPath`): empty is the
 /// default one, `tmp` the temporary folder (`FileDialog::Tmp()`).
 #[must_use]
@@ -1347,6 +1410,40 @@ struct LiveIntroPhase {
     background_host: Option<Box<MultiAccountWorkspaceHost>>,
     /// Slot index to reactivate if the user cancels "Add Account".
     return_to_slot: Option<i32>,
+    /// Locks the accounts behind the page of a second login.
+    auto_lock: AutoLockController,
+}
+
+impl LiveIntroPhase {
+    /// Whether the accounts behind the page are locked: then the lock is shown instead of it.
+    fn is_locked(&self) -> bool {
+        let host = self.background_host.as_ref();
+        host.and_then(|host| host.active_workspace())
+            .is_some_and(|ws| ws.controller().is_passcode_locked())
+    }
+
+    /// `Application::checkAutoLock` over the page of a second login: "Back" leads to the chats.
+    fn lock_when_idle(&mut self, idle: Option<Duration>, now: Instant, ctx: &egui::Context) {
+        let is_locked = self.is_locked();
+        let Some(host) = self.background_host.as_mut() else {
+            return;
+        };
+        let Some((has_passcode, seconds)) = with_manager(&self.manager, |mgr| {
+            (mgr.has_local_passcode(), mgr.core_settings().auto_lock)
+        }) else {
+            return;
+        };
+        let locks = &mut self.auto_lock;
+        if locks.check_with_idle(has_passcode, is_locked, seconds, idle, now) {
+            if let Some(ws) = host.active_workspace_mut() {
+                ws.controller_mut().setup_passcode_lock();
+                ws.close_for_passcode_lock(ctx);
+            }
+            sync_app_wide_passcode_lock(host, false, ctx);
+        } else if has_passcode && !is_locked && seconds > 0 {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
 }
 
 struct LiveActivePhase {
@@ -1411,6 +1508,9 @@ impl LiveActivePhase {
             host.set_downloads_dir(downloads_dir_for(&core.download_path));
         }
 
+        let app_locked = host
+            .active_workspace()
+            .is_some_and(|ws| ws.controller().is_passcode_locked());
         Self {
             rt,
             manager,
@@ -1421,7 +1521,7 @@ impl LiveActivePhase {
             last_persisted_sessions: stored_sessions,
             last_notify_sync_versions: notify_versions,
             last_window_pos,
-            app_locked: false,
+            app_locked,
             last_title: String::new(),
         }
     }
@@ -1665,12 +1765,10 @@ impl LiveActivePhase {
             return;
         };
 
-        if self.auto_lock.check_system_idle(
-            has_passcode,
-            is_locked,
-            auto_lock_secs,
-            crate::clock::now(),
-        ) {
+        let now = crate::clock::now();
+        let idle = self.auto_lock.idle(ctx, now);
+        let locks = &mut self.auto_lock;
+        if locks.check_with_idle(has_passcode, is_locked, auto_lock_secs, idle, now) {
             if let Some(ws) = self.host.active_workspace_mut() {
                 ws.controller_mut().setup_passcode_lock();
             }
@@ -1681,33 +1779,12 @@ impl LiveActivePhase {
     }
 
     fn apply_passcode_command(&mut self, cmd: LocalPasscodeCommand) {
-        let Some((result, success_toast)) = with_manager(&self.manager, |mgr| match cmd {
-            LocalPasscodeCommand::Set {
-                current,
-                new_passcode,
-            } => {
-                let is_change = current.is_some();
-                let res = mgr.set_local_passcode(
-                    current.as_deref().map(str::as_bytes),
-                    new_passcode.as_bytes(),
-                );
-                let msg = if is_change {
-                    "Local passcode changed."
-                } else {
-                    "Local passcode enabled."
-                };
-                (res, msg)
-            }
-            LocalPasscodeCommand::Remove { current } => (
-                mgr.remove_local_passcode(current.as_bytes()),
-                "Local passcode turned off.",
-            ),
-        }) else {
+        let Some(result) = with_manager(&self.manager, |mgr| store_passcode(mgr, &cmd)) else {
             return;
         };
 
         match result {
-            Ok(()) => {
+            Ok(told) => {
                 let (has_passcode, updated_core) = with_manager(&self.manager, |m| {
                     (m.has_local_passcode(), m.core_settings().clone())
                 })
@@ -1736,19 +1813,17 @@ impl LiveActivePhase {
                 self.last_persisted_core.system_unlock_enabled = updated_core.system_unlock_enabled;
                 self.auto_lock.reset();
                 if let Some(ws) = self.host.active_workspace_mut() {
-                    ws.controller_mut().show_toast(success_toast);
+                    ws.controller_mut().show_toast(told);
                 }
             }
             Err(err) => {
-                if let Some(ws) = self.host.active_workspace_mut() {
-                    let still_enabled = ws.controller().has_local_passcode();
-                    if let Some(settings_ctrl) =
-                        ws.controller_mut().main_widget_mut().settings_mut()
-                    {
-                        settings_ctrl
-                            .local_passcode
-                            .apply_external_error(err.to_string(), still_enabled);
-                    }
+                let ws = self.host.active_workspace_mut();
+                let settings =
+                    ws.and_then(|ws| ws.controller_mut().main_widget_mut().settings_mut());
+                if let Some(settings) = settings {
+                    let is_wrong = matches!(err, tg_session::SessionError::IncorrectPasscode);
+                    let page = &mut settings.local_passcode;
+                    page.change_refused(&err.to_string(), is_wrong);
                 }
             }
         }
@@ -1828,9 +1903,35 @@ enum LivePhase {
         manager: Box<AccountManager>,
         passcode_input: String,
         error: Option<String>,
+        tries: BadTries,
     },
     Intro(Box<LiveIntroPhase>),
     Active(Box<LiveActivePhase>),
+    LoggingOut(Box<LiveLogoutPhase>),
+}
+
+/// The server is told that an account logs out. That can take a while without a network, and the
+/// window goes on drawing.
+struct LiveLogoutPhase {
+    active: Box<LiveActivePhase>,
+    /// The account that is shown afterwards.
+    remaining_slot: Option<i32>,
+    answer: std::sync::mpsc::Receiver<AccountManager>,
+}
+
+/// The wrong passcodes on the page before the first window (`passcodeCanTry`, `cPasscodeBadTries`).
+#[derive(Debug, Default, Clone, Copy)]
+struct BadTries {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl BadTries {
+    fn can_try(&self, now: Instant) -> bool {
+        let wait = PasscodeLockWidget::flood_cooldown_for_tries(self.count);
+        self.last
+            .is_none_or(|last| now.saturating_duration_since(last) >= wait)
+    }
 }
 
 /// Top-level live-mode coordinator owned by [`crate::app::TgforkApp`] when launched with
@@ -2006,6 +2107,7 @@ impl LiveAppHost {
             LivePhase::PasscodeRequired { .. } => LiveHostState::PasscodeRequired,
             LivePhase::Intro(_) => LiveHostState::Intro,
             LivePhase::Active(_) => LiveHostState::Active,
+            LivePhase::LoggingOut(_) => LiveHostState::LoggingOut,
         }
     }
 
@@ -2097,7 +2199,7 @@ impl LiveAppHost {
                         .handle_incoming_activation(activation, ctx);
                 }
             }
-            LivePhase::PasscodeRequired { .. } => {
+            LivePhase::PasscodeRequired { .. } | LivePhase::LoggingOut(_) => {
                 self.queued_activations.push(activation);
             }
             LivePhase::Intro(intro_phase) => {
@@ -2204,6 +2306,7 @@ impl LiveAppHost {
                 .host
                 .active_workspace()
                 .is_some_and(|ws| ws.controller().root_screen() == RootScreen::PasscodeLock),
+            LivePhase::Intro(intro) => intro.is_locked(),
             _ => false,
         }
     }
@@ -2238,7 +2341,7 @@ impl LiveAppHost {
         if let LivePhase::Active(active) = &mut self.phase
             && let Some(ws) = active.host.active_workspace_mut()
         {
-            return Some(ws.controller_mut().main_widget_mut().audio_player_bar_mut());
+            return Some(ws.controller_mut().player_bar_mut());
         }
         None
     }
@@ -2252,6 +2355,7 @@ impl LiveAppHost {
         let mut retry_bootstrap = false;
         let mut unlocked_passcode: Option<String> = None;
         let mut completed_login: Option<tg_tl::types::User> = None;
+        let mut password_news = None;
         let mut cancel_add_account_to_slot: Option<i32> = None;
         let mut active_action = MultiAccountFrameAction::None;
 
@@ -2263,7 +2367,18 @@ impl LiveAppHost {
             }
         }
 
+        if !self.finish_logout(Duration::ZERO) {
+            let palette = Palette::from_theme_manager(&self.theme_manager);
+            let frame = Frame::NONE.fill(palette.window_bg);
+            CentralPanel::default().frame(frame).show(ui, |ui| {
+                let color = palette.window_active_text_fg;
+                ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().color(color)));
+            });
+            return;
+        }
+
         match &mut self.phase {
+            LivePhase::LoggingOut(_) => {}
             LivePhase::MissingCredentials { message } => {
                 let palette = Palette::from_theme_manager(&self.theme_manager);
                 render_status_screen(
@@ -2300,7 +2415,18 @@ impl LiveAppHost {
                     &mut unlocked_passcode,
                 );
             }
+            LivePhase::Intro(intro_phase) if intro_phase.is_locked() => {
+                if let Some(host) = intro_phase.background_host.as_mut() {
+                    let slot = host.active_slot();
+                    let action = host.show(ctx, ui);
+                    active_action = refuse_account_switch_while_locked(host, true, slot, action);
+                    sync_app_wide_passcode_lock(host, true, ctx);
+                }
+            }
             LivePhase::Intro(intro_phase) => {
+                let now = crate::clock::now();
+                let idle = intro_phase.auto_lock.idle(ctx, now);
+                intro_phase.lock_when_idle(idle, now, ctx);
                 let palette = Palette::from_theme_manager(&self.theme_manager);
                 if let Some(bg) = intro_phase.background_host.as_mut() {
                     if let Some(target_slot) = bg.poll_background_only(ctx) {
@@ -2342,6 +2468,7 @@ impl LiveAppHost {
                             {
                                 completed_login = Some((**user).clone());
                             }
+                            password_news = intro_phase.intro.take_password_news();
                         }
                         Some(IntroAction::OpenSettings) => open_proxy_settings = true,
                         None => {}
@@ -2419,7 +2546,12 @@ impl LiveAppHost {
         }
 
         if let Some(user) = completed_login {
-            self.transition_intro_to_active(&user);
+            if !self.go_to_same_account(&user) {
+                self.transition_intro_to_active(&user);
+            }
+            if let Some(news) = password_news {
+                self.show_toast(news);
+            }
             ctx.request_repaint();
             return;
         }
@@ -2449,6 +2581,8 @@ impl LiveAppHost {
                 ctx.request_repaint();
             }
             MultiAccountFrameAction::LogoutAccount(slot) => {
+                // "Log out" on the lock over the page of a second login.
+                self.cancel_add_account(slot);
                 self.perform_logout(slot);
                 ctx.request_repaint();
             }
@@ -2457,6 +2591,8 @@ impl LiveAppHost {
 
     /// Flushes persisted account auth keys, shuts down the live runtimes, and saves shell settings.
     pub fn on_exit(&mut self) {
+        // It ends by itself, with a time limit; then what is left is saved.
+        self.finish_logout(LOGOUT_WAIT);
         let placeholder = LivePhase::BootstrapError {
             message: "Shutting down.".to_owned(),
         };
@@ -2510,7 +2646,9 @@ impl LiveAppHost {
                 manager.shutdown();
                 rt.shutdown_timeout(Duration::from_secs(2));
             }
-            LivePhase::MissingCredentials { .. } | LivePhase::BootstrapError { .. } => {
+            LivePhase::MissingCredentials { .. }
+            | LivePhase::BootstrapError { .. }
+            | LivePhase::LoggingOut(_) => {
                 self.save_settings_on_exit();
             }
         }
@@ -2529,12 +2667,27 @@ impl LiveAppHost {
         };
         let prev = std::mem::replace(&mut self.phase, placeholder);
         let LivePhase::PasscodeRequired {
-            rt, mut manager, ..
+            rt,
+            mut manager,
+            mut tries,
+            ..
         } = prev
         else {
             self.phase = prev;
             return;
         };
+        let now = crate::clock::now();
+        if passcode.is_empty() || !tries.can_try(now) {
+            let error = (!passcode.is_empty()).then(tg_lang::tr::lng_flood_error);
+            self.phase = LivePhase::PasscodeRequired {
+                rt,
+                manager,
+                passcode_input: passcode.to_owned(),
+                error,
+                tries,
+            };
+            return;
+        }
 
         match manager.unlock(passcode.as_bytes()) {
             Ok(()) => {
@@ -2555,11 +2708,14 @@ impl LiveAppHost {
                 }
             }
             Err(err) => {
+                tries.count = tries.count.saturating_add(1);
+                tries.last = Some(now);
                 self.phase = LivePhase::PasscodeRequired {
                     rt,
                     manager,
                     passcode_input: String::new(),
                     error: Some(err.to_string()),
+                    tries,
                 };
             }
         }
@@ -2608,6 +2764,7 @@ impl LiveAppHost {
                     proxy_modal: crate::live::shortcuts_wiring::IntroProxyModal::new(),
                     background_host: Some(Box::new(active.host)),
                     return_to_slot: Some(return_slot),
+                    auto_lock: AutoLockController::new(),
                 }));
             }
             Some(Ok((_, None, _))) | None => {
@@ -2670,6 +2827,39 @@ impl LiveAppHost {
         } else {
             self.phase = LivePhase::Intro(intro_phase);
         }
+    }
+
+    /// Whether `user` is here already: then that account opens, and the second login ends.
+    fn go_to_same_account(&mut self, user: &tg_tl::types::User) -> bool {
+        let LivePhase::Intro(intro) = &self.phase else {
+            return false;
+        };
+        if intro.background_host.is_none() {
+            return false;
+        }
+        let index = intro.active_index;
+        // Its session ended meanwhile: the new login takes its place, and it logs out.
+        let is_over = |slot| {
+            let entry = intro.background_host.as_ref().and_then(|h| h.account(slot));
+            entry.is_some_and(|e| e.workspace.live_session().bridge_state().is_logged_out())
+        };
+        let left = with_manager(&intro.manager, |mgr| {
+            let existing = mgr
+                .slot_of_same_user(index, user)
+                .filter(|&slot| !is_over(slot))?;
+            Some((existing, mgr.leave_second_login(index, existing)))
+        });
+        let Some(Some((existing, left))) = left else {
+            return false;
+        };
+        match left {
+            Ok(work) => {
+                intro.rt.spawn(work);
+            }
+            Err(err) => warn!(existing, error = %err, "the second login is not ended"),
+        }
+        self.cancel_add_account(existing);
+        true
     }
 
     fn transition_intro_to_active(&mut self, user: &tg_tl::types::User) {
@@ -2866,12 +3056,54 @@ impl LiveAppHost {
             return;
         };
 
-        let logout_res = active
-            .rt
-            .block_on(async { manager.logout_account(slot).await });
-        if let Err(err) = logout_res {
-            warn!(slot, error = %err, "logout_account returned error");
+        let (tx, answer) = std::sync::mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+        active.rt.spawn(async move {
+            if let Err(err) = manager.logout_account(slot).await {
+                warn!(slot, error = %err, "logout_account returned error");
+            }
+            let _ = tx.send(manager);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.phase = LivePhase::LoggingOut(Box::new(LiveLogoutPhase {
+            active,
+            remaining_slot,
+            answer,
+        }));
+        // Mostly the server answers at once: then nothing is shown in between.
+        self.finish_logout(Duration::from_millis(50));
+    }
+
+    /// Goes on after [`Self::perform_logout`] when the server answered, or gave no answer in time.
+    /// Waits for that at most `wait`; `false` while it is still on its way.
+    fn finish_logout(&mut self, wait: Duration) -> bool {
+        use std::sync::mpsc::RecvTimeoutError;
+        let LivePhase::LoggingOut(leaving) = &self.phase else {
+            return true;
+        };
+        let answer = leaving.answer.recv_timeout(wait);
+        if matches!(answer, Err(RecvTimeoutError::Timeout)) {
+            return false;
         }
+        let placeholder = LivePhase::BootstrapError {
+            message: String::new(),
+        };
+        let LivePhase::LoggingOut(leaving) = std::mem::replace(&mut self.phase, placeholder) else {
+            return true;
+        };
+        let LiveLogoutPhase {
+            mut active,
+            remaining_slot,
+            ..
+        } = *leaving;
+        let Ok(mut manager) = answer else {
+            self.phase = LivePhase::BootstrapError {
+                message: "Could not reclaim AccountManager during logout.".to_owned(),
+            };
+            return true;
+        };
 
         if let Some(fallback_slot) = remaining_slot {
             let target_slot = manager
@@ -2902,6 +3134,7 @@ impl LiveAppHost {
             );
             self.sync_window_hwnd_to_phase();
         }
+        true
     }
 }
 
@@ -3020,6 +3253,7 @@ fn finish_account_manager_phase(
             manager: Box::new(manager),
             passcode_input: String::new(),
             error: None,
+            tries: BadTries::default(),
         },
         PreparedAccountManager::Unlocked {
             rt,
@@ -3318,6 +3552,7 @@ fn build_phase_after_unlock_with(
         proxy_modal: crate::live::shortcuts_wiring::IntroProxyModal::new(),
         background_host: None,
         return_to_slot: None,
+        auto_lock: AutoLockController::new(),
     }))
 }
 

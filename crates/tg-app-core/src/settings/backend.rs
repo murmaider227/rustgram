@@ -1556,8 +1556,10 @@ pub struct ChatFolder {
     pub included_peers: Vec<i64>,
     /// Explicitly excluded peer IDs.
     pub excluded_peers: Vec<i64>,
-    /// Whether this folder has an active shareable invite link.
+    /// Whether this folder is a shared one: it came from a link, or has links of its own.
     pub shareable: bool,
+    /// Whether it has links of this account (`ChatFilter::hasMyLinks`).
+    pub has_own_links: bool,
 }
 
 impl Default for ChatFolder {
@@ -1578,6 +1580,7 @@ impl Default for ChatFolder {
             included_peers: Vec::new(),
             excluded_peers: Vec::new(),
             shareable: false,
+            has_own_links: false,
         }
     }
 }
@@ -2093,6 +2096,11 @@ pub trait SettingsBackend: Send {
     fn people_and_groups(&self) -> Vec<PeerRef> {
         self.contacts()
     }
+    /// The chats whose messages the account may have deleted after a time
+    /// (`TTLMenu::TTLValidator::can`), in the order of [`Self::people_and_groups`].
+    fn chats_for_timer(&self) -> Vec<PeerRef> {
+        self.people_and_groups()
+    }
     /// Those of `ids` who are known, whether there is a chat with them or not.
     fn people(&self, ids: &[i64]) -> Vec<PeerRef> {
         let known = self.contacts().into_iter();
@@ -2538,6 +2546,18 @@ pub trait SettingsBackend: Send {
     /// (`chatlists.getLeaveChatlistSuggestions`, `api_chat_filters_remove_manager.cpp`).
     fn leave_folder_suggestions(&self, _filter_id: i32) -> Result<Vec<i64>, String> {
         Ok(Vec::new())
+    }
+
+    /// The groups and channels of folder `filter_id` that can be left with it
+    /// (`ExtractSuggestRemoving`), when it came from a link.
+    fn chats_of_joined_folder(&self, _filter_id: i32) -> Vec<PeerRef> {
+        Vec::new()
+    }
+
+    /// Removes folder `filter_id` and leaves `peers`, which are some of its chats
+    /// (`RemoveChatFilter`, `chatlists.leaveChatlist`).
+    fn delete_folder_and_leave(&mut self, filter_id: i32, _peers: &[i64]) -> Result<(), String> {
+        self.delete_folder(filter_id)
     }
 
     /// Confirms an unreviewed connected Business bot authorization

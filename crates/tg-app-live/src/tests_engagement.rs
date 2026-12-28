@@ -12,14 +12,14 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tg_api::convert::apply_tl_users_and_chats;
 use tg_api::rpc::RpcError;
 use tg_api::{DcId, InvocationError, RpcClient};
 use tg_data::{
     ChannelId, ChatId, ExtendedMedia, ForumTopicData, FullMsgId as DataFullMsgId, Message,
-    MessageContent, MessageMedia, MsgId as DataMsgId, PaidMediaData, PeerId as DataPeerId,
+    MessageContent, MessageMedia, MsgId as DataMsgId, PaidMediaData, PeerId as DataPeerId, Session,
     TextWithEntities as DataText, UserId as DataUserId,
 };
 use tg_session::{SessionRuntime, SessionRuntimeConfig};
@@ -1407,4 +1407,90 @@ fn wp53_read_receipts_delivery_ephemeral_links_author_migration_and_future_creat
         .future_chat_creator_after_leave(h.channel_peer)
         .expect("future creator empty");
     assert!(none_owner.is_none());
+}
+
+/// The window only says what is on screen: the views go out by themselves, a second later and all
+/// in one request, and what comes back is shown (`ViewsManager::viewsIncrement`, `done`).
+#[test]
+fn views_go_out_together_and_refresh_the_posts() {
+    let mut h = TestHarness::new();
+    let channel = to_data_peer(h.channel_peer);
+    h.live.write_session(|session| {
+        for id in 101..=103 {
+            let text = DataText::plain(format!("Post {id}"));
+            let id = DataMsgId(id);
+            let mut post = Message::new_text(channel, id, None, 1_700_000_000, text);
+            post.views = Some(10);
+            session.insert_message(post);
+        }
+    });
+    let answer = |views: &[i32]| {
+        let views = views.iter().map(|&views| {
+            tl_enums::MessageViews::MessageViews(tl_types::MessageViews {
+                views: Some(views),
+                forwards: Some(7),
+                replies: None,
+            })
+        });
+        tl_enums::messages::MessageViews::MessageViews(tl_types::messages::MessageViews {
+            views: views.collect(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        })
+    };
+    let ctor = tl_fns::messages::GetMessagesViews::CONSTRUCTOR_ID;
+    let sent = |h: &TestHarness| -> Vec<Vec<i32>> {
+        let calls = h.fake.recorded_calls().into_iter();
+        let calls = calls.filter(|(call, _)| *call == ctor);
+        calls
+            .map(|(_, bytes)| {
+                let request = tl_fns::messages::GetMessagesViews::from_bytes(&bytes);
+                let request = request.expect("the request");
+                assert!(request.increment);
+                request.id
+            })
+            .collect()
+    };
+    let post = |h: &TestHarness, id: i64| {
+        let id = DataFullMsgId::new(channel, DataMsgId(id));
+        let counts = |s: &Session| s.message(id).map(|post| (post.views, post.forwards));
+        h.live.read_session(counts).expect("the post")
+    };
+    let until = |what: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !what() {
+            assert!(started.elapsed() < TEST_TIMEOUT, "it did not come");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    h.fake.enqueue_ok(ctor, &answer(&[11, 9]));
+    let started = Instant::now();
+    h.live
+        .schedule_message_views_increment(h.channel_peer, &[MsgId(101)]);
+    h.live
+        .schedule_message_views_increment(h.channel_peer, &[MsgId(101), MsgId(102)]);
+    assert!(started.elapsed() < Duration::from_millis(500), "it waited");
+    assert!(sent(&h).is_empty(), "they are collected first");
+    until(&|| post(&h, 101) == (Some(11), Some(7)));
+    assert_eq!(sent(&h), [[101, 102]]);
+    assert_eq!(
+        post(&h, 102).0,
+        Some(10),
+        "an old answer takes no views away"
+    );
+
+    // The server refuses the next ones: nothing breaks, and they are not sent again.
+    h.live
+        .schedule_message_views_increment(h.channel_peer, &[MsgId(102), MsgId(103)]);
+    until(&|| sent(&h).len() == 2);
+    assert_eq!(sent(&h)[1], [103]);
+
+    // The chat is opened anew: its posts count again.
+    h.live.remove_incremented_views(h.channel_peer);
+    h.fake.enqueue_ok(ctor, &answer(&[12]));
+    h.live
+        .schedule_message_views_increment(h.channel_peer, &[MsgId(101)]);
+    until(&|| post(&h, 101).0 == Some(12));
+    assert_eq!(sent(&h).len(), 3);
 }

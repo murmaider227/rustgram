@@ -1364,7 +1364,9 @@ fn wp71_visible_messages_reactions_poll_triggers_get_messages_reactions_with_20s
         tl_fns::messages::GetMessagesReactions::CONSTRUCTOR_ID,
         &make_reactions_update(5),
     );
-    let slice = HistoryBackend::load_slice_around(&live, ch_peer, MsgId(10), 5, 5);
+    let slice = crate::window_waits::in_background(|| {
+        HistoryBackend::load_slice_around(&live, ch_peer, MsgId(10), 5, 5)
+    });
     let msg10_ui = slice
         .messages
         .iter()

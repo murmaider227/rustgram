@@ -22,6 +22,9 @@ pub trait DynIntroRpc: Send + Sync {
     /// Switches the main data center ID.
     fn set_main_dc_id(&self, dc_id: DcId);
 
+    /// The id of the persistent authorization key of `dc_id`, if there is one.
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64>;
+
     /// Subscribes to live `Updates` pushes (used for QR `Update::LoginToken`), if supported.
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>>;
 
@@ -166,6 +169,10 @@ impl<C: RpcClient> DynIntroRpc for C {
 
     fn set_main_dc_id(&self, dc_id: DcId) {
         RpcClient::set_main_dc_id(self, dc_id);
+    }
+
+    fn auth_key_id(&self, dc_id: DcId) -> Option<i64> {
+        RpcClient::auth_key_id(self, dc_id)
     }
 
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {

@@ -9,7 +9,7 @@ use egui::{
     Align, CornerRadius, Frame, Id, Key, Layout, Margin, Order, Pos2, RichText, Sense, Stroke, Ui,
     Vec2,
 };
-use tg_api::login::{CloudPasswordState, PasswordCheckMode};
+use tg_api::login::{CloudPasswordState, NewCloudPassword, PasswordCheckMode};
 use tg_lang::tr;
 
 use crate::intro::phone::show_simple_inform_modal;
@@ -49,10 +49,9 @@ pub enum PasswordModal {
     /// Inform modal shown when user clicks `"Unable to access your email?"` (`lng_signin_cant_email_forgot`).
     CantEmailForgot,
     /// Confirmation modal warning that Telegram Passport data will be lost on recovery.
-    PassportWarning {
-        /// Recovery code waiting to be checked.
-        code: String,
-    },
+    PassportWarning,
+    /// Whether the account shall go on without a password after the old one was recovered.
+    NoNewPassword,
     /// Confirmation dialog before calling `account.deleteAccount` (`lng_signin_sure_reset`).
     ConfirmReset,
     /// Inform dialog showing `2FA_CONFIRM_WAIT_X` or `2FA_RECENT_CONFIRM`.
@@ -60,7 +59,7 @@ pub enum PasswordModal {
 }
 
 /// Actions emitted by [`PasswordStepState::show`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PasswordStepAction {
     /// Submit 2FA cloud password for SRP check.
     SubmitPassword(String),
@@ -68,14 +67,33 @@ pub enum PasswordStepAction {
     RequestRecovery,
     /// Submit 2FA email recovery code.
     SubmitRecoveryCode(String),
-    /// Finalize 2FA password recovery after code verification.
-    CompleteRecovery,
+    /// The person cannot read the letter: back to the password.
+    LeaveRecovery,
+    /// Back from the new password to the code of the letter.
+    LeaveNewPassword,
+    /// The code was right: set this password, or none after the question was answered.
+    CompleteRecovery(Option<NewCloudPassword>),
     /// User confirmed destructive account reset (`account.deleteAccount`).
     ConfirmAccountReset,
 }
 
+/// Without passwords and codes: they do not belong into a log.
+impl std::fmt::Debug for PasswordStepAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SubmitPassword(_) => "SubmitPassword",
+            Self::RequestRecovery => "RequestRecovery",
+            Self::SubmitRecoveryCode(_) => "SubmitRecoveryCode",
+            Self::LeaveRecovery => "LeaveRecovery",
+            Self::LeaveNewPassword => "LeaveNewPassword",
+            Self::CompleteRecovery(Some(_)) => "CompleteRecovery(new password)",
+            Self::CompleteRecovery(None) => "CompleteRecovery(no password)",
+            Self::ConfirmAccountReset => "ConfirmAccountReset",
+        })
+    }
+}
+
 /// UI state for `LoginStep::PasswordCheck` (`Intro::PasswordCheckWidget`).
-#[derive(Debug)]
 pub struct PasswordStepState {
     /// Current plaintext password input buffer.
     pub password_input: String,
@@ -83,6 +101,16 @@ pub struct PasswordStepState {
     pub show_password: bool,
     /// Current email recovery code input buffer.
     pub recovery_code_input: String,
+    /// The password that takes the place of the forgotten one (`PasscodeBox::_newPasscode`).
+    pub new_password: String,
+    /// The new password once more (`PasscodeBox::_reenterPasscode`).
+    pub confirm_password: String,
+    /// The hint of the new password (`PasscodeBox::_passwordHint`).
+    pub new_hint: String,
+    /// Why the new password was not taken (`PasscodeBox::_newError`).
+    new_error: Option<String>,
+    /// The field that gets the keyboard next on the page of the new password.
+    focus_field: Option<NewField>,
     /// Whether the bottom red `"Reset your account"` button has been unlocked.
     pub reset_button_visible: bool,
     /// Active modal overlay, if any.
@@ -91,6 +119,23 @@ pub struct PasswordStepState {
     pub shake: ShakeAnimation,
     /// Focus request on entering step or after error.
     pub request_focus: bool,
+}
+
+/// The fields of the new password, in the order Enter goes through them (`PasscodeBox::submit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewField {
+    Password,
+    Confirm,
+    Hint,
+}
+
+/// Without what was typed.
+impl std::fmt::Debug for PasswordStepState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordStepState")
+            .field("modal", &self.modal)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PasswordStepState {
@@ -107,6 +152,11 @@ impl PasswordStepState {
             password_input: String::new(),
             show_password: false,
             recovery_code_input: String::new(),
+            new_password: String::new(),
+            confirm_password: String::new(),
+            new_hint: String::new(),
+            new_error: None,
+            focus_field: None,
             reset_button_visible: false,
             modal: None,
             shake: ShakeAnimation::default(),
@@ -114,15 +164,38 @@ impl PasswordStepState {
         }
     }
 
-    /// Resets all inputs and modals when entering a fresh `PasswordCheck` step.
+    /// Forgets all inputs and modals when a `PasswordCheck` step is entered or left.
     pub fn reset(&mut self) {
-        self.password_input.clear();
-        self.show_password = false;
-        self.recovery_code_input.clear();
-        self.reset_button_visible = false;
-        self.modal = None;
-        self.shake.stop();
-        self.request_focus = true;
+        *self = Self::new();
+    }
+
+    /// The code of the letter was right: a new password is asked for.
+    pub fn ask_new_password(&mut self) {
+        self.reset();
+        self.focus_field = Some(NewField::Password);
+    }
+
+    /// Takes the new password as `PasscodeBox::save` does, or tells what is wrong with it.
+    fn take_new_password(&mut self, now: Instant) -> Option<NewCloudPassword> {
+        let (field, error) = if self.new_password.is_empty() {
+            (NewField::Password, None)
+        } else if self.new_password != self.confirm_password {
+            let differ = !self.confirm_password.is_empty();
+            let differ = differ.then(tr::lng_cloud_password_differ);
+            (NewField::Confirm, differ)
+        } else if self.new_password == self.new_hint {
+            (NewField::Password, Some(tr::lng_cloud_password_bad()))
+        } else {
+            self.new_error = None;
+            return Some(NewCloudPassword {
+                password: self.new_password.clone(),
+                hint: self.new_hint.clone(),
+            });
+        };
+        self.new_error = error;
+        self.focus_field = Some(field);
+        self.shake.trigger(now);
+        None
     }
 
     /// Triggers input shake and refocuses the active input.
@@ -136,6 +209,106 @@ impl PasswordStepState {
         self.reset_button_visible = true;
         self.recovery_code_input.clear();
         self.request_focus = true;
+    }
+
+    /// The page of the new password (`PasscodeBox` with `CloudFields::fromRecoveryCode`). "Disable"
+    /// is the link of `settings_cloud_password_input.cpp`, with a question before it.
+    fn show_new_password(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        error_text: &str,
+        now: Instant,
+        palette: &Palette,
+    ) -> Option<PasswordStepAction> {
+        let shake_dx = self.shake.offset(now);
+        let mut saved = false;
+        let mut action = None;
+        ui.label(
+            RichText::new(tr::lng_cloud_password_change())
+                .size(18.0)
+                .strong()
+                .color(palette.window_bold_fg),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(tr::lng_cloud_password_about())
+                .size(13.5)
+                .color(palette.window_sub_text_fg),
+        );
+        ui.add_space(12.0);
+        let has_error = self.new_error.is_some() || !error_text.is_empty();
+        let fields = [
+            (NewField::Password, tr::lng_cloud_password_enter_new()),
+            (NewField::Confirm, tr::lng_cloud_password_confirm_new()),
+            (NewField::Hint, tr::lng_cloud_password_change_hint()),
+        ];
+        for (field, placeholder) in fields {
+            let (id, value) = match field {
+                NewField::Password => ("intro_new_password", &mut self.new_password),
+                NewField::Confirm => ("intro_new_password_again", &mut self.confirm_password),
+                NewField::Hint => ("intro_new_password_hint", &mut self.new_hint),
+            };
+            let is_hidden = field != NewField::Hint;
+            let field_is_wrong = has_error && is_hidden;
+            let resp = underline_input(
+                ui,
+                id,
+                value,
+                &placeholder,
+                width,
+                is_hidden,
+                field_is_wrong,
+                if is_hidden { shake_dx } else { 0.0 },
+                palette,
+            );
+            if resp.changed() {
+                self.new_error = None;
+            }
+            if self.focus_field == Some(field) && self.modal.is_none() {
+                resp.request_focus();
+                self.focus_field = None;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                match field {
+                    NewField::Password => self.focus_field = Some(NewField::Confirm),
+                    NewField::Confirm
+                        if !self.new_password.is_empty() && !self.confirm_password.is_empty() =>
+                    {
+                        self.focus_field = Some(NewField::Hint);
+                    }
+                    NewField::Confirm | NewField::Hint => saved = true,
+                }
+            }
+            ui.add_space(4.0);
+        }
+        let error = self.new_error.as_deref().unwrap_or(error_text);
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 20.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                if !error.is_empty() {
+                    let error = RichText::new(error).size(12.5);
+                    ui.label(error.color(palette.attention_fg));
+                }
+            },
+        );
+        ui.add_space(6.0);
+        if primary_intro_button(ui, width, &tr::lng_settings_save(), palette).clicked() || saved {
+            let new = self.take_new_password(now);
+            action = new.map(|new| PasswordStepAction::CompleteRecovery(Some(new)));
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if link_button(ui, &tr::lng_cancel(), palette).clicked() {
+                action = Some(PasswordStepAction::LeaveNewPassword);
+            }
+            ui.add_space(16.0);
+            if link_button(ui, &tr::lng_settings_auto_night_disable(), palette).clicked() {
+                self.modal = Some(PasswordModal::NoNewPassword);
+            }
+        });
+        action
     }
 
     /// Renders the 2FA password / recovery step (`PasswordCheckWidget`).
@@ -157,12 +330,13 @@ impl PasswordStepState {
             ui.ctx().request_repaint();
         }
 
-        let in_recovery = matches!(
-            mode,
-            PasswordCheckMode::Recovery { .. } | PasswordCheckMode::RecoveryVerified { .. }
-        );
+        let in_recovery = !matches!(mode, PasswordCheckMode::Password);
 
         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+            if matches!(mode, PasswordCheckMode::RecoveryVerified { .. }) {
+                action = self.show_new_password(ui, width, error_text, now, palette);
+                return;
+            }
             ui.label(
                 RichText::new(tr::lng_signin_title())
                     .size(18.0)
@@ -172,11 +346,10 @@ impl PasswordStepState {
             ui.add_space(8.0);
 
             let desc = match mode {
-                PasswordCheckMode::Password => tr::lng_signin_desc(),
                 PasswordCheckMode::Recovery { email_pattern } => {
                     tr::lng_signin_recover_desc(email_pattern)
                 }
-                PasswordCheckMode::RecoveryVerified { .. } => tr::lng_signin_recover_title(),
+                _ => tr::lng_signin_desc(),
             };
             ui.label(
                 RichText::new(desc)
@@ -235,6 +408,7 @@ impl PasswordStepState {
                         shake_dx,
                         palette,
                     );
+                    tg_ui::widgets::input_field::forget_undo(ui.ctx(), resp.id);
                     if self.request_focus && self.modal.is_none() {
                         resp.request_focus();
                         self.request_focus = false;
@@ -247,14 +421,7 @@ impl PasswordStepState {
                         self.modal = Some(PasswordModal::CantEmailForgot);
                     }
                 }
-                PasswordCheckMode::RecoveryVerified { .. } => {
-                    ui.label(
-                        RichText::new(tr::lng_signin_recover_title())
-                            .size(14.0)
-                            .color(palette.window_active_text_fg),
-                    );
-                    ui.add_space(20.0);
-                }
+                PasswordCheckMode::RecoveryVerified { .. } => {}
             }
 
             // Error slot
@@ -292,14 +459,12 @@ impl PasswordStepState {
                         if code.is_empty() {
                             self.trigger_error(now);
                         } else if password_state.not_empty_passport {
-                            self.modal = Some(PasswordModal::PassportWarning { code });
+                            self.modal = Some(PasswordModal::PassportWarning);
                         } else {
                             action = Some(PasswordStepAction::SubmitRecoveryCode(code));
                         }
                     }
-                    PasswordCheckMode::RecoveryVerified { .. } => {
-                        action = Some(PasswordStepAction::CompleteRecovery);
-                    }
+                    PasswordCheckMode::RecoveryVerified { .. } => {}
                 }
             }
 
@@ -343,6 +508,7 @@ impl PasswordStepState {
                     ) {
                         self.modal = None;
                         self.reveal_reset_button();
+                        action = Some(PasswordStepAction::LeaveRecovery);
                     }
                 }
                 PasswordModal::ResetNotice(msg) => {
@@ -350,7 +516,7 @@ impl PasswordStepState {
                         self.modal = None;
                     }
                 }
-                PasswordModal::PassportWarning { code } => {
+                PasswordModal::PassportWarning => {
                     match show_confirm_modal(
                         ui.ctx(),
                         "intro_passport_warning",
@@ -361,12 +527,30 @@ impl PasswordStepState {
                     ) {
                         Some(true) => {
                             self.modal = None;
+                            let code = self.recovery_code_input.trim().to_owned();
                             action = Some(PasswordStepAction::SubmitRecoveryCode(code));
                         }
                         Some(false) => {
                             self.modal = None;
                         }
                         None => {}
+                    }
+                }
+                PasswordModal::NoNewPassword => {
+                    let answer = show_confirm_modal(
+                        ui.ctx(),
+                        "intro_no_new_password",
+                        &tr::lng_settings_cloud_password_manage_disable_sure(),
+                        &tr::lng_settings_auto_night_disable(),
+                        true,
+                        palette,
+                    );
+                    if answer.is_some() {
+                        self.modal = None;
+                        self.focus_field = Some(NewField::Password);
+                    }
+                    if answer == Some(true) {
+                        action = Some(PasswordStepAction::CompleteRecovery(None));
                     }
                 }
                 PasswordModal::ConfirmReset => {

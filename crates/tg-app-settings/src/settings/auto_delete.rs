@@ -282,7 +282,7 @@ fn show_boxes(
             busy: state.work.is_busy(APPLY),
             error: state.error.as_deref(),
         };
-        let list = backend.people_and_groups();
+        let list = backend.chats_for_timer();
         match picker.show(ctx, &look, &list, &[], colors) {
             Picked::Nothing => {}
             Picked::Cancelled => {

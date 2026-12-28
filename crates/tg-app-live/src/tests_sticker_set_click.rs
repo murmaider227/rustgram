@@ -133,7 +133,9 @@ fn every_sticker_kind_carries_its_set() {
             sticker_message(12, document(503, "video/webm", vec![video_attr])),
         ],
     );
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     let expected = Some(StickerSetId {
         id: SET_ID as u64,
         access_hash: SET_HASH as u64,

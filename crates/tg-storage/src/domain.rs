@@ -588,6 +588,10 @@ impl DomainStorage {
         if !self.check_passcode(passcode) {
             return None;
         }
+        Some(self.mint_verification())
+    }
+
+    fn mint_verification(&mut self) -> PasscodeVerification {
         let mut nonce = 0u64;
         while nonce == 0 {
             let mut buf = [0u8; 8];
@@ -595,7 +599,14 @@ impl DomainStorage {
             nonce = u64::from_le_bytes(buf);
         }
         self.verification_nonce = nonce;
-        Some(PasscodeVerification { nonce })
+        PasscodeVerification { nonce }
+    }
+
+    /// The token of [`Self::verify_passcode`] for somebody whom the system knows (Windows Hello),
+    /// who does not type the passcode. The caller asked the system.
+    #[must_use]
+    pub fn verified_by_system(&mut self) -> PasscodeVerification {
+        self.mint_verification()
     }
 
     /// Returns `true` if `verification` matches the active single-use nonce (`Domain::accepts`).
@@ -680,13 +691,7 @@ impl DomainStorage {
         };
 
         // Phase 1: stage the new wrap alongside any existing live wrap, keeping `committed` unchanged.
-        let mut staged = self.key_data.clone();
-        staged.legacy = false;
-        staged.legacy_passcode = false;
-        if staged.passcode_wraps.len() >= MAX_WRAP_COUNT as usize {
-            staged.passcode_wraps.truncate(MAX_WRAP_COUNT as usize - 1);
-        }
-        staged.passcode_wraps.push(new_wrap.clone());
+        let staged = self.staged(&new_wrap);
         self.write_key_data_checked(&staged)?;
 
         // Phase 2: read back from disk and verify the staged wrap unwraps `local_key`.
@@ -709,6 +714,27 @@ impl DomainStorage {
         self.write_key_data_checked(&updated)?;
         self.key_data = updated;
         Ok(())
+    }
+
+    /// The key data with `new_wrap` beside the live one: what a program that is killed before the
+    /// commit leaves behind.
+    fn staged(&self, new_wrap: &PasscodeWrap) -> KeyData {
+        let mut staged = self.key_data.clone();
+        if staged.legacy_passcode {
+            // A file of an old version keeps the key only under the old passcode, and in the new
+            // form nothing says so: until the commit neither passcode would open it. The file is
+            // replaced as a whole, so the new wrap is committed at once.
+            staged.passcode_wraps.clear();
+            staged.committed = new_wrap.generation;
+            staged.open_key_encrypted.clear();
+        }
+        staged.legacy = false;
+        staged.legacy_passcode = false;
+        if staged.passcode_wraps.len() >= MAX_WRAP_COUNT as usize {
+            staged.passcode_wraps.truncate(MAX_WRAP_COUNT as usize - 1);
+        }
+        staged.passcode_wraps.push(new_wrap.clone());
+        staged
     }
 
     /// Set a legacy 3-blob passcode (PBKDF2-HMAC-SHA512 100k iters, no v2 trailer)
@@ -1013,5 +1039,42 @@ mod tests {
 
         let reopened_open = DomainStorage::open(dir.path(), "data", b"").expect("reopen open");
         assert_eq!(reopened_open.local_key(), &original_local_key);
+    }
+
+    /// The program is killed while the passcode is changed: one of the two opens what is left,
+    /// whatever version wrote the file.
+    #[test]
+    fn a_change_that_was_cut_off_locks_nobody_out() {
+        let kdf = PasscodeKdf {
+            memory: 8,
+            time: 1,
+            ..PasscodeKdf::default_argon2id()
+        };
+        for is_legacy in [true, false] {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut domain = DomainStorage::create_fresh(dir.path(), "data").expect("new");
+            if is_legacy {
+                domain.set_legacy_passcode(b"old").expect("old");
+            } else {
+                domain.set_passcode(b"old", kdf, true).expect("old");
+            }
+            let mut domain = DomainStorage::open(dir.path(), "data", b"old").expect("opens");
+            let salt = random_salt();
+            let wrap_key = create_passcode_key(b"new", &salt, kdf).expect("key");
+            let wrap = PasscodeWrap {
+                kdf,
+                generation: domain.key_data.committed.wrapping_add(1),
+                salt,
+                key_encrypted: wrap_local_key(&domain.local_key, &wrap_key).expect("wrap"),
+            };
+            let staged = domain.staged(&wrap);
+            domain.write_key_data_checked(&staged).expect("written");
+            let opens = |passcode: &[u8]| DomainStorage::open(dir.path(), "data", passcode).is_ok();
+            assert!(opens(b"old") || opens(b"new"), "legacy: {is_legacy}");
+            assert!(!opens(b""), "and nobody without a passcode");
+
+            domain.set_passcode(b"new", kdf, true).expect("changed");
+            assert!(opens(b"new") && !opens(b"old") && !opens(b""));
+        }
     }
 }

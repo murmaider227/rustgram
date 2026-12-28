@@ -6,6 +6,7 @@ use egui_kittest::HarnessBuilder;
 use tg_text::TextWithEntities;
 use tg_ui::fonts::register_tdesktop_fonts;
 
+use crate::history::HistoryWidget;
 use crate::history::backend::{HistoryMessage, HistoryPeerInfo, HistorySlice, MessageExtra};
 use crate::history::inner::HistoryInnerWidget;
 use crate::history::mock::MockHistoryStore;
@@ -229,6 +230,133 @@ fn the_first_page_loads_without_waiting_and_keeps_its_anchor() {
     );
     let bar = inner.list().unread_bar_index.expect("unread bar");
     assert_eq!(inner.messages()[bar].id, MsgId(150));
+}
+
+/// `HistoryWidget::_delayedShowAtMsgId`: the window does not wait for the page of the message, and
+/// what is shown stays in its place meanwhile.
+#[test]
+fn a_jump_to_a_message_that_is_not_loaded_keeps_the_place_until_it_is_here() {
+    let peer = PeerId::from_user(91_206);
+    let mut store = MockHistoryStore::new();
+    for i in 1..=300 {
+        store.push_message(peer, message(peer, MsgId(i), false, "msg"));
+    }
+    let far = MsgId(20);
+    let mut inner = HistoryInnerWidget::new();
+    inner.load_peer(peer, MsgId::SHOW_AT_END, &store, PeerKind::User);
+    let shown = ids(&inner);
+    assert!(!shown.contains(&far));
+
+    store.set_first_load_pending(peer, true);
+    inner.jump_to_message(far, &store, PeerKind::User, 1_000);
+    inner.poll_pending_jump(&store);
+    assert_eq!(
+        ids(&inner),
+        shown,
+        "nothing moves while the page is on its way"
+    );
+    // The chat is open: what happens in it is still taken in.
+    assert!(!inner.is_loading_peer());
+    inner.apply_live_added_message(message(peer, MsgId(301), false, "new"), PeerKind::User);
+    assert_eq!(ids(&inner).last(), Some(&MsgId(301)));
+    store.set_first_load_pending(peer, false);
+    inner.poll_pending_jump(&store);
+    assert!(ids(&inner).contains(&far));
+    assert!(
+        inner.highlighter().latest_highlighted_msg_id().0 == i64::from(far.0),
+        "it is shown to be found"
+    );
+    let there = ids(&inner);
+    inner.poll_pending_jump(&store);
+    assert_eq!(ids(&inner), there);
+
+    // "To the end" takes the jump back, and so does another chat.
+    inner.load_peer(peer, MsgId::SHOW_AT_END, &store, PeerKind::User);
+    let end = ids(&inner);
+    for leaves in [true, false] {
+        store.set_first_load_pending(peer, true);
+        inner.jump_to_message(far, &store, PeerKind::User, 2_000);
+        store.set_first_load_pending(peer, false);
+        if leaves {
+            inner.jump_to_message(MsgId::SHOW_AT_END, &store, PeerKind::User, 2_000);
+            inner.poll_pending_jump(&store);
+            assert_eq!(ids(&inner), end);
+        } else {
+            inner.load_peer(
+                PeerId::from_user(9),
+                MsgId::SHOW_AT_END,
+                &store,
+                PeerKind::User,
+            );
+            inner.poll_pending_jump(&store);
+            assert!(ids(&inner).is_empty());
+        }
+    }
+
+    // A jump before the first page: the one with the message opens the chat.
+    store.set_first_load_pending(peer, true);
+    inner.load_peer(peer, MsgId::SHOW_AT_UNREAD, &store, PeerKind::User);
+    inner.jump_to_message(far, &store, PeerKind::User, 3_000);
+    assert!(inner.is_loading_peer());
+    store.set_first_load_pending(peer, false);
+    inner.poll_pending_open(&store);
+    assert!(!inner.is_loading_peer() && ids(&inner).contains(&far));
+    assert_eq!(
+        inner.highlighter().latest_highlighted_msg_id().0,
+        i64::from(far.0)
+    );
+}
+
+/// Two places are asked for one after the other: the last click counts, whichever page comes first
+/// (`HistoryWidget::showAtMsgId` cancels `_delayedShowAtRequest`).
+#[test]
+fn the_last_of_two_jumps_counts() {
+    let peer = PeerId::from_user(91_207);
+    let mut store = MockHistoryStore::new();
+    for i in 1..=600 {
+        store.push_message(peer, message(peer, MsgId(i), false, "msg"));
+    }
+    let kind = PeerKind::User;
+    let (far, near, end) = (MsgId(20), MsgId(300), MsgId(600));
+
+    // The end of the chat is on its way, and the person goes to a message, loaded or not.
+    for target in [near, far] {
+        let mut view = HistoryWidget::new();
+        view.active_peer = peer;
+        view.inner.load_peer(peer, near, &store, kind);
+        assert!(!ids(&view.inner).contains(&end) && !ids(&view.inner).contains(&far));
+        store.set_first_load_pending(peer, true);
+        view.scroll_down_clicked(&store, kind, 1_000);
+        view.inner.jump_to_message(target, &store, kind, 1_000);
+        store.set_first_load_pending(peer, false);
+        for _ in 0..2 {
+            view.inner.poll_pending_jump(&store);
+            view.inner.poll_pending_open(&store);
+        }
+        assert!(ids(&view.inner).contains(&target), "{target:?} is shown");
+    }
+
+    // The other way round, before the first page and after it.
+    for is_open in [false, true] {
+        let mut view = HistoryWidget::new();
+        view.active_peer = peer;
+        if is_open {
+            view.inner.load_peer(peer, near, &store, kind);
+        }
+        store.set_first_load_pending(peer, true);
+        if !is_open {
+            view.inner.load_peer(peer, near, &store, kind);
+        }
+        view.inner.jump_to_message(far, &store, kind, 1_000);
+        view.scroll_down_clicked(&store, kind, 1_000);
+        store.set_first_load_pending(peer, false);
+        for _ in 0..2 {
+            view.inner.poll_pending_open(&store);
+            view.inner.poll_pending_jump(&store);
+        }
+        assert_eq!(ids(&view.inner).last(), Some(&end));
+        assert!(!ids(&view.inner).contains(&far));
+    }
 }
 
 struct UnreadState {

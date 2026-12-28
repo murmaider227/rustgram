@@ -909,7 +909,9 @@ fn live_inline_tgs_sticker_decompresses_into_lottie_json_and_video_document_thum
         let d_doc = live.inline_media_descriptor(peer_id, MsgId(203));
         let d_rnd = live.inline_media_descriptor(peer_id, MsgId(204));
         let d_voi = live.inline_media_descriptor(peer_id, MsgId(205));
-        let slice = live.load_slice_around(peer_id, MsgId::SHOW_AT_END, 20, 20);
+        let slice = crate::window_waits::in_background(|| {
+            live.load_slice_around(peer_id, MsgId::SHOW_AT_END, 20, 20)
+        });
         let sticker_ready = slice.messages.iter().any(|m| {
             m.id == MsgId(201)
                 && matches!(&m.media, Some(HistoryMedia::Sticker(s)) if !s.lottie_json.is_empty())
@@ -928,7 +930,9 @@ fn live_inline_tgs_sticker_decompresses_into_lottie_json_and_video_document_thum
     }));
 
     // Verify exact contents for each media type:
-    let slice = live.load_slice_around(peer_id, MsgId::SHOW_AT_END, 20, 20);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer_id, MsgId::SHOW_AT_END, 20, 20)
+    });
     let sticker_msg = slice
         .messages
         .iter()

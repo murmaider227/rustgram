@@ -666,6 +666,8 @@ pub struct HistoryWidget {
     chat_field: Option<Box<place_field::FieldState>>,
     /// This view is a separate window.
     separate_window: bool,
+    /// See [`Self::take_player_click`].
+    player_click: Option<tg_audio::FullMsgId>,
     /// The field was painted this frame.
     field_shown: bool,
     /// What the open box about the time is asked for.
@@ -963,6 +965,7 @@ impl HistoryWidget {
             open_place: None,
             chat_field: None,
             separate_window: false,
+            player_click: None,
             field_shown: false,
             waiting_for_time: None,
             discard_box: None,
@@ -2961,6 +2964,13 @@ impl HistoryWidget {
         }
     }
 
+    /// The button to the end of the chat (`HistoryWidget::historyDownClicked`): it takes back a jump
+    /// whose page is still on its way.
+    fn scroll_down_clicked(&mut self, backend: &dyn HistoryBackend, kind: PeerKind, now_ms: i64) {
+        self.inner
+            .jump_to_message(MsgId::SHOW_AT_END, backend, kind, now_ms);
+    }
+
     /// Jumps to `msg_id` in the active chat and activates the jump-to-message highlight animation.
     pub fn jump_to_message(&mut self, msg_id: MsgId, backend: &dyn HistoryBackend, now_ms: i64) {
         let kind = backend
@@ -4331,12 +4341,7 @@ impl HistoryWidget {
         if show_scroll_btn
             && paint_scroll_to_bottom_button(ui, list_rect, self.inner.unread_count(), &colors)
         {
-            if !self.inner.list().loaded_at_bottom {
-                self.inner
-                    .load_peer(peer_id, MsgId::SHOW_AT_END, backend, peer_info.summary.kind);
-            } else {
-                self.inner.request_scroll_to_bottom();
-            }
+            self.scroll_down_clicked(backend, peer_info.summary.kind, now_ms);
             if let Some(last) = self.inner.messages().last() {
                 backend.mark_history_read(peer_id, last.id);
             }
@@ -6920,13 +6925,11 @@ impl HistoryWidget {
                 box_state.start_static_map_tile_fetch(call);
                 let _ = box_state.poll_static_map_tile();
             }
-            if box_state.take_venues_dirty() {
-                box_state.venues = backend.nearby_venues_for_coords(
-                    box_state.lat,
-                    box_state.lon,
-                    &box_state.search_query,
-                );
-            }
+            // They come in the background.
+            box_state.venues = match box_state.place_of_venues() {
+                Some((lat, lon, query)) => backend.nearby_venues_for_coords(*lat, *lon, query),
+                None => backend.nearby_venues(),
+            };
             if let Some(ev) = box_state.show(ui, colors) {
                 if let LocationPickerAction::Send(loc) = ev {
                     let req = SendMessageExtended {
@@ -6939,6 +6942,9 @@ impl HistoryWidget {
             }
         }
 
+        if let Some(ref mut box_state) = self.contact_box {
+            box_state.set_contacts(backend.contacts());
+        }
         if let Some(ref mut box_state) = self.contact_box
             && let Some(ev) = box_state.show(ui, colors)
         {

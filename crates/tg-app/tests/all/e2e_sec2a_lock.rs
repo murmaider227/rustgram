@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
 use tg_api::{DcId, InvocationError, RpcClient, RpcError};
@@ -24,12 +25,24 @@ use tokio::sync::broadcast;
 #[derive(Clone)]
 struct OfflineRpc {
     updates_tx: broadcast::Sender<tl_enums::Updates>,
+    /// Requests get no answer while this is set.
+    is_silent: Arc<AtomicBool>,
 }
 
 impl OfflineRpc {
-    fn new() -> Self {
+    fn new(is_silent: Arc<AtomicBool>) -> Self {
         let (updates_tx, _) = broadcast::channel(4);
-        Self { updates_tx }
+        Self {
+            updates_tx,
+            is_silent,
+        }
+    }
+
+    async fn refuse(&self) -> InvocationError {
+        while self.is_silent.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        InvocationError::Rpc(RpcError::new(501, "OFFLINE_TEST"))
     }
 }
 
@@ -46,7 +59,7 @@ impl RpcClient for OfflineRpc {
         &self,
         _req: &R,
     ) -> Result<R::Return, InvocationError> {
-        Err(InvocationError::Rpc(RpcError::new(501, "OFFLINE_TEST")))
+        Err(self.refuse().await)
     }
 
     async fn invoke_in_dc<R: RemoteCall + Send + Sync>(
@@ -54,7 +67,7 @@ impl RpcClient for OfflineRpc {
         _dc_id: DcId,
         _req: &R,
     ) -> Result<R::Return, InvocationError> {
-        Err(InvocationError::Rpc(RpcError::new(501, "OFFLINE_TEST")))
+        Err(self.refuse().await)
     }
 
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {
@@ -65,11 +78,12 @@ impl RpcClient for OfflineRpc {
 fn offline_runtime(
     rt: &tokio::runtime::Runtime,
     user: u64,
+    is_silent: &Arc<AtomicBool>,
 ) -> Arc<SessionRuntime<tg_app::live::ErasedRpcClient>> {
     Arc::new(
         SessionRuntime::start_on(
             DataUserId(user),
-            tg_app::live::ErasedRpcClient::new(OfflineRpc::new()),
+            tg_app::live::ErasedRpcClient::new(OfflineRpc::new(Arc::clone(is_silent))),
             rt.handle().clone(),
             SessionRuntimeConfig {
                 init_updates_state: false,
@@ -85,9 +99,18 @@ fn offline_runtime(
     )
 }
 
-fn two_account_host(
+pub(crate) fn two_account_host(
     rt: &tokio::runtime::Runtime,
     settings_dir: &Path,
+) -> MultiAccountWorkspaceHost {
+    two_accounts_over(rt, settings_dir, &Arc::default())
+}
+
+/// [`two_account_host`] with a server that says nothing while `is_silent` is set.
+pub(crate) fn two_accounts_over(
+    rt: &tokio::runtime::Runtime,
+    settings_dir: &Path,
+    is_silent: &Arc<AtomicBool>,
 ) -> MultiAccountWorkspaceHost {
     let mut host = MultiAccountWorkspaceHost::new_headless_with_tray(
         ShellSettings::default(),
@@ -103,7 +126,7 @@ fn two_account_host(
         DataUserId(1000),
         false,
         false,
-        offline_runtime(rt, 1000),
+        offline_runtime(rt, 1000, is_silent),
         None,
         true,
         false,
@@ -113,7 +136,7 @@ fn two_account_host(
         DataUserId(2000),
         false,
         false,
-        offline_runtime(rt, 2000),
+        offline_runtime(rt, 2000, is_silent),
         None,
         false,
         false,
@@ -130,7 +153,7 @@ fn two_account_host(
     host
 }
 
-fn tokio_rt() -> tokio::runtime::Runtime {
+pub(crate) fn tokio_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()

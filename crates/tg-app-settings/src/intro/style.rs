@@ -516,6 +516,9 @@ pub fn underline_input(
     });
 
     let resp = output_resp.expect("underline_input always creates a TextEdit");
+    if password {
+        tg_ui::widgets::input_field::forget_undo(ui.ctx(), resp.id);
+    }
     let focused = resp.has_focus();
     let (line_color, line_width) = if has_error {
         (ACTIVE_LINE_FG_ERROR, 2.0)

@@ -100,8 +100,12 @@ fn check_note_keeps_its_side(answer: impl Fn(i64) -> tl_enums::Updates + Send + 
             answer(req.random_id).to_bytes()
         })
     });
-    let _ = live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0);
-    let older = live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
+    let older = crate::window_waits::in_background(|| {
+        live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(
         older.messages[0].outgoing,
         "an older own note is drawn on the right"
@@ -114,7 +118,9 @@ fn check_note_keeps_its_side(answer: impl Fn(i64) -> tl_enums::Updates + Send + 
         confirmed.outgoing, pending.outgoing,
         "the confirmed note must stay on the side of the pending one"
     );
-    let reopened = live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0);
+    let reopened = crate::window_waits::in_background(|| {
+        live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let last = reopened.messages.last().expect("note in history");
     assert_eq!(last.id, MsgId(11));
     assert!(last.outgoing, "the note stays on the right after reopening");
@@ -176,7 +182,9 @@ fn saved_messages_forward_from_someone_else_is_drawn_on_the_left() {
             forwarded_from_other(12),
         ],
     );
-    let slice = live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let side = |id| {
         slice
             .messages
@@ -202,7 +210,9 @@ fn saved_messages_forward_from_someone_else_is_drawn_on_the_left() {
             s.insert_message(m);
         }
     });
-    let slice = live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let fwd = slice
         .messages
         .iter()
@@ -223,6 +233,8 @@ fn saved_messages_forward_of_own_outgoing_message_is_drawn_on_the_right() {
         h.saved_from_name = Some("Somebody".to_owned());
     }
     let (_rpc, live) = build_live(DataPeerId(self_peer().0), vec![fwd]);
-    let slice = live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(self_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(slice.messages[0].outgoing);
 }

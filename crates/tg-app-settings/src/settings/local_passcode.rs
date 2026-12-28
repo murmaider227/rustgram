@@ -18,7 +18,7 @@ use tg_ui::fonts::font_id_from_style;
 use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
-use tg_ui::widgets::input_field::InputField;
+use tg_ui::widgets::input_field::{InputField, submitted};
 
 use tg_app_core::core_types::platform_call::{
     PLATFORM_CALL_REPAINT_INTERVAL, PlatformCall, PlatformCallState,
@@ -38,22 +38,56 @@ pub const AUTO_LOCK_TIMEOUT_LATE_MS: u64 = 3_000;
 /// Callback type verifying a candidate passcode against `tdata` (`AccountManager::check_local_passcode`).
 pub type PasscodeVerifierFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Who may change or remove the passcode: somebody who typed it, or whom the system knows
+/// (`Storage::PasscodeVerification`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum PasscodeProof {
+    /// There is no passcode yet.
+    NotNeeded,
+    /// The passcode that is stored now.
+    Typed(String),
+    /// Windows Hello said who it is. Counts only while "Unlock with Windows Hello" is on.
+    System,
+}
+
+/// Without the passcode: it does not belong into a log.
+impl std::fmt::Debug for PasscodeProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotNeeded => "NotNeeded",
+            Self::Typed(_) => "Typed",
+            Self::System => "System",
+        })
+    }
+}
+
 /// Passcode mutation emitted by the Local Passcode Settings UI to be persisted in `tdata`
 /// through `AccountManager`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LocalPasscodeCommand {
-    /// Create a new passcode (`current: None`) or change an existing one (`current: Some(...)`).
+    /// Create a new passcode or change an existing one.
     Set {
-        /// Verified current passcode when changing an existing passcode.
-        current: Option<String>,
+        /// Who asks for it.
+        proof: PasscodeProof,
         /// New passcode to wrap the local storage key with.
         new_passcode: String,
     },
-    /// Remove the configured passcode after verifying `current`.
+    /// Remove the configured passcode.
     Remove {
-        /// Verified current passcode authorizing removal.
-        current: String,
+        /// Who asks for it.
+        proof: PasscodeProof,
     },
+}
+
+/// Without the passcodes.
+impl std::fmt::Debug for LocalPasscodeCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, proof) = match self {
+            Self::Set { proof, .. } => ("Set", proof),
+            Self::Remove { proof } => ("Remove", proof),
+        };
+        f.debug_tuple(name).field(proof).finish()
+    }
 }
 
 /// Idle auto-lock controller porting `Core::Application::checkAutoLock`
@@ -62,6 +96,8 @@ pub enum LocalPasscodeCommand {
 pub struct AutoLockController {
     should_lock_at: Option<Instant>,
     last_timeout_secs: i32,
+    /// The last input the program saw itself (`Application::_lastNonIdleTime`).
+    last_input: Option<Instant>,
 }
 
 impl AutoLockController {
@@ -71,6 +107,7 @@ impl AutoLockController {
         Self {
             should_lock_at: None,
             last_timeout_secs: 0,
+            last_input: None,
         }
     }
 
@@ -79,17 +116,16 @@ impl AutoLockController {
         self.should_lock_at = None;
     }
 
-    /// Evaluates whether the application should auto-lock now using the OS idle time
-    /// from [`tg_platform::system_info::idle_time`].
-    pub fn check_system_idle(
-        &mut self,
-        has_passcode: bool,
-        is_locked: bool,
-        auto_lock_secs: i32,
-        now: Instant,
-    ) -> bool {
-        let idle = tg_platform::system_info::idle_time();
-        self.check_with_idle(has_passcode, is_locked, auto_lock_secs, idle, now)
+    /// How long nobody touched the computer. Where the system does not say (Linux), it is the time
+    /// without input in any window of the program (`Application::lastNonIdleTime`).
+    pub fn idle(&mut self, ctx: &Context, now: Instant) -> Option<Duration> {
+        let windows: Vec<_> = ctx.input(|i| i.raw.viewports.keys().copied().collect());
+        let has_input = |id| ctx.input_for(id, |i| !i.events.is_empty());
+        if self.last_input.is_none() || windows.into_iter().any(has_input) {
+            self.last_input = Some(now);
+        }
+        let own = self.last_input.map(|at| now.saturating_duration_since(at));
+        tg_platform::system_info::idle_time().or(own)
     }
 
     /// Evaluates whether the application should auto-lock now given an explicit `idle` duration
@@ -276,8 +312,10 @@ pub struct LocalPasscodeState {
     pub external_enabled: bool,
     /// Optional verifier backed by `AccountManager::check_local_passcode` in live mode.
     external_verifier: Option<PasscodeVerifierFn>,
-    /// Verified current passcode cached only while managing/changing/removing in Settings.
-    verified_current: Option<String>,
+    /// The passcode belongs to `tdata`: only its storage says whether a change worked.
+    is_stored: bool,
+    /// Who opened the page, kept only while it is managed.
+    proof: Option<PasscodeProof>,
     /// Whether the user has verified the current passcode in this settings visit.
     pub unlocked_for_manage: bool,
     /// Active workflow step.
@@ -336,19 +374,22 @@ impl LocalPasscodeState {
 
     /// Synchronizes passcode status and verifier from live `tdata` (`AccountManager`).
     pub fn sync_from_tdata(&mut self, has_passcode: bool, verifier: Option<PasscodeVerifierFn>) {
+        self.is_stored = true;
         self.external_enabled = has_passcode;
         self.external_verifier = verifier;
         if !has_passcode {
             self.stored_hash = None;
-            self.verified_current = None;
+            self.proof = None;
             self.unlocked_for_manage = false;
         }
     }
 
     /// Clears sensitive in-memory verified passcode and locks the management screen.
     pub fn clear_manage_session(&mut self) {
-        self.verified_current = None;
+        self.proof = None;
         self.unlocked_for_manage = false;
+        // An answer of the system that comes now is not for the next visitor.
+        self.hello_pending = None;
         self.current_input.clear();
         self.new_input.clear();
         self.confirm_input.clear();
@@ -394,13 +435,17 @@ impl LocalPasscodeState {
         }
     }
 
-    /// Records a persistence error returned when `AccountManager` rejects a passcode update.
-    pub fn apply_external_error(&mut self, err: String, still_enabled: bool) {
-        self.external_enabled = still_enabled;
-        if !still_enabled {
-            self.stored_hash = None;
+    /// The storage refused the change: what was stored before still is, and it is told why.
+    /// A proof that `is_wrong` is asked for again (`SetPasscodeResult::NeedsVerification`).
+    pub fn change_refused(&mut self, err: &str, is_wrong: bool) {
+        if is_wrong {
+            self.clear_manage_session();
+            // The page is on screen.
+            self.was_shown = true;
+            self.error = Some(tr::lng_passcode_wrong());
+        } else {
+            self.error = Some(tg_app_core::user_error::box_error("local passcode", err));
         }
-        self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
     }
 
     /// Verifies a candidate passcode with tdesktop exponential backoff (`GlobalConfig::passcode_can_try`).
@@ -423,13 +468,85 @@ impl LocalPasscodeState {
         if ok {
             global.passcode_bad_tries = 0;
             self.unlocked_for_manage = true;
-            self.verified_current = Some(candidate.to_owned());
+            self.proof = Some(PasscodeProof::Typed(candidate.to_owned()));
             Ok(())
         } else {
             global.passcode_bad_tries += 1;
             global.passcode_last_try_ms = now_ms;
             Err(tr::lng_passcode_wrong())
         }
+    }
+
+    /// What is wrong with a new passcode (`PasscodeBox::save`).
+    fn check_new(new_pass: &str, confirm: &str) -> Result<(), String> {
+        if new_pass.is_empty() {
+            return Err(strings::PASSCODE_EMPTY_ERROR.to_owned());
+        }
+        if new_pass != confirm {
+            return Err(tr::lng_passcode_differ());
+        }
+        Ok(())
+    }
+
+    /// Asks for the typed passcode to be stored. A stored one stays until the storage took the
+    /// new one ([`Self::sync_from_tdata`]) or refused it ([`Self::change_refused`]): only then is
+    /// anything told.
+    fn save_new(&mut self, global: &mut GlobalConfig, out: &mut LocalPasscodeOutput) {
+        let (new, again) = (self.new_input.clone(), self.confirm_input.clone());
+        if let Err(error) = Self::check_new(&new, &again) {
+            let text = tg_app_core::user_error::box_error("local passcode", &error);
+            self.error = Some(text);
+            return;
+        }
+        if matches!(&self.proof, Some(PasscodeProof::Typed(old)) if *old == new) {
+            self.error = Some(tr::lng_passcode_is_same());
+            return;
+        }
+        let is_first = !self.is_enabled();
+        self.error = None;
+        out.passcode_changed = true;
+        out.command = Some(LocalPasscodeCommand::Set {
+            proof: self.proof(),
+            new_passcode: new.clone(),
+        });
+        if self.is_stored {
+            return;
+        }
+        if self.apply_new_passcode(&new, &again, global).is_ok() {
+            self.proof = Some(PasscodeProof::Typed(new));
+            self.new_input.clear();
+            self.confirm_input.clear();
+            self.step = LocalPasscodeStep::Overview;
+            let told = if is_first {
+                strings::PASSCODE_ENABLED_TOAST
+            } else {
+                strings::PASSCODE_CHANGED_TOAST
+            };
+            out.toast = Some(told.to_owned());
+        }
+    }
+
+    /// Asks for the passcode to be removed, as [`Self::save_new`].
+    fn remove(
+        &mut self,
+        core: &mut CoreSettings,
+        global: &mut GlobalConfig,
+        out: &mut LocalPasscodeOutput,
+    ) {
+        self.error = None;
+        self.step = LocalPasscodeStep::Overview;
+        out.passcode_changed = true;
+        out.command = Some(LocalPasscodeCommand::Remove {
+            proof: self.proof(),
+        });
+        if !self.is_stored {
+            self.disable_passcode(core, global);
+            out.toast = Some(strings::PASSCODE_DISABLED_TOAST.to_owned());
+        }
+    }
+
+    fn proof(&self) -> PasscodeProof {
+        self.proof.clone().unwrap_or(PasscodeProof::NotNeeded)
     }
 
     /// Sets or changes the local passcode after validation.
@@ -439,12 +556,7 @@ impl LocalPasscodeState {
         confirm: &str,
         global: &mut GlobalConfig,
     ) -> Result<(), String> {
-        if new_pass.is_empty() {
-            return Err(strings::PASSCODE_EMPTY_ERROR.to_owned());
-        }
-        if new_pass != confirm {
-            return Err(tr::lng_passcode_differ());
-        }
+        Self::check_new(new_pass, confirm)?;
         self.stored_hash = Some(LocalPasscodeHash::derive(new_pass));
         self.unlocked_for_manage = true;
         global.passcode_bad_tries = 0;
@@ -455,7 +567,7 @@ impl LocalPasscodeState {
     pub fn disable_passcode(&mut self, core: &mut CoreSettings, global: &mut GlobalConfig) {
         self.stored_hash = None;
         self.external_enabled = false;
-        self.verified_current = None;
+        self.proof = None;
         self.unlocked_for_manage = false;
         core.system_unlock_enabled = false;
         global.passcode_bad_tries = 0;
@@ -565,6 +677,7 @@ impl LocalPasscodeState {
             Ok(WindowsHelloResult::Verified) => {
                 global.passcode_bad_tries = 0;
                 self.unlocked_for_manage = true;
+                self.proof = Some(PasscodeProof::System);
                 self.error = None;
                 Ok(())
             }
@@ -702,34 +815,9 @@ fn show_change_box(
         return;
     }
     if state.step == LocalPasscodeStep::DisableConfirm {
-        let current = state.verified_current.clone().unwrap_or_default();
-        state.disable_passcode(core, global);
-        state.step = LocalPasscodeStep::Overview;
-        out.passcode_changed = true;
-        out.command = Some(LocalPasscodeCommand::Remove { current });
-        out.toast = Some(strings::PASSCODE_DISABLED_TOAST.to_owned());
-        return;
-    }
-    let (new, again) = (state.new_input.clone(), state.confirm_input.clone());
-    let current = state.verified_current.clone();
-    match state.apply_new_passcode(&new, &again, global) {
-        Ok(()) => {
-            state.verified_current = Some(new.clone());
-            state.new_input.clear();
-            state.confirm_input.clear();
-            state.error = None;
-            state.step = LocalPasscodeStep::Overview;
-            out.passcode_changed = true;
-            out.command = Some(LocalPasscodeCommand::Set {
-                current,
-                new_passcode: new,
-            });
-            out.toast = Some(strings::PASSCODE_CHANGED_TOAST.to_owned());
-        }
-        Err(error) => {
-            let text = tg_app_core::user_error::box_error("local passcode", &error);
-            state.error = Some(text);
-        }
+        state.remove(core, global, out);
+    } else {
+        state.save_new(global, out);
     }
 }
 
@@ -809,7 +897,7 @@ pub fn render_local_passcode_section(
                             .color(colors.color("windowSubTextFg")),
                     );
                     ui.add_space(8.0);
-                    InputField::single_line(
+                    let first = InputField::single_line(
                         "passcode_new",
                         &mut state.new_input,
                         &tr::lng_passcode_enter_first(),
@@ -820,14 +908,18 @@ pub fn render_local_passcode_section(
                     .show(ui);
                     render_strength_meter(ui, &state.new_input, colors);
                     ui.add_space(6.0);
-                    InputField::single_line(
+                    let again = InputField::single_line(
                         "passcode_confirm",
                         &mut state.confirm_input,
-                        &tr::lng_passcode_enter_new(),
+                        &tr::lng_passcode_confirm_new(),
                         InputFieldStyle::default_input(colors),
                     )
                     .password(true)
                     .show(ui);
+                    let mut is_done = submitted(ui, &again);
+                    if submitted(ui, &first) {
+                        again.request_focus();
+                    }
                     if let Some(err) = &state.error {
                         ui.add_space(4.0);
                         ui.label(
@@ -838,36 +930,14 @@ pub fn render_local_passcode_section(
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if RoundButton::new(
+                        is_done |= RoundButton::new(
                             &tr::lng_passcode_create_button(),
                             RoundButtonStyle::default_active(colors),
                         )
                         .show(ui)
-                        .clicked()
-                        {
-                            let new_p = state.new_input.clone();
-                            let conf = state.confirm_input.clone();
-                            match state.apply_new_passcode(&new_p, &conf, global) {
-                                Ok(()) => {
-                                    state.verified_current = Some(new_p.clone());
-                                    state.new_input.clear();
-                                    state.confirm_input.clear();
-                                    state.error = None;
-                                    state.step = LocalPasscodeStep::Overview;
-                                    out.passcode_changed = true;
-                                    out.command = Some(LocalPasscodeCommand::Set {
-                                        current: None,
-                                        new_passcode: new_p,
-                                    });
-                                    out.toast = Some(strings::PASSCODE_ENABLED_TOAST.to_owned());
-                                }
-                                Err(e) => {
-                                    state.error = Some(tg_app_core::user_error::box_error(
-                                        "local passcode",
-                                        &e,
-                                    ))
-                                }
-                            }
+                        .clicked();
+                        if is_done {
+                            state.save_new(global, &mut out);
                         }
                         ui.add_space(8.0);
                         if RoundButton::new(
@@ -935,7 +1005,7 @@ pub fn render_local_passcode_section(
     if !state.unlocked_for_manage {
         subsection_title(ui, &tr::lng_passcode_enter(), colors);
         settings_card(ui, colors, |ui| {
-            InputField::single_line(
+            let field = InputField::single_line(
                 "passcode_verify",
                 &mut state.current_input,
                 &tr::lng_passcode_enter_old(),
@@ -945,6 +1015,7 @@ pub fn render_local_passcode_section(
             .error(state.error.is_some())
             .main_field()
             .show(ui);
+            let mut is_done = submitted(ui, &field);
             if let Some(err) = &state.error {
                 ui.add_space(4.0);
                 ui.label(
@@ -955,13 +1026,13 @@ pub fn render_local_passcode_section(
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if RoundButton::new(
+                is_done |= RoundButton::new(
                     &tr::lng_passcode_submit(),
                     RoundButtonStyle::default_active(colors),
                 )
                 .show(ui)
-                .clicked()
-                {
+                .clicked();
+                if is_done {
                     let candidate = state.current_input.clone();
                     match state.try_verify(&candidate, global, now_ms) {
                         Ok(()) => {
@@ -1049,6 +1120,11 @@ pub fn render_local_passcode_section(
     .clicked()
     {
         state.step = LocalPasscodeStep::DisableConfirm;
+    }
+
+    // A change that was asked in a box which is closed now.
+    if state.step == LocalPasscodeStep::Overview {
+        box_error(ui, state.error.as_deref(), colors);
     }
 
     state.open_link(core);

@@ -67,6 +67,25 @@ pub fn cover_fields(ctx: &egui::Context, covered: bool) {
     ctx.data_mut(|d| d.insert_temp(covered_key(), covered));
 }
 
+/// Forgets what a field held before: a password that was cleared must not come back with Ctrl+Z
+/// (`QLineEdit` has no undo while it hides the text).
+pub fn forget_undo(ctx: &egui::Context, edit: Id) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, edit) {
+        state.clear_undoer();
+        egui::TextEdit::store_state(ctx, edit, state);
+    }
+}
+
+/// Whether Enter was pressed in `field` (`MaskedInputField::submitted`). The field keeps the
+/// keyboard: what was typed may be wrong.
+pub fn submitted(ui: &Ui, field: &Response) -> bool {
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if entered {
+        field.request_focus();
+    }
+    entered
+}
+
 /// Gives the keyboard to the main field of a box when the box opens, when a step of it brings the
 /// field, and when a box over it closes (`BoxContent::setInnerFocus`). Call it every frame with
 /// the response of the field.
@@ -333,6 +352,9 @@ impl<'a> InputField<'a> {
             }
         };
 
+        if self.password {
+            forget_undo(ui.ctx(), edit_id);
+        }
         if self.main {
             focus_on_open(ui, &response);
         }

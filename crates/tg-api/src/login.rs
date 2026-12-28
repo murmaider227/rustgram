@@ -40,7 +40,7 @@ pub enum CallStatus {
 }
 
 /// Active sub-mode inside `LoginStep::PasswordCheck`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PasswordCheckMode {
     /// Entering the 2FA cloud password.
     Password,
@@ -49,11 +49,41 @@ pub enum PasswordCheckMode {
         /// Masked recovery email pattern.
         email_pattern: String,
     },
-    /// Recovery code was verified; ready to finalize `auth.recoverPassword`.
+    /// Recovery code was verified: a new password is asked for (`PasscodeBox` with
+    /// `CloudFields::fromRecoveryCode`). Nothing changed on the server yet.
     RecoveryVerified {
         /// Verified recovery code.
         code: String,
+        /// Masked recovery email pattern, for the way back.
+        email_pattern: String,
     },
+}
+
+/// Without the code: codes do not belong into a log.
+impl std::fmt::Debug for PasswordCheckMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Password => "Password",
+            Self::Recovery { .. } => "Recovery",
+            Self::RecoveryVerified { .. } => "RecoveryVerified",
+        })
+    }
+}
+
+/// The password that takes the place of a forgotten one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewCloudPassword {
+    /// The new password, not empty.
+    pub password: String,
+    /// Its hint, or nothing.
+    pub hint: String,
+}
+
+/// Without the password.
+impl std::fmt::Debug for NewCloudPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NewCloudPassword")
+    }
 }
 
 /// Parsed 2FA password state (`Core::CloudPasswordState`).
@@ -409,6 +439,18 @@ impl LoginStateMachine {
     /// Moves from `Start` (or QR) to `PhoneInput`, pushing the current step onto the stack.
     pub fn enter_phone_input(&mut self) {
         self.push_step(LoginStep::PhoneInput);
+    }
+
+    /// The account that was opened with a passkey has a password (`QrWidget::setupPasskeyLink`,
+    /// `SESSION_PASSWORD_NEEDED`): it is asked for as after a QR code.
+    pub fn enter_password_after_passkey(&mut self, password: &tl_types::account::Password) {
+        self.push_step(LoginStep::PasswordCheck {
+            phone: String::new(),
+            phone_hash: String::new(),
+            password_state: CloudPasswordState::from_account_password(password),
+            mode: PasswordCheckMode::Password,
+            from_qr: true,
+        });
     }
 
     /// Fetches nearest DC & country (`Intro::Widget::getNearestDC`).
@@ -937,8 +979,16 @@ impl LoginStateMachine {
         {
             Ok(true) => {
                 if let LoginStep::PasswordCheck { mode, .. } = &mut self.step {
+                    let email_pattern = match mode {
+                        PasswordCheckMode::Password => String::new(),
+                        PasswordCheckMode::Recovery { email_pattern }
+                        | PasswordCheckMode::RecoveryVerified { email_pattern, .. } => {
+                            std::mem::take(email_pattern)
+                        }
+                    };
                     *mode = PasswordCheckMode::RecoveryVerified {
                         code: trimmed.to_owned(),
+                        email_pattern,
                     };
                 }
                 Ok(&self.step)
@@ -963,35 +1013,80 @@ impl LoginStateMachine {
         }
     }
 
-    /// Completes 2FA password recovery via `auth.recoverPassword` using a verified code.
+    /// Completes 2FA password recovery via `auth.recoverPassword` using a verified code
+    /// (`PasscodeBox::setNewCloudPassword`). Without a `new` password the account has none from
+    /// now on: only for somebody who was asked.
     pub async fn complete_password_recovery<I: Invoker>(
         &mut self,
         invoker: &I,
+        new: Option<&NewCloudPassword>,
     ) -> Result<&LoginStep, ApiError> {
-        let (phone, phone_hash, code) = match &self.step {
-            LoginStep::PasswordCheck {
-                phone,
-                phone_hash,
-                mode: PasswordCheckMode::RecoveryVerified { code },
-                ..
-            } => (phone.clone(), phone_hash.clone(), code.clone()),
-            _ => {
-                return Err(ApiError::InvalidState(
-                    "complete_password_recovery requires verified recovery code".into(),
-                ));
+        let LoginStep::PasswordCheck {
+            phone,
+            phone_hash,
+            mode: PasswordCheckMode::RecoveryVerified { code, .. },
+            password_state,
+            ..
+        } = &self.step
+        else {
+            return Err(ApiError::InvalidState(
+                "complete_password_recovery requires verified recovery code".into(),
+            ));
+        };
+        let new_settings = match new {
+            None => None,
+            // An empty password would remove the old one without a word.
+            Some(new) if new.password.is_empty() => {
+                return Err(ApiError::InvalidState("an empty new password".into()));
             }
+            Some(new) => {
+                let algo = password_state.new_algo.as_deref();
+                let algo = algo.ok_or(ApiError::Login(LoginErrorKind::OutdatedClient))?;
+                let digest = srp::compute_digest(algo, new.password.as_bytes())
+                    .map_err(|_| ApiError::ServerError("INTERNAL_SERVER_ERROR".to_owned()))?;
+                let settings = tl_types::account::PasswordInputSettings {
+                    new_algo: Some(crate::account::modpow_algo_to_tl(algo)),
+                    new_password_hash: Some(digest.to_vec()),
+                    hint: Some(new.hint.clone()),
+                    email: None,
+                    new_secure_settings: None,
+                };
+                Some(tl_enums::account::PasswordInputSettings::PasswordInputSettings(settings))
+            }
+        };
+        let (phone, phone_hash) = (phone.clone(), phone_hash.clone());
+        let request = tl_fns::auth::RecoverPassword {
+            code: code.clone(),
+            new_settings,
         };
 
         let auth = invoker
-            .auth_recover_password(tl_fns::auth::RecoverPassword {
-                code,
-                new_settings: None,
-            })
+            .auth_recover_password(request)
             .await
             .map_err(map_invocation_login_error)?;
         self.finish_authorization(invoker, auth, phone, phone_hash, true)
             .await?;
         Ok(&self.step)
+    }
+
+    /// Back from the new password to the code of the letter: the code is forgotten and the old
+    /// password stays. `false` when no code was taken.
+    pub fn leave_new_password(&mut self) -> bool {
+        if let LoginStep::PasswordCheck { mode, .. } = &mut self.step
+            && let PasswordCheckMode::RecoveryVerified { email_pattern, .. } = mode
+        {
+            let email_pattern = std::mem::take(email_pattern);
+            *mode = PasswordCheckMode::Recovery { email_pattern };
+            return true;
+        }
+        false
+    }
+
+    /// Back from the code of the letter to the password (`PasswordCheckWidget::showReset`).
+    pub fn leave_recovery(&mut self) {
+        if let LoginStep::PasswordCheck { mode, .. } = &mut self.step {
+            *mode = PasswordCheckMode::Password;
+        }
     }
 
     /// Resets the account after forgetting the 2FA password (`Intro::Widget::resetAccount`).

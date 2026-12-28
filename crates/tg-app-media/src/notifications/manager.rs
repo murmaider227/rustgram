@@ -425,6 +425,12 @@ impl NativeToastBackend {
             .unwrap_or_default()
     }
 
+    /// Takes name, picture, text and buttons away from every toast that is shown.
+    pub fn hide_text(&self) {
+        let text = tg_lang::tr::lng_notification_preview();
+        self.manager.hide_text(strings::APP_NAME, &text);
+    }
+
     /// Clears a single toast.
     pub fn clear_item(&self, context: ContextId, msg_id: i32) {
         self.manager.clear_item(context, msg_id);
@@ -541,6 +547,8 @@ pub struct NotificationSystem {
     manager_type: ManagerType,
     native_supported: bool,
     native_backend: Option<NativeToastBackend>,
+    /// The passcode was locked on the last tick.
+    is_locked: bool,
     custom_popups: CustomPopupManager,
     userpics: CachedUserpics,
     /// Loaded photo userpics by full peer id, for native toasts.
@@ -652,6 +660,7 @@ impl NotificationSystem {
             manager_type: ManagerType::Dummy,
             native_supported,
             native_backend,
+            is_locked: false,
             custom_popups,
             userpics,
             userpic_photos: None,
@@ -1142,6 +1151,12 @@ impl NotificationSystem {
         }
     }
 
+    /// Whether the passcode was locked since the last question.
+    pub(super) fn was_just_locked(&mut self, is_locked: bool) -> bool {
+        let was_locked = std::mem::replace(&mut self.is_locked, is_locked);
+        is_locked && !was_locked
+    }
+
     /// Drains events from `backend`, expires temporary mutes, dispatches ready notifications,
     /// plays rate-limited sounds / taskbar flashes, and routes user activations back to `backend`.
     pub fn tick(
@@ -1160,6 +1175,12 @@ impl NotificationSystem {
 
         let locked = focus.passcode_locked || focus.screen_locked;
         self.custom_popups.set_locked(locked, now_ms);
+        // The system keeps showing what it was told: it is told again, once for each lock.
+        if self.was_just_locked(focus.passcode_locked)
+            && let Some(native) = &self.native_backend
+        {
+            native.hide_text();
+        }
 
         // 2. Drain incoming backend events, then bring each account's mute view up to date
         // before judging them: a mute change that arrived before a message is always seen.

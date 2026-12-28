@@ -1903,7 +1903,8 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
     );
 
     // Verify poll update merged total_voters=5 and preserved chosen=true under min=true!
-    let slice = live.load_slice_around(user_peer, MsgId(555), 5, 5);
+    let slice =
+        crate::window_waits::in_background(|| live.load_slice_around(user_peer, MsgId(555), 5, 5));
     let poll_msg = slice
         .messages
         .iter()

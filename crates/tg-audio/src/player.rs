@@ -16,6 +16,7 @@ use crate::output::AudioOutputEngine;
 use crate::source::{
     AudioDataSource, PlaylistContext, PlaylistEntry, PlaylistProvider, ResumePositionStore,
 };
+use crate::stage::StagePlace;
 use crate::types::{
     AudioMsgId, AudioType, DURATION_UNAVAILABLE, MIN_LENGTH_FOR_SAVE_POSITION_MUSIC_SECS,
     MIN_LENGTH_FOR_SAVE_POSITION_VIDEO_SECS, OrderMode, PlaybackState, RepeatMode, SPED_UP_DEFAULT,
@@ -517,7 +518,6 @@ struct SlotData {
     navigator: PlaylistNavigator,
     is_playing: bool,
     resume_on_call_end: bool,
-    resume_on_voice_end: bool,
 }
 
 impl SlotData {
@@ -529,7 +529,6 @@ impl SlotData {
             navigator: PlaylistNavigator::new(audio_type),
             is_playing: false,
             resume_on_call_end: false,
-            resume_on_voice_end: false,
         }
     }
 }
@@ -553,6 +552,8 @@ pub struct PlayerInstance {
     disable_autoplay_next: bool,
     voice_autoplay_unread_only: bool,
     in_call: bool,
+    /// Its place among the players of the other chats, windows and accounts.
+    place: StagePlace,
     rng: StdRng,
     events: Vec<PlayerEvent>,
 }
@@ -570,6 +571,7 @@ impl PlayerInstance {
         positions: Arc<dyn ResumePositionStore>,
         playlists: Arc<dyn PlaylistProvider>,
     ) -> Self {
+        let place = StagePlace::new(&mixer, output.as_ref(), &positions);
         Self {
             mixer,
             output,
@@ -585,6 +587,7 @@ impl PlayerInstance {
             disable_autoplay_next: false,
             voice_autoplay_unread_only: false,
             in_call: false,
+            place,
             rng: StdRng::from_entropy(),
             events: Vec::new(),
         }
@@ -613,14 +616,44 @@ impl PlayerInstance {
         AudioType::Song
     }
 
-    /// Returns the current [`AudioMsgId`] for `audio_type`.
+    /// Returns the current [`AudioMsgId`] for `audio_type`: nothing after another player took over.
     #[must_use]
     pub fn current(&self, audio_type: AudioType) -> AudioMsgId {
         match audio_type {
+            kind if self.place.is_taken(kind) => AudioMsgId::default(),
             AudioType::Song => self.song.current,
             AudioType::Voice => self.voice.current,
             _ => AudioMsgId::default(),
         }
+    }
+
+    /// Whether another player took over and nothing is left to this one.
+    #[must_use]
+    pub fn is_taken_over(&self) -> bool {
+        let kinds = [AudioType::Song, AudioType::Voice];
+        kinds.iter().any(|&kind| self.place.is_taken(kind))
+            && !kinds.iter().any(|&kind| self.current(kind).is_valid())
+    }
+
+    /// Whether this player has a track that plays or is paused.
+    #[must_use]
+    pub fn has_track(&self) -> bool {
+        [AudioType::Song, AudioType::Voice].iter().any(|&kind| {
+            self.current(kind).is_valid() && !self.get_state(kind).state.is_stopped_or_stopping()
+        })
+    }
+
+    /// Goes on after tracks that ended, for a player whose device renders the sound by itself and
+    /// has nobody who reads the events of the mixer.
+    pub fn follow_mixer(&mut self) -> AudioResult<()> {
+        for audio_type in [AudioType::Voice, AudioType::Song] {
+            let was_playing = self.slot(audio_type).is_some_and(|slot| slot.is_playing);
+            let state = self.get_state(audio_type);
+            if was_playing && state.state.is_stopped() {
+                self.handle_track_update(state.id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the current [`TrackState`] snapshot from the mixer.
@@ -676,6 +709,12 @@ impl PlayerInstance {
     /// When `true`, auto-advancing voice/round messages only advances to unread ones.
     pub fn set_voice_autoplay_unread_only(&mut self, unread_only: bool) {
         self.voice_autoplay_unread_only = unread_only;
+    }
+
+    /// The speeds of voice messages and of music, whatever plays now.
+    #[must_use]
+    pub const fn speeds(&self) -> (f64, f64) {
+        (self.voice_speed, self.audio_speed)
     }
 
     /// Returns the effective speed for `audio` (`LookupPlaybackSpeed`, lines 66-76).
@@ -764,10 +803,6 @@ impl PlayerInstance {
             save_last_playback_position(&prev, &prev_state, self.positions.as_ref());
         }
 
-        if audio.audio_type == AudioType::Voice {
-            self.pause_song_for_voice();
-        }
-
         let saved_pos = if !audio.document_id.is_zero() {
             let p = self.positions.get_position_ms(audio.document_id);
             if p > 0 {
@@ -785,6 +820,8 @@ impl PlayerInstance {
         self.start_playback(audio, ctx, saved_pos, false)?;
 
         if audio.audio_type == AudioType::Voice {
+            // Not before: a message that does not open leaves the song alone.
+            self.pause_song_for_voice();
             self.playlists
                 .mark_media_read(audio.document_id, audio.context_id);
         }
@@ -803,6 +840,7 @@ impl PlayerInstance {
             let ctx = self.slot(audio_type).map(|s| s.context);
             self.play_item(current, ctx)?;
         } else {
+            self.place.take(audio_type);
             if let Ok(mut mixer) = self.mixer.lock() {
                 mixer.resume(current, false);
             }
@@ -814,7 +852,9 @@ impl PlayerInstance {
         }
         if let Some(slot) = self.slot_mut(audio_type) {
             slot.resume_on_call_end = false;
-            slot.resume_on_voice_end = false;
+        }
+        if audio_type == AudioType::Song {
+            self.place.forget_waiting();
         }
         Ok(())
     }
@@ -845,7 +885,9 @@ impl PlayerInstance {
             self.pause(audio_type);
             if let Some(slot) = self.slot_mut(audio_type) {
                 slot.resume_on_call_end = false;
-                slot.resume_on_voice_end = false;
+            }
+            if audio_type == AudioType::Song {
+                self.place.forget_waiting();
             }
             Ok(())
         } else {
@@ -880,11 +922,13 @@ impl PlayerInstance {
         if let Some(slot) = self.slot_mut(audio_type) {
             slot.is_playing = false;
             slot.resume_on_call_end = false;
-            slot.resume_on_voice_end = false;
+        }
+        if audio_type == AudioType::Song {
+            self.place.forget_waiting();
         }
         self.events.push(PlayerEvent::Stopped(audio_type));
-        if audio_type == AudioType::Voice {
-            self.resume_song_after_voice(false);
+        if audio_type == AudioType::Voice && current.is_valid() {
+            self.resume_song_after_voice();
         }
         if as_finished {
             self.events.push(PlayerEvent::TracksFinished(audio_type));
@@ -1043,19 +1087,23 @@ impl PlayerInstance {
                 .unwrap_or(RepeatMode::None);
             if eff_repeat == RepeatMode::One {
                 let ctx = self.slot(audio_type).map(|s| s.context);
-                self.play_item(current, ctx)?;
-            } else if self.disable_autoplay_next || !self.move_in_playlist(audio_type, 1, true)? {
-                finished = true;
+                finished = self.play_item(current, ctx).is_err();
+            } else {
+                // A file that does not open ends the playlist: it is not tried again and again.
+                finished = self.disable_autoplay_next
+                    || !self.move_in_playlist(audio_type, 1, true).unwrap_or(false);
             }
         }
 
+        // That of the next track, when one started.
+        let is_playing = !self.get_state(audio_type).state.is_stopped();
         if let Some(slot) = self.slot_mut(audio_type) {
-            slot.is_playing = !state.state.is_stopped();
+            slot.is_playing = is_playing;
         }
         if finished {
             self.events.push(PlayerEvent::TracksFinished(audio_type));
             if audio_type == AudioType::Voice {
-                self.resume_song_after_voice(false);
+                self.resume_song_after_voice();
             }
         }
         Ok(())
@@ -1081,6 +1129,7 @@ impl PlayerInstance {
             slot.is_playing = !start_paused;
             slot.navigator.set_entries(entries, &audio, order);
         }
+        self.place.take(audio.audio_type);
 
         {
             let mut mixer = self
@@ -1203,27 +1252,24 @@ impl PlayerInstance {
     }
 
     fn pause_song_for_voice(&mut self) {
-        let state = self.get_state(AudioType::Song);
-        if !state.id.is_valid()
-            || state.state.is_stopped()
-            || state.state.is_paused()
-            || state.state == PlaybackState::Pausing
-        {
-            return;
-        }
-        self.pause(AudioType::Song);
-        self.song.resume_on_voice_end = true;
+        self.place.pause_song();
+        self.tell_of_song();
     }
 
-    fn resume_song_after_voice(&mut self, force: bool) {
-        if !self.song.resume_on_voice_end && !force {
-            return;
-        }
-        self.song.resume_on_voice_end = false;
+    fn resume_song_after_voice(&mut self) {
         if self.in_call {
+            self.place.forget_waiting();
             return;
         }
-        let _ = self.play(AudioType::Song);
+        self.place.resume_song();
+        self.tell_of_song();
+    }
+
+    fn tell_of_song(&mut self) {
+        if self.current(AudioType::Song).is_valid() {
+            let updated = self.get_state(AudioType::Song);
+            self.events.push(PlayerEvent::Updated(updated));
+        }
     }
 
     fn slot(&self, audio_type: AudioType) -> Option<&SlotData> {

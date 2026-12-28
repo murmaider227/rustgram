@@ -133,7 +133,9 @@ fn opening_a_group_loads_the_emoji_status_of_a_premium_sender() {
     serve_emoji(&rpc);
     assert!(!has_registered_custom_emoji(&STATUS.to_string()));
 
-    let slice = live.load_slice_around(PeerId(group_data_peer().0), MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(PeerId(group_data_peer().0), MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(
         slice
             .messages

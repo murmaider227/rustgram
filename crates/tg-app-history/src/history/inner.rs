@@ -512,6 +512,9 @@ pub struct HistoryInnerWidget {
     pending_open: Option<PendingOpen>,
     /// The page being loaded is for a jump to this message.
     jump_when_loaded: Option<MsgId>,
+    /// A jump to a message that is not loaded: what is shown stays where it is until its page is
+    /// here (`HistoryWidget::_delayedShowAtMsgId`).
+    pending_jump: Option<(MsgId, PeerKind)>,
     /// The message of the last jump is not there any more; the chat says so.
     jump_missed: bool,
     /// Pending message id to center and highlight once laid out.
@@ -575,6 +578,10 @@ pub struct HistoryInnerWidget {
     /// The painted set last sent to `mark_visible_reactions_read`, so the backend is only asked
     /// again when the visible messages change.
     reactions_read_for: Vec<MsgId>,
+    /// The shown posts with a counter of views (`HistoryItem::hasViews`).
+    posts_shown: Vec<MsgId>,
+    /// Those that were counted last, and in which chat.
+    posts_counted: (Option<PeerId>, Vec<MsgId>),
     /// Highest server message id already confirmed/sent as inbox-read for the active peer.
     last_inbox_read_sent: MsgId,
     /// Highest unread incoming message id shown this frame (`readTill`), the only id that may
@@ -672,6 +679,7 @@ impl HistoryInnerWidget {
             pending_scroll_to_bottom: true,
             pending_open: None,
             jump_when_loaded: None,
+            pending_jump: None,
             jump_missed: false,
             pending_jump_msg: None,
             pending_scroll_to_unread_bar: false,
@@ -680,6 +688,8 @@ impl HistoryInnerWidget {
             has_keys: true,
             painted_msg_ids: Vec::new(),
             reactions_read_for: Vec::new(),
+            posts_shown: Vec::new(),
+            posts_counted: (None, Vec::new()),
             last_inbox_read_sent: MsgId(0),
             read_till_shown: None,
             marking_as_read: true,
@@ -1515,6 +1525,8 @@ impl HistoryInnerWidget {
 
     /// Requests scrolling to the newest message at the bottom.
     pub fn request_scroll_to_bottom(&mut self) {
+        self.pending_jump = None;
+        self.jump_when_loaded = None;
         self.list.scroll_top_state = tg_history::ScrollTopState::default();
         // Back at the bottom the chat holds what a fresh open holds; the pages read while
         // scrolled up are paged in again if the user scrolls back (TGB-2952).
@@ -1545,6 +1557,8 @@ impl HistoryInnerWidget {
         if msg_id == MsgId::SHOW_AT_END {
             // `ShowAtTheEndMsgId` is the end of the chat and not a message: the view stays there
             // while older pages come in above.
+            self.pending_jump = None;
+            self.jump_when_loaded = None;
             if self.list.loaded_at_bottom && !self.messages.is_empty() {
                 self.request_scroll_to_bottom();
             } else {
@@ -1552,20 +1566,34 @@ impl HistoryInnerWidget {
             }
             return;
         }
+        self.pending_jump = None;
         let loaded = self.index_of(msg_id).is_some();
-        if !loaded && self.owner.is_some() {
+        // Another page is on its way, the first one or the end of the chat: the one with the
+        // message takes its place, or the list would leave the message again.
+        let opens = self.pending_open.is_some_and(|open| open.switching);
+        if loaded && let Some(open) = &mut self.pending_open {
+            open.around_id = msg_id;
+        }
+        if !loaded && (self.pending_open.is_some() || self.owner.is_some()) {
             // The highlight waits for the page.
             self.jump_when_loaded = Some(msg_id);
             self.pending_open = Some(PendingOpen {
                 around_id: msg_id,
                 peer_kind,
-                switching: false,
+                switching: opens,
             });
             self.poll_pending_open(backend);
             return;
         }
         if !loaded {
-            let slice = backend.load_slice_around(self.peer_id, msg_id, 40, 40);
+            let slice = match backend.try_load_slice_around(self.peer_id, msg_id, 40, 40) {
+                Loadable::Ready(slice) => slice,
+                Loadable::Failed => HistorySlice::default(),
+                Loadable::Loading => {
+                    self.pending_jump = Some((msg_id, peer_kind));
+                    return;
+                }
+            };
             if slice.messages.is_empty() && !self.messages.is_empty() {
                 // It did not come. Without a message the chat would never load another one.
                 self.jump_missed = true;
@@ -1872,6 +1900,10 @@ impl HistoryInnerWidget {
         backend: &dyn HistoryBackend,
         peer_kind: PeerKind,
     ) {
+        if self.peer_id != peer_id {
+            self.pending_jump = None;
+            self.jump_when_loaded = None;
+        }
         // A chat or a place whose first page failed still has to be opened.
         let switching = self.peer_id != peer_id || self.first_page_missing();
         match self.page(
@@ -1946,6 +1978,14 @@ impl HistoryInnerWidget {
                 self.jump_when_loaded = None;
             }
             Loadable::Loading => {}
+        }
+    }
+
+    /// Goes on with the jump that waits for its page. Called every frame, like
+    /// [`Self::poll_pending_open`].
+    pub fn poll_pending_jump(&mut self, backend: &dyn HistoryBackend) {
+        if let Some((msg_id, peer_kind)) = self.pending_jump {
+            self.jump_to_message(msg_id, backend, peer_kind, self.last_now_ms);
         }
     }
 
@@ -3009,6 +3049,7 @@ impl HistoryInnerWidget {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(midnight));
         self.poll_pending_open(&*backend);
+        self.poll_pending_jump(&*backend);
         self.take_animated_emoji();
         self.sync_transfers(&*backend);
         self.refresh_loading_media(ui.ctx(), &*backend, now_ms);
@@ -3482,6 +3523,26 @@ impl HistoryInnerWidget {
                         .then_some(msg.id)
                     })
                     .max();
+                // `processPainted`, `markShown`: an unread post counts where it counts as read, any
+                // other one when its middle is seen.
+                self.posts_shown.clear();
+                for v in &visible_paint {
+                    let msg = &self.messages[v.index];
+                    if msg.views.is_none() || !msg.id.is_regular() {
+                        continue;
+                    }
+                    let middle = v.top + (v.bottom - v.top) / 2;
+                    let is_shown = if !msg.outgoing && msg.id > self.last_inbox_read_sent {
+                        crate::history::marking_read::unread_item_shown(
+                            broadcast, v.top, v.bottom, vis_top, vis_bottom,
+                        )
+                    } else {
+                        vis_top <= middle && middle <= vis_bottom
+                    };
+                    if is_shown {
+                        self.posts_shown.push(msg.id);
+                    }
+                }
                 self.media_runtime.begin_frame(now_ms);
                 self.last_bubble_anchors.clear();
 
@@ -4719,6 +4780,21 @@ impl HistoryInnerWidget {
                     backend.mark_visible_reactions_read(self.peer_id, &self.painted_msg_ids)
             {
                 tracing::debug!("mark_visible_reactions_read failed: {err}");
+            }
+        }
+
+        // `Api::ViewsManager::scheduleIncrement`: once for each post, and again when the chat is
+        // opened anew (`removeIncremented`).
+        if window_focused && !self.is_scheduled() && !self.posts_shown.is_empty() {
+            let (peer_id, counted) = &mut self.posts_counted;
+            let is_opened = *peer_id != Some(self.peer_id);
+            if is_opened && self.owner.is_none() {
+                backend.remove_incremented_views(self.peer_id);
+            }
+            if is_opened || *counted != self.posts_shown {
+                *peer_id = Some(self.peer_id);
+                counted.clone_from(&self.posts_shown);
+                backend.schedule_message_views_increment(self.peer_id, &self.posts_shown);
             }
         }
 

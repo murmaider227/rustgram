@@ -67,7 +67,9 @@ fn open_group() -> (super::tests_reply_targets::FakeRpcClient, LiveSession) {
             || ctor == tl_fns::messages::GetReplies::CONSTRUCTOR_ID)
             .then(|| page(900..1000))
     });
-    let _ = live.load_slice_around(group_peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(group_peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let _ = live.drain_history_updates(group_peer());
     let _ = live.bridge_state().drain_notify_events();
     (rpc, live)
@@ -113,7 +115,9 @@ fn side(live: &LiveSession) -> Side {
 #[test]
 fn an_older_history_page_of_100_messages_announces_no_new_messages() {
     let (rpc, mut live) = open_group();
-    let older = live.load_slice_before(group_peer(), MsgId(1000), 100);
+    let older = crate::window_waits::in_background(|| {
+        live.load_slice_before(group_peer(), MsgId(1000), 100)
+    });
     assert_eq!(rpc.calls::<tl_fns::messages::GetHistory>().len(), 1);
     assert_eq!(older.messages.len(), 100, "the page is in the slice");
 

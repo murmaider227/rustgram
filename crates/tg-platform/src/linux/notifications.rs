@@ -90,10 +90,17 @@ impl Toasts {
     }
 
     pub(crate) fn show(&self, content: &ToastContent) -> Result<()> {
-        lock(&self.shown).entry(content.id).or_insert(None);
+        // One that was closed meanwhile does not come back for a quiet change.
+        if !content.is_quiet {
+            lock(&self.shown).entry(content.id).or_insert(None);
+        }
         self.jobs
             .send(Job::Show(Box::new(content.clone())))
             .map_err(|_| PlatformError::Notification("the sending thread is gone".to_owned()))
+    }
+
+    pub(crate) fn shown_ids(&self) -> Vec<NotificationId> {
+        lock(&self.shown).keys().copied().collect()
     }
 
     pub(crate) fn clear(&self, matches: impl Fn(&NotificationId) -> bool) {

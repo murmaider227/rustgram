@@ -18,6 +18,7 @@ pub mod main_menu;
 pub mod main_widget;
 pub mod media_fullscreen;
 mod next_unread;
+mod one_player;
 pub mod peer_menu_actions;
 pub use tg_app_core::core_types::platform_call;
 pub mod platform_shell;

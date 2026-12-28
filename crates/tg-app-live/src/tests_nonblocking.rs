@@ -36,7 +36,9 @@ fn open_chat() -> (super::tests_reply_targets::FakeRpcClient, LiveSession) {
             None,
         )],
     );
-    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     (rpc, live)
 }
 
@@ -170,7 +172,8 @@ fn loading_older_messages_does_not_wait_and_delivers_them_once_loaded() {
 fn the_blocking_slice_read_returns_the_same_messages() {
     let (_rpc, live) = chat_with_older_history_on_the_server();
     let started = Instant::now();
-    let slice = live.load_slice_before(peer(), MsgId(50), 40);
+    let slice =
+        crate::window_waits::in_background(|| live.load_slice_before(peer(), MsgId(50), 40));
     eprintln!(
         "blocking load_slice_before took {:?} (server {ROUND_TRIP:?})",
         started.elapsed()

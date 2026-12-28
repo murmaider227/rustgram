@@ -364,6 +364,12 @@ impl SmtcStateTracker {
         diff
     }
 
+    /// Whether the system was last told of a track.
+    #[must_use]
+    pub fn is_shown(&self) -> bool {
+        self.last_controls.is_some_and(|controls| controls.enabled)
+    }
+
     /// Resets tracked state so the next sync pushes a full refresh.
     pub fn reset(&mut self) {
         *self = Self::default();

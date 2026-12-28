@@ -1071,3 +1071,44 @@ fn tdata_settings_persistence_and_restore_roundtrip() {
 
     h2.shutdown();
 }
+
+/// Somebody whom Windows Hello knows changes the passcode without typing the old one: from then on
+/// only the new one opens the files, and "Turn off" leaves none.
+#[test]
+fn the_passcode_is_changed_on_disk_by_whom_the_system_knows() {
+    use tg_app::live_host::host::store_passcode;
+    use tg_app::settings::local_passcode::{LocalPasscodeCommand, PasscodeProof};
+
+    let dir = TempDir::new().expect("tempdir");
+    let opts = WorkingDirOpenOptions::new(dir.path(), test_creds());
+    let open = |passcode: &[u8]| AccountManager::open_and_unlock(opts.clone(), passcode);
+    let mut mgr = open(b"").expect("open");
+    mgr.complete_login(0, &synthetic_tl_user(777_002, "Hello", "hello_user", true))
+        .expect("login");
+    let set = |proof: PasscodeProof, new: &str| LocalPasscodeCommand::Set {
+        proof,
+        new_passcode: new.to_owned(),
+    };
+    let first = store_passcode(&mut mgr, &set(PasscodeProof::NotNeeded, "old one"));
+    assert_eq!(first.expect("set"), "Local passcode enabled.");
+
+    // The system may not unlock the program, or nobody proved anything: the old one stays.
+    for proof in [PasscodeProof::System, PasscodeProof::NotNeeded] {
+        assert!(store_passcode(&mut mgr, &set(proof.clone(), "new one")).is_err());
+        assert!(store_passcode(&mut mgr, &LocalPasscodeCommand::Remove { proof }).is_err());
+        assert!(mgr.check_local_passcode(b"old one"));
+    }
+
+    mgr.core_settings_mut().system_unlock_enabled = true;
+    let changed = store_passcode(&mut mgr, &set(PasscodeProof::System, "new one"));
+    assert_eq!(changed.expect("changed"), "Local passcode changed.");
+    assert!(open(b"old one").is_err());
+    let mut mgr = open(b"new one").expect("the new one opens the files");
+
+    mgr.core_settings_mut().system_unlock_enabled = true;
+    let proof = PasscodeProof::System;
+    let off = store_passcode(&mut mgr, &LocalPasscodeCommand::Remove { proof });
+    assert_eq!(off.expect("off"), "Local passcode turned off.");
+    assert!(!mgr.core_settings().system_unlock_enabled);
+    assert!(open(b"").is_ok_and(|mgr| !mgr.has_local_passcode()));
+}

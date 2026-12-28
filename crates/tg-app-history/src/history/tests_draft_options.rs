@@ -11,7 +11,7 @@ use tg_app_core::history::sections_model::{
 use tg_app_core::stand_in::strings::EnglishStrings;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
-use tg_text::TextWithEntities;
+use tg_text::{EntityInText, EntityType, TextWithEntities};
 
 use super::compose::{ComposeControls, ComposeMode};
 use super::draft_options::Section;
@@ -220,6 +220,98 @@ fn a_message_goes_without_a_page_that_is_still_made() {
     assert!(!sent.no_webpage && sent.link_preview.is_none());
 }
 
+/// Puts `text` with `entities` into the field, as it is after Ctrl+K or "Monospace".
+fn write_formatted(view: &mut View, text: &str, kind: EntityType, range: (i32, i32), data: &str) {
+    let mut formatted = TextWithEntities::simple(text);
+    let entity = EntityInText::with_data(kind, range.0, range.1, data);
+    formatted.entities.push(entity);
+    let compose = compose(view);
+    compose.text = text.to_owned();
+    compose.rich_edit.set_text_with_entities(formatted);
+    settle(view);
+}
+
+/// What is above the field is what goes out: a link behind words has a page, one in code has none.
+#[test]
+fn a_link_behind_words_has_its_bar_and_one_in_code_has_none() {
+    let mut view = day();
+    write_formatted(&mut view, "come here", EntityType::CustomUrl, (5, 4), FIRST);
+    assert_eq!(compose(&mut view).link_preview.link(), Some(FIRST));
+    assert!(view.query_by_label("Example Notes").is_some());
+    let sent = compose(&mut view).build_pending_extended(None);
+    assert_eq!(sent.link_preview.expect("its page").url, FIRST);
+    // The box knows the link, too, and the text stays as it is.
+    press(&mut view, "Example Notes");
+    assert_eq!(section(&view), Some(Section::Link));
+    press(&mut view, "Cancel");
+    assert_eq!(compose(&mut view).text, "come here");
+
+    let length = tg_text::utf16_len(FIRST) as i32;
+    for kind in [EntityType::Code, EntityType::Pre] {
+        let mut view = day();
+        write_formatted(&mut view, FIRST, kind, (0, length), "");
+        assert!(!compose(&mut view).has_field_bar(), "{kind:?}");
+        let sent = compose(&mut view).build_pending_extended(None);
+        assert!(sent.link_preview.is_none());
+    }
+    // Also when the code is written with its marks, and only the other link counts.
+    let mut view = day();
+    write(&mut view, &format!("`{FIRST}` and {SECOND}"));
+    assert_eq!(compose(&mut view).link_preview.link(), Some(SECOND));
+    // Bold hides nothing.
+    write_formatted(&mut view, FIRST, EntityType::Bold, (0, length), "");
+    assert_eq!(compose(&mut view).link_preview.link(), Some(FIRST));
+}
+
+/// `ChatRestriction::EmbedLinks`: nothing is shown and nothing is sent, until it is allowed.
+#[test]
+fn a_group_that_forbids_previews_shows_and_sends_none() {
+    let mut view = day();
+    write(&mut view, FIRST);
+    assert!(compose(&mut view).has_field_bar());
+    view.state_mut().store.ext.no_previews.insert(PEER);
+    settle(&mut view);
+    assert!(!compose(&mut view).has_field_bar());
+    let sent = compose(&mut view).build_pending_extended(None);
+    assert!(sent.no_webpage && sent.link_preview.is_none());
+    view.state_mut().store.ext.no_previews.clear();
+    write(&mut view, SECOND);
+    assert!(compose(&mut view).has_field_bar());
+    let sent = compose(&mut view).build_pending_extended(None);
+    assert!(!sent.no_webpage && sent.link_preview.is_some());
+}
+
+/// The phone chose a small picture above the text, and Enter comes before the page.
+#[test]
+fn a_chosen_page_that_is_late_is_sent_as_it_was_chosen() {
+    let mut view = day();
+    let waits = LinkPreviewAnswer::Asked;
+    let store = &mut view.state_mut().store;
+    store.link_pages.insert(FIRST.to_owned(), waits);
+    for (large, manual) in [(Some(false), true), (None, true), (Some(true), false)] {
+        write(&mut view, FIRST);
+        let chosen = DraftPage {
+            url: FIRST.to_owned(),
+            large,
+            above: true,
+            manual,
+        };
+        let preview = &mut compose(&mut view).link_preview;
+        preview.apply_draft(Some(chosen.clone()), false);
+        let sent = compose(&mut view).build_pending_extended(None);
+        let page = sent.link_preview.clone().expect("the choice goes along");
+        assert_eq!((page.url.as_str(), page.above_text), (FIRST, true));
+        assert_eq!(page.size_to_send(), large, "nobody chose more than that");
+        // The server refuses the message: the choice is there again.
+        compose(&mut view).clear_after_send();
+        compose(&mut view).restore_request(&sent);
+        let back = compose(&mut view).link_preview.draft_page();
+        let back = back.expect("the page");
+        assert_eq!((back.large, back.above), (large, true));
+        compose(&mut view).clear_after_send();
+    }
+}
+
 /// Where the text of the message in the box is.
 fn text_in_box(view: &View, text: &str) -> Rect {
     fn find(shape: &egui::Shape, text: &str, out: &mut Vec<Rect>) {
@@ -366,7 +458,9 @@ fn the_names_of_the_senders_and_another_recipient_are_chosen_in_the_box() {
         &compose(&mut view).mode,
         ComposeMode::Forward { options, .. } if *options == hidden
     ));
-    press(&mut view, "Forward Message");
+    // The bar says that the names are hidden (`ForwardPanel::updateTexts`).
+    assert!(view.query_by_label("Forward Message").is_none());
+    press(&mut view, "Sender names removed");
     press(&mut view, "Change Recipient");
     assert!(matches!(compose(&mut view).mode, ComposeMode::Normal));
     let asked = view.state().actions.iter().any(|action| {

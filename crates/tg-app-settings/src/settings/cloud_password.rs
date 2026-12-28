@@ -11,7 +11,7 @@ use tg_ui::fonts::font_id_from_style;
 use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
-use tg_ui::widgets::input_field::InputField;
+use tg_ui::widgets::input_field::{InputField, submitted};
 
 use super::backend::{
     CloudPasswordError, CloudPasswordState, SettingsBackend, SettingsQueue, SettingsRead,
@@ -440,9 +440,10 @@ pub fn render_cloud_password_section(
                     );
                     ui.add_space(6.0);
                 }
+                let mut is_done = false;
                 ui.scope(|ui| {
                     lock_fields(ui, busy);
-                    InputField::single_line(
+                    let field = InputField::single_line(
                         "cloud_pwd_current",
                         &mut wizard.current_input,
                         &tr::lng_cloud_password_enter_old(),
@@ -452,17 +453,19 @@ pub fn render_cloud_password_section(
                     .error(wizard.error.is_some())
                     .main_field()
                     .show(ui);
+                    is_done = submitted(ui, &field) && !busy;
                 });
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
-                if asking_button(
+                is_done |= asking_button(
                     ui,
                     &tr::lng_continue(),
                     RoundButtonStyle::default_active(colors),
                     busy,
                     true,
                     colors,
-                ) {
+                );
+                if is_done {
                     ask = Some(Ask::Verify);
                 }
             });
@@ -575,7 +578,7 @@ pub fn render_cloud_password_section(
             };
             subsection_title(ui, &title, colors);
             settings_card(ui, colors, |ui| {
-                InputField::single_line(
+                let first = InputField::single_line(
                     "cloud_pwd_new",
                     &mut wizard.new_password,
                     &tr::lng_cloud_password_enter_new(),
@@ -585,7 +588,7 @@ pub fn render_cloud_password_section(
                 .main_field()
                 .show(ui);
                 ui.add_space(6.0);
-                InputField::single_line(
+                let again = InputField::single_line(
                     "cloud_pwd_confirm",
                     &mut wizard.confirm_password,
                     &tr::lng_cloud_password_confirm_new(),
@@ -593,17 +596,21 @@ pub fn render_cloud_password_section(
                 )
                 .password(true)
                 .show(ui);
+                // `SubmitPasswordFields`.
+                let mut is_done = submitted(ui, &again);
+                if submitted(ui, &first) {
+                    again.request_focus();
+                }
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if RoundButton::new(
+                    is_done |= RoundButton::new(
                         &tr::lng_continue(),
                         RoundButtonStyle::default_active(colors),
                     )
                     .show(ui)
-                    .clicked()
-                        && let Err(e) = wizard.submit_new_password()
-                    {
+                    .clicked();
+                    if is_done && let Err(e) = wizard.submit_new_password() {
                         wizard.error =
                             Some(tg_app_core::user_error::box_error("cloud password", &e));
                     }
@@ -626,7 +633,7 @@ pub fn render_cloud_password_section(
                         .color(colors.color("windowSubTextFg")),
                 );
                 ui.add_space(6.0);
-                InputField::single_line(
+                let field = InputField::single_line(
                     "cloud_pwd_hint",
                     &mut wizard.hint,
                     &tr::lng_cloud_password_hint(),
@@ -634,17 +641,17 @@ pub fn render_cloud_password_section(
                 )
                 .main_field()
                 .show(ui);
+                let mut is_done = submitted(ui, &field);
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if RoundButton::new(
+                    is_done |= RoundButton::new(
                         &tr::lng_continue(),
                         RoundButtonStyle::default_active(colors),
                     )
                     .show(ui)
-                    .clicked()
-                        && let Err(e) = wizard.submit_hint()
-                    {
+                    .clicked();
+                    if is_done && let Err(e) = wizard.submit_hint() {
                         wizard.error =
                             Some(tg_app_core::user_error::box_error("cloud password", &e));
                     }
@@ -676,9 +683,10 @@ pub fn render_cloud_password_section(
                         .color(colors.color("windowSubTextFg")),
                 );
                 ui.add_space(6.0);
+                let mut is_done = false;
                 ui.scope(|ui| {
                     lock_fields(ui, busy);
-                    InputField::single_line(
+                    let field = InputField::single_line(
                         "cloud_pwd_email",
                         &mut wizard.email,
                         &tr::lng_cloud_password_email(),
@@ -686,6 +694,7 @@ pub fn render_cloud_password_section(
                     )
                     .main_field()
                     .show(ui);
+                    is_done = submitted(ui, &field) && !busy;
                 });
                 render_error(ui, &wizard.error, colors);
 
@@ -700,14 +709,15 @@ pub fn render_cloud_password_section(
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if asking_button(
+                    is_done |= asking_button(
                         ui,
                         &tr::lng_settings_cloud_password_save(),
                         RoundButtonStyle::default_active(colors),
                         busy && !wizard.skipping,
                         !busy,
                         colors,
-                    ) {
+                    );
+                    if is_done {
                         let email = wizard.email.trim();
                         if email.is_empty() {
                             wizard.error = Some(strings::CLOUD_PWD_ENTER_OR_SKIP.to_owned());
@@ -763,9 +773,10 @@ pub fn render_cloud_password_section(
                     .color(colors.color("windowSubTextFg")),
                 );
                 ui.add_space(6.0);
+                let mut is_done = false;
                 ui.scope(|ui| {
                     lock_fields(ui, busy);
-                    InputField::single_line(
+                    let field = InputField::single_line(
                         "cloud_pwd_code",
                         &mut wizard.email_code,
                         strings::CLOUD_PWD_CODE_PH,
@@ -774,18 +785,20 @@ pub fn render_cloud_password_section(
                     .max_length(6)
                     .main_field()
                     .show(ui);
+                    is_done = submitted(ui, &field) && !busy;
                 });
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if asking_button(
+                    is_done |= asking_button(
                         ui,
                         &tr::lng_settings_cloud_password_email_confirm(),
                         RoundButtonStyle::default_active(colors),
                         busy,
                         true,
                         colors,
-                    ) {
+                    );
+                    if is_done {
                         ask = Some(Ask::ConfirmEmail);
                     }
                     ui.add_space(8.0);

@@ -139,6 +139,11 @@ pub struct MockSettingsBackend {
     pub chat_timers: BTreeMap<i64, i32>,
     /// The server a test can slow down or let refuse.
     pub server: MockSettingsServer,
+    /// Groups and channels that can be left with a joined folder, and whether they were. The
+    /// first one is suggested.
+    pub leaves: Vec<(PeerRef, bool)>,
+    /// Chats without the right to set a timer.
+    pub no_timer: Vec<i64>,
     /// What opened pages asked for again.
     pub asked_again: Arc<Mutex<Vec<SettingsRead>>>,
 }
@@ -426,6 +431,7 @@ impl MockSettingsBackend {
                 exclude_muted: true,
                 included_peers: vec![2001, 2002],
                 shareable: true,
+                has_own_links: true,
                 ..ChatFolder::default()
             },
             ChatFolder {
@@ -691,6 +697,8 @@ impl MockSettingsBackend {
             public_photo: false,
             chat_timers: BTreeMap::new(),
             server: MockSettingsServer::default(),
+            leaves: Vec::new(),
+            no_timer: Vec::new(),
             asked_again: Arc::default(),
             web_authorizations: vec![
                 WebAuthorization {
@@ -1248,6 +1256,34 @@ impl SettingsBackend for MockSettingsBackend {
             self.folders.push(folder.clone());
         }
         Ok(folder)
+    }
+
+    fn leave_folder_suggestions(&self, _filter_id: i32) -> Result<Vec<i64>, String> {
+        self.server.refused()?;
+        Ok(self
+            .leaves
+            .iter()
+            .map(|(chat, _)| chat.id)
+            .take(1)
+            .collect())
+    }
+
+    fn chats_of_joined_folder(&self, _filter_id: i32) -> Vec<PeerRef> {
+        self.leaves.iter().map(|(chat, _)| chat.clone()).collect()
+    }
+
+    fn delete_folder_and_leave(&mut self, filter_id: i32, peers: &[i64]) -> Result<(), String> {
+        self.delete_folder(filter_id)?;
+        for (chat, is_left) in &mut self.leaves {
+            *is_left = peers.contains(&chat.id);
+        }
+        Ok(())
+    }
+
+    fn chats_for_timer(&self) -> Vec<PeerRef> {
+        let mut chats = self.people_and_groups();
+        chats.retain(|chat| !self.no_timer.contains(&chat.id));
+        chats
     }
 
     fn delete_folder(&mut self, id: i32) -> Result<(), String> {

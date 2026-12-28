@@ -140,7 +140,9 @@ fn local_ids_map_one_to_one_and_never_look_like_drafts_or_server_ids() {
 fn sending_shows_the_pending_message_at_once_and_keeps_the_order() {
     let (rpc, mut live) = chat(10..=12);
     let received = answer_sends(&rpc, 500);
-    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
 
     let started = Instant::now();
     let pending: Vec<HistoryMessage> = ["one", "two", "three"]
@@ -162,7 +164,9 @@ fn sending_shows_the_pending_message_at_once_and_keeps_the_order() {
     assert!(pending.windows(2).all(|w| w[0].id < w[1].id));
 
     // While the sends are in flight a reopened chat shows them at the bottom, in order.
-    let reopened = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let reopened = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let tail: Vec<MsgId> = reopened
         .messages
         .iter()
@@ -193,7 +197,9 @@ fn sending_shows_the_pending_message_at_once_and_keeps_the_order() {
         "the server got the messages in the order they were sent"
     );
 
-    let after = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let after = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let ids: Vec<i32> = after.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, vec![10, 11, 12, 500, 501, 502]);
 }
@@ -203,7 +209,9 @@ fn a_failed_send_keeps_the_message_with_the_clock_and_reports_the_error_once() {
     let (rpc, mut live) = chat(10..=11);
     // No answer: the fake drops the request, the runtime reports a send error.
     rpc.set_handler(|_, _| None);
-    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let pending = live.send_message(peer(), request("lost")).expect("send");
     assert!(pending.id.is_local() && pending.is_sending && !pending.extra.send_failed);
 
@@ -224,7 +232,9 @@ fn a_failed_send_keeps_the_message_with_the_clock_and_reports_the_error_once() {
     assert_eq!(failed[0].0, pending.id);
     assert!(failed[0].1.is_some(), "the error is shown once");
 
-    let after = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let after = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let last = after.messages.last().expect("failed message stays");
     assert_eq!(last.id, pending.id);
     assert!(last.is_sending, "a failed message keeps the clock");
@@ -234,7 +244,9 @@ fn a_failed_send_keeps_the_message_with_the_clock_and_reports_the_error_once() {
     live.delete_messages(peer(), &[pending.id], false)
         .expect("delete failed message");
     assert!(rpc.calls::<tl_fns::messages::DeleteMessages>().is_empty());
-    let gone = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let gone = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(gone.messages.iter().all(|m| m.id != pending.id));
 }
 
@@ -262,13 +274,17 @@ fn a_reply_without_update_message_id_still_replaces_the_pending_message() {
             .to_bytes(),
         )
     });
-    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let pending = live.send_message(peer(), request("bare")).expect("send");
     let updates = collect_updates(&mut live, |u| !sent_swaps(u).is_empty());
     let swaps = sent_swaps(&updates);
     assert_eq!(swaps[0].0, pending.id);
     assert_eq!(swaps[0].1.id, MsgId(70));
-    let after = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let after = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let ids: Vec<i32> = after.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, vec![10, 70], "no stale pending copy is left");
 }
@@ -276,7 +292,9 @@ fn a_reply_without_update_message_id_still_replaces_the_pending_message() {
 #[test]
 fn pages_read_with_range_queries_match_the_loaded_history() {
     let (_rpc, live) = chat(1..=300);
-    let end = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 60, 40);
+    let end = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 60, 40)
+    });
     let ids: Vec<i32> = end.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, (201..=300).collect::<Vec<_>>());
     assert!(end.loaded_at_bottom);
@@ -286,15 +304,18 @@ fn pages_read_with_range_queries_match_the_loaded_history() {
     );
     assert_eq!(end.total_count, 300);
 
-    let around = live.load_slice_around(peer(), MsgId(150), 10, 5);
+    let around =
+        crate::window_waits::in_background(|| live.load_slice_around(peer(), MsgId(150), 10, 5));
     let ids: Vec<i32> = around.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, (140..=155).collect::<Vec<_>>());
     assert!(!around.loaded_at_bottom && !around.loaded_at_top);
 
-    let before = live.load_slice_before(peer(), MsgId(140), 20);
+    let before =
+        crate::window_waits::in_background(|| live.load_slice_before(peer(), MsgId(140), 20));
     let ids: Vec<i32> = before.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, (120..140).collect::<Vec<_>>());
-    let after = live.load_slice_after(peer(), MsgId(290), 20);
+    let after =
+        crate::window_waits::in_background(|| live.load_slice_after(peer(), MsgId(290), 20));
     let ids: Vec<i32> = after.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, (291..=300).collect::<Vec<_>>());
 }
@@ -369,7 +390,9 @@ fn a_delete_while_a_send_is_in_flight_goes_out_after_it_and_is_not_dropped() {
             .to_bytes()
         })
     });
-    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let pending = live
         .send_message(peer(), request("in flight"))
         .expect("send");
@@ -400,7 +423,9 @@ fn a_delete_while_a_send_is_in_flight_goes_out_after_it_and_is_not_dropped() {
     );
     let updates = collect_updates(&mut live, |u| !sent_swaps(u).is_empty());
     assert_eq!(sent_swaps(&updates)[0].0, pending.id);
-    let after = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let after = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let ids: Vec<i32> = after.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, vec![10, 12, 600]);
 }
@@ -422,7 +447,9 @@ fn a_message_with_a_link_preview_goes_out_in_the_background_and_in_order() {
         }
         None
     });
-    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     let started = Instant::now();
     let pending = live
         .send_message_extended(
@@ -486,7 +513,9 @@ fn text_refused_in_a_chat_that_is_not_open_becomes_its_draft_again() {
     );
     let draft = live.load_rich_draft(thread).expect("draft");
     assert_eq!(draft.text.text, "refused");
-    let slice = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(slice.messages.iter().all(|m| m.id != pending.id));
 }
 

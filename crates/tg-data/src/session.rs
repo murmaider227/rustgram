@@ -1550,7 +1550,8 @@ impl Session {
         let Some(msg) = self.messages.get_mut(&id) else {
             return false;
         };
-        if msg.views == Some(views) {
+        // `HistoryItem::changeViewsCount`: an older answer takes no views away.
+        if msg.views.is_some_and(|known| known >= views) {
             return false;
         }
         msg.views = Some(views);

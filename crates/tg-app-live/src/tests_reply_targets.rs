@@ -48,12 +48,20 @@ pub(super) struct FakeRpcClient {
     refusal: Arc<Mutex<Option<&'static str>>>,
     /// The server never answers this request.
     silent: Arc<Mutex<Option<u32>>>,
+    /// Seconds its clock is ahead of the one of this computer.
+    time_shift: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl FakeRpcClient {
     /// Answers wait from now on, without blocking a thread, until [`Self::answer`].
     pub(super) fn hold(&self) {
         self.held.send_replace(true);
+    }
+
+    /// The clock of this computer is behind the server by `seconds`.
+    pub(super) fn set_time_shift(&self, seconds: i64) {
+        self.time_shift
+            .store(seconds, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(super) fn answer(&self) {
@@ -86,6 +94,7 @@ impl FakeRpcClient {
             held: Arc::new(watch::Sender::new(false)),
             refusal: Arc::default(),
             silent: Arc::default(),
+            time_shift: Arc::default(),
         }
     }
 
@@ -151,6 +160,10 @@ impl RpcClient for FakeRpcClient {
     }
 
     fn set_main_dc_id(&self, _dc_id: DcId) {}
+
+    fn server_time_shift(&self) -> i64 {
+        self.time_shift.load(std::sync::atomic::Ordering::Relaxed)
+    }
 
     fn subscribe_updates(&self) -> Option<broadcast::Receiver<tl_enums::Updates>> {
         Some(self.updates_tx.subscribe())
@@ -549,7 +562,9 @@ fn missing_replies_in_a_group_load_in_one_channel_request_and_repaint() {
         })
     });
 
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     let loading = tg_lang::tr::lng_profile_loading();
     assert_eq!(
         reply_of(&slice.messages, 1001),
@@ -589,7 +604,9 @@ fn missing_replies_in_a_group_load_in_one_channel_request_and_repaint() {
     assert!(rpc.calls::<tl_fns::messages::GetMessages>().is_empty());
 
     // Reopening the chat uses the cache: no new request, headers resolved at once.
-    let again = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let again = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert_eq!(reply_of(&again.messages, 1001).0, "Old Author");
     assert_eq!(
         reply_of(&again.messages, 1004).1,
@@ -680,7 +697,9 @@ fn replies_split_by_message_box_and_quotes_follow_tdesktop() {
         }
     });
 
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     // A quoted reply still shows "Loading..." while its target has a message id to fetch.
     assert_eq!(
         reply_of(&slice.messages, 503),
@@ -758,7 +777,9 @@ fn new_message_replying_to_an_old_one_repaints_when_the_target_arrives() {
             )
         })
     });
-    let _ = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
 
     // A new incoming message (as an update would insert it) replying to message 5. The session
     // announces it itself (`MessageUpdated { NEW_ADDED }` -> the bridge's `record_message_added`);
@@ -835,7 +856,9 @@ fn a_reply_target_landing_behind_a_repeated_add_repaints_through_that_add() {
             )
         })
     });
-    let _ = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     insert_reply_to_ancient(&live);
 
     let mut added_header = None;
@@ -899,7 +922,9 @@ fn transient_failure_is_retried_instead_of_showing_deleted() {
         ],
     );
     // No handler: every request fails with `Dropped` (connection lost).
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert_eq!(
         reply_of(&slice.messages, 1001).1,
         tg_lang::tr::lng_profile_loading()
@@ -925,7 +950,9 @@ fn transient_failure_is_retried_instead_of_showing_deleted() {
             )
         })
     });
-    let again = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let again = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert_eq!(
         reply_of(&again.messages, 1001).1,
         tg_lang::tr::lng_profile_loading()
@@ -935,7 +962,9 @@ fn transient_failure_is_retried_instead_of_showing_deleted() {
         .len()
         == 2));
     assert!(wait_until(|| {
-        let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+        let slice = crate::window_waits::in_background(|| {
+            live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+        });
         reply_of(&slice.messages, 1001).1 == "found later"
     }));
 }
@@ -1094,7 +1123,9 @@ fn story_replies_load_per_owner_and_show_story_or_deleted_story() {
         })
     });
 
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert_eq!(
         reply_of(&slice.messages, 601),
         (String::new(), tg_lang::tr::lng_profile_loading(), None)
@@ -1160,7 +1191,9 @@ fn deleted_or_edited_cached_target_repaints_its_replies() {
             )
         })
     });
-    let _ = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     let _ = wait_for_edits(&mut live, peer, &[1001, 1002]);
 
     rpc.push_updates(tl_enums::Updates::Updates(tl_types::Updates {
@@ -1205,7 +1238,9 @@ fn a_reply_to_a_message_of_a_private_chat_shows_its_quote() {
         header.reply_to_msg_id = None;
     }
     let (_rpc, live) = build_live(DataPeerId(peer.0), vec![answer]);
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     let (author, text, _) = reply_of(&slice.messages, 502);
     assert_eq!(
         (author.as_str(), text.as_str()),
@@ -1259,7 +1294,9 @@ fn a_time_in_an_answer_knows_the_video_that_is_not_loaded() {
             channel_messages(vec![video], vec![tl_user(OLD_AUTHOR_ID, "Old Author")])
         })
     });
-    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert_eq!(by_id(&slice.messages, 1001).extra.answered, None);
     let edited = wait_for_edits(&mut live, peer, &[1001, 1002]);
     let answered = by_id(&edited, 1001).extra.answered.as_ref();
@@ -1269,7 +1306,9 @@ fn a_time_in_an_answer_knows_the_video_that_is_not_loaded() {
     // The click finds it in the session, which does not take it for a loaded page.
     let id = tg_data::FullMsgId::new(DataPeerId(peer.0), tg_data::MsgId(50));
     assert!(live.read_session(|session| session.message(id).is_some()));
-    let again = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let again = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
     assert!(again.messages.iter().all(|m| m.id != MsgId(50)));
 }
 

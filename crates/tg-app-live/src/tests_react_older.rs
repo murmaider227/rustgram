@@ -118,7 +118,9 @@ fn older_pages_keep_their_reactions_in_tdesktop_order() {
         let keys: Vec<String> = msg.reactions.iter().map(|r| r.emoji.clone()).collect();
         assert_eq!(keys, expected_keys(), "message {}", msg.id.0);
     }
-    let bottom = live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0);
+    let bottom = crate::window_waits::in_background(|| {
+        live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0)
+    });
     for msg in &bottom.messages {
         let keys: Vec<String> = msg.reactions.iter().map(|r| r.emoji.clone()).collect();
         assert_eq!(keys, expected_keys(), "message {}", msg.id.0);
@@ -129,7 +131,9 @@ fn older_pages_keep_their_reactions_in_tdesktop_order() {
 fn custom_emoji_reactions_are_requested_for_loading() {
     let _background = crate::window_waits::as_background();
     let (rpc, live) = group_with_older_reacted_history();
-    let _ = live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0);
+    let _ = crate::window_waits::in_background(|| {
+        live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0)
+    });
     assert!(
         wait_until(|| !rpc
             .calls::<tl_fns::messages::GetCustomEmojiDocuments>()

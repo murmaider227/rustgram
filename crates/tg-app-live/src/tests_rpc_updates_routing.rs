@@ -585,7 +585,8 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
     live.toggle_reaction(user_peer, MsgId(201), "👍")
         .expect("toggle_reaction");
     assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
-    let slice = live.load_slice_around(user_peer, MsgId(201), 0, 0);
+    let slice =
+        crate::window_waits::in_background(|| live.load_slice_around(user_peer, MsgId(201), 0, 0));
     let reacted = slice.messages.iter().find(|m| m.id == MsgId(201));
     let reactions = &reacted.expect("reacted message").reactions;
     assert_eq!(reactions.len(), 1);

@@ -38,6 +38,18 @@ pub enum AudioPlayerBarEvent {
     ShowItem(FullMsgId),
 }
 
+/// What the person chose for the sound. It is one choice for every chat, window and account
+/// (`Core::Settings::songVolume`, `voicePlaybackSpeed`, `audioPlaybackSpeed`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoundChoice {
+    /// `0.0..=1.0`.
+    pub volume: f64,
+    /// The speed of voice and round video messages.
+    pub voice_speed: f64,
+    /// The speed of music.
+    pub audio_speed: f64,
+}
+
 /// Top audio player bar widget (`Media::Player::Widget`) wrapping [`PlayerInstance`].
 pub struct AudioPlayerBar {
     mixer: Arc<Mutex<MixerCore>>,
@@ -318,8 +330,22 @@ impl AudioPlayerBar {
 
     /// Returns `true` when the audio player bar should be displayed.
     #[must_use]
-    pub const fn is_visible(&self) -> bool {
-        self.visible
+    pub fn is_visible(&self) -> bool {
+        self.visible && !self.player.is_taken_over()
+    }
+
+    /// Follows what happened without this bar: a track that ended, or one that another chat, window
+    /// or account started, which leaves nothing to show here (`Media::Player::Instance` is one).
+    pub fn settle(&mut self) {
+        if !self.visible {
+            return;
+        }
+        if self.has_hardware_output {
+            self.sync_active_type();
+        }
+        if self.player.is_taken_over() {
+            self.close();
+        }
     }
 
     /// Returns the currently displayed audio slot (`Voice` or `Song`).
@@ -360,6 +386,31 @@ impl AudioPlayerBar {
         self.volume = clamped;
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.set_song_volume(clamped);
+        }
+    }
+
+    /// The volume and the speeds that are chosen here.
+    #[must_use]
+    pub const fn sound(&self) -> SoundChoice {
+        let (voice_speed, audio_speed) = self.player.speeds();
+        SoundChoice {
+            volume: self.volume,
+            voice_speed,
+            audio_speed,
+        }
+    }
+
+    /// Takes the volume and the speeds chosen in another window or stored in the settings.
+    pub fn set_sound(&mut self, sound: SoundChoice) {
+        let now = self.sound();
+        if now.volume != sound.volume {
+            self.set_volume(sound.volume);
+        }
+        if now.voice_speed != sound.voice_speed {
+            self.player.set_voice_speed(sound.voice_speed);
+        }
+        if now.audio_speed != sound.audio_speed {
+            self.player.set_audio_speed(sound.audio_speed);
         }
     }
 
@@ -414,14 +465,33 @@ impl AudioPlayerBar {
             }
         }
         self.player.stop_and_close();
+        self.close();
+        true
+    }
+
+    fn close(&mut self) {
+        self.voice_is_active = false;
+        self.volume_popup_open = false;
+        self.speed_popup_open = false;
         self.visible = false;
+        self.hide_from_system();
+    }
+
+    /// Whether the system shows the name of what plays (tests).
+    #[must_use]
+    pub fn is_shown_by_system(&self) -> bool {
+        self.smtc_tracker.is_shown()
+    }
+
+    /// Takes the name, the picture and the buttons of what plays away from the system, until the bar
+    /// is drawn again (`SystemMediaControlsManager::clearAudioTrack`).
+    pub fn hide_from_system(&mut self) {
         let diff = self
             .smtc_tracker
             .compute_diff(SmtcControlsState::disabled(), None);
         if let Some(smtc) = &self.smtc {
             smtc.apply_diff(diff, None);
         }
-        true
     }
 
     /// Advances the software mixer by `delta_ms` when running without hardware audio output.
@@ -448,6 +518,9 @@ impl AudioPlayerBar {
     }
 
     fn sync_active_type(&mut self) {
+        if self.has_hardware_output {
+            let _ = self.player.follow_mixer();
+        }
         for ev in self.player.take_events() {
             if matches!(
                 ev,
