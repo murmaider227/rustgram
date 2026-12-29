@@ -52,6 +52,8 @@ pub struct PendingAccountChatOpen {
     pub peer_id: PeerId,
     /// Forum topic root message ID (`MsgId(0)` for standard chat).
     pub topic_root_id: MsgId,
+    /// Whose direct messages to a channel are opened.
+    pub person: Option<PeerId>,
     /// Target message ID to scroll/highlight.
     pub msg_id: MsgId,
     /// Optional draft text to prefill into the composer.
@@ -208,12 +210,14 @@ impl NotifyBackend for MultiAccountNotifyBackend {
                 return;
             };
             let slot_index = slot.slot_index;
+            let person = slot.session.direct_person_of(peer_id, msg_id);
             let msg_id = slot.session.notification_opens_at(peer_id, msg_id);
             guard.pending_opens.push_back(PendingAccountChatOpen {
                 slot_index,
                 session_id,
                 peer_id,
                 topic_root_id,
+                person,
                 msg_id,
                 draft,
             });
@@ -1269,6 +1273,7 @@ impl MultiAccountWorkspaceHost {
         let mut active_palette = crate::stand_in::theme::Palette::day();
         let mut active_passcode_locked = false;
         let mut read_chats = (None, Vec::new());
+        let mut read_direct = None;
         let mut active_session_id = 1u64;
 
         let mut updated_badge_prefs: Option<(bool, bool)> = None;
@@ -1298,6 +1303,7 @@ impl MultiAccountWorkspaceHost {
                 controller.chat_read_now(),
                 controller.chats_read_in_windows(),
             );
+            read_direct = controller.direct_read_now();
             active_session_id = entry.session_id;
 
             if let Some(prefs) = entry.workspace.controller_mut().notification_badge_prefs() {
@@ -1340,6 +1346,7 @@ impl MultiAccountWorkspaceHost {
         if let Some(notify_tray) = self.notify_tray.as_mut() {
             notify_tray.set_active_session_id(active_session_id);
             notify_tray.set_read_chats(read_chats.0, read_chats.1);
+            notify_tray.set_read_direct(read_direct);
             notify_tray.update_and_render(ctx, &active_palette, active_passcode_locked);
             if let Some(slot) = notify_tray
                 .take_account_switch_requests()
@@ -1373,16 +1380,17 @@ impl MultiAccountWorkspaceHost {
                     }
                 }
                 if let Some(entry) = self.accounts.get_mut(&open.slot_index) {
-                    entry
-                        .workspace
-                        .controller_mut()
-                        .open_chat_from_notification(
-                            open.peer_id,
-                            open.topic_root_id,
-                            open.msg_id,
-                            open.draft,
-                            Some(ctx),
-                        );
+                    let controller = entry.workspace.controller_mut();
+                    controller.open_chat_from_notification(
+                        open.peer_id,
+                        open.topic_root_id,
+                        open.msg_id,
+                        open.draft,
+                        Some(ctx),
+                    );
+                    if let Some(person) = open.person {
+                        controller.open_direct_messages_of(open.peer_id, person);
+                    }
                 }
             }
         }
@@ -1501,6 +1509,7 @@ impl MultiAccountWorkspaceHost {
             .unwrap_or_else(crate::stand_in::theme::Palette::day);
         if let Some(notify_tray) = self.notify_tray.as_mut() {
             notify_tray.set_read_chats(None, Vec::new());
+            notify_tray.set_read_direct(None);
             notify_tray.update_and_render(ctx, &active_palette, false);
             if let Some(slot) = notify_tray
                 .take_account_switch_requests()
@@ -1521,16 +1530,17 @@ impl MultiAccountWorkspaceHost {
             if self.accounts.contains_key(&open.slot_index) {
                 switch_target = Some(open.slot_index);
                 if let Some(entry) = self.accounts.get_mut(&open.slot_index) {
-                    entry
-                        .workspace
-                        .controller_mut()
-                        .open_chat_from_notification(
-                            open.peer_id,
-                            open.topic_root_id,
-                            open.msg_id,
-                            open.draft,
-                            Some(ctx),
-                        );
+                    let controller = entry.workspace.controller_mut();
+                    controller.open_chat_from_notification(
+                        open.peer_id,
+                        open.topic_root_id,
+                        open.msg_id,
+                        open.draft,
+                        Some(ctx),
+                    );
+                    if let Some(person) = open.person {
+                        controller.open_direct_messages_of(open.peer_id, person);
+                    }
                 }
             }
         }

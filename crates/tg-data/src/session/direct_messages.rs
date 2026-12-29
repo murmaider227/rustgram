@@ -19,6 +19,15 @@ impl Session {
             .is_some_and(Channel::can_access_monoforum)
     }
 
+    /// Whose direct message `message` is, when this account runs the channel it was sent to
+    /// (`HistoryItem::sublistPeerId` for `amMonoforumAdmin`).
+    #[must_use]
+    pub fn direct_person(&self, message: &Message) -> Option<PeerId> {
+        let person = message.saved_peer_id?;
+        self.manages_direct_messages(message.peer_id)
+            .then_some(person)
+    }
+
     /// Who wrote to the channel of `peer_id`, when this account runs it.
     pub(super) fn direct_messages(&self, peer_id: PeerId) -> Option<&SavedMessagesState> {
         let people = self.monoforums.get(&peer_id.to_channel()?)?;
@@ -100,6 +109,11 @@ impl Session {
         sublist.unread_mark = false;
         let is_known = sublist.unread_count == Some(0) || left.is_some() || !is_new;
         let peer_id = PeerId::from_channel(channel);
+        self.changes.send(ChangeEvent::DirectRead {
+            peer_id,
+            person,
+            till,
+        });
         if !is_known {
             self.request_direct(peer_id, person);
         }

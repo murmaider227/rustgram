@@ -180,6 +180,46 @@ pub enum AnyStatistics {
     Story(Box<StoryStatistics>),
 }
 
+impl AnyStatistics {
+    /// Every chart of the page.
+    pub fn graphs_mut(&mut self) -> Vec<&mut StatisticalGraph> {
+        match self {
+            Self::Channel(s) => vec![
+                &mut s.member_count_graph,
+                &mut s.join_graph,
+                &mut s.mute_graph,
+                &mut s.view_count_by_hour_graph,
+                &mut s.view_count_by_source_graph,
+                &mut s.join_by_source_graph,
+                &mut s.language_graph,
+                &mut s.message_interaction_graph,
+                &mut s.instant_view_interaction_graph,
+                &mut s.reactions_by_emotion_graph,
+                &mut s.story_interactions_graph,
+                &mut s.story_reactions_by_emotion_graph,
+            ],
+            Self::Supergroup(s) => vec![
+                &mut s.member_count_graph,
+                &mut s.join_graph,
+                &mut s.join_by_source_graph,
+                &mut s.language_graph,
+                &mut s.message_content_graph,
+                &mut s.action_graph,
+                &mut s.day_graph,
+                &mut s.week_graph,
+            ],
+            Self::Message(s) => vec![
+                &mut s.message_interaction_graph,
+                &mut s.reactions_by_emotion_graph,
+            ],
+            Self::Story(s) => vec![
+                &mut s.message_interaction_graph,
+                &mut s.reactions_by_emotion_graph,
+            ],
+        }
+    }
+}
+
 /// Converts a 0-based column index into an Excel column reference (`0 -> "A"`, `26 -> "AA"`).
 #[must_use]
 pub fn column_name(index: usize) -> String {

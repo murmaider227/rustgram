@@ -118,6 +118,8 @@ pub struct WindowFocusState {
     pub active_peer_id: Option<PeerId>,
     /// Currently open forum topic root ID (`MsgId(0)` for regular chat view).
     pub active_topic_root_id: MsgId,
+    /// The direct messages of one person to a channel that are open instead: the chat, the person.
+    pub active_direct: Option<(PeerId, PeerId)>,
     /// The same for the chats, with their topics, in windows of their own.
     pub read_in_windows: Vec<(PeerId, MsgId)>,
     /// Native Win32 `HWND` for `FlashWindowEx` (if available).
@@ -149,6 +151,22 @@ impl WindowFocusState {
             online_cloud_timeout_ms: DEFAULT_ONLINE_CLOUD_TIMEOUT_MS,
             ..Self::default()
         }
+    }
+
+    /// Whether a new message is seen at once ([`Self::is_viewing_chat`]). The people who write to a
+    /// channel are told apart.
+    #[must_use]
+    pub fn is_viewing(&self, message: &IncomingMessageNotification) -> bool {
+        if message.monoforum_peer_id.is_zero() {
+            let topic = message.topic_root_id;
+            return self.is_viewing_chat(message.session_id, message.peer_id, topic);
+        }
+        self.window_focused
+            && !self.window_minimized
+            && !self.passcode_locked
+            && !self.screen_locked
+            && self.active_session_id == message.session_id
+            && self.active_direct == Some((message.peer_id, message.monoforum_peer_id))
     }
 
     /// Returns `true` if a new message of `(session_id, peer_id, topic_root_id)` is seen at once,
@@ -930,9 +948,7 @@ impl NotificationSystem {
         );
 
         // A message that is seen at once is read and tells nothing (`History::newItemAdded`).
-        if is_message_like
-            && focus.is_viewing_chat(notif.session_id, notif.peer_id, notif.topic_root_id)
-        {
+        if is_message_like && focus.is_viewing(notif) {
             return SkipDecision::Skip(SkipReason::ActiveChatFocused);
         }
 
@@ -1247,6 +1263,15 @@ impl NotificationSystem {
                         read_till_id,
                         now_ms,
                     );
+                }
+                IncomingNotifyEvent::DirectRead {
+                    session_id,
+                    peer_id,
+                    person,
+                    read_till_id,
+                } => {
+                    let thread = (peer_id, person);
+                    self.clear_read_from_direct(session_id, thread, read_till_id, now_ms);
                 }
                 IncomingNotifyEvent::MessageDeleted {
                     session_id,
@@ -1612,35 +1637,52 @@ impl NotificationSystem {
             self.clear_from_topic(session_id, peer_id, topic_root_id, now_ms);
             return;
         }
-        for (thread, queue) in &mut self.pending_by_thread {
-            if thread.session_id == session_id
+        let is_topic = |thread: &ThreadKey| {
+            thread.session_id == session_id
                 && thread.peer_id == peer_id.0
                 && thread.topic_root_id == topic_root_id.0
-            {
+        };
+        self.clear_read_in(is_topic, read_till_id, now_ms);
+    }
+
+    /// The direct messages of `person` to the channel of `peer_id` were read
+    /// (`System::clearReadFromSublist`).
+    pub fn clear_read_from_direct(
+        &mut self,
+        session_id: u64,
+        (peer_id, person): (PeerId, PeerId),
+        read_till_id: MsgId,
+        now_ms: i64,
+    ) {
+        let is_person = |thread: &ThreadKey| {
+            thread.session_id == session_id
+                && thread.peer_id == peer_id.0
+                && thread.monoforum_peer_id == person.0
+        };
+        self.clear_read_in(is_person, read_till_id, now_ms);
+    }
+
+    /// Forgets the incoming messages up to `read_till_id` in the threads that `matches`.
+    fn clear_read_in(
+        &mut self,
+        matches: impl Fn(&ThreadKey) -> bool,
+        read_till_id: MsgId,
+        now_ms: i64,
+    ) {
+        for (thread, queue) in &mut self.pending_by_thread {
+            if matches(thread) {
                 queue.retain(|p| p.item.outgoing || p.item.msg_id > read_till_id);
             }
         }
         self.pending_by_thread.retain(|_, q| !q.is_empty());
-        self.forget_alerts(|thread, id| {
-            thread.session_id == session_id
-                && thread.peer_id == peer_id.0
-                && thread.topic_root_id == topic_root_id.0
-                && id <= read_till_id
-        });
+        self.forget_alerts(|thread, id| matches(thread) && id <= read_till_id);
         self.forget_waiting(|n| {
-            n.session_id == session_id
-                && n.peer_id == peer_id
-                && n.topic_root_id == topic_root_id
-                && !n.outgoing
-                && n.msg_id <= read_till_id
+            matches(&ThreadKey::from_notification(n)) && !n.outgoing && n.msg_id <= read_till_id
         });
 
         let mut to_hide = Vec::new();
         for (thread, shown) in &mut self.shown_incoming {
-            if thread.session_id == session_id
-                && thread.peer_id == peer_id.0
-                && thread.topic_root_id == topic_root_id.0
-            {
+            if matches(thread) {
                 let expired: Vec<i32> = shown
                     .iter()
                     .copied()
@@ -1804,7 +1846,10 @@ impl NotificationSystem {
     /// What was told of the chat or topic that is opened now (`Manager::openNotificationMessage`).
     fn clear_opened(&mut self, context: ContextId, now_ms: i64) {
         let (session_id, peer) = (context.session_id, PeerId(context.peer_id));
-        if context.topic_root_id == 0 {
+        if context.monoforum_peer_id != 0 {
+            let thread = (peer, PeerId(context.monoforum_peer_id));
+            self.clear_read_from_direct(session_id, thread, MsgId(i32::MAX), now_ms);
+        } else if context.topic_root_id == 0 {
             self.clear_from_history(session_id, peer, now_ms);
         } else {
             self.clear_from_topic(session_id, peer, MsgId(context.topic_root_id), now_ms);
@@ -1813,7 +1858,10 @@ impl NotificationSystem {
 
     fn clear_marked_read(&mut self, context: ContextId, till: MsgId, now_ms: i64) {
         let (session_id, peer) = (context.session_id, PeerId(context.peer_id));
-        if context.topic_root_id == 0 {
+        if context.monoforum_peer_id != 0 {
+            let thread = (peer, PeerId(context.monoforum_peer_id));
+            self.clear_read_from_direct(session_id, thread, till, now_ms);
+        } else if context.topic_root_id == 0 {
             self.clear_read_from_history(session_id, peer, till, now_ms);
         } else {
             let topic = MsgId(context.topic_root_id);

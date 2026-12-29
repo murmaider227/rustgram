@@ -633,6 +633,8 @@ pub struct CreditsHistoryEntry {
     pub posts_search: bool,
     /// Star gift upgrade payment.
     pub gift_upgraded: bool,
+    /// The upgrade of a gift of somebody else was paid.
+    pub gift_prepaid_upgrade: bool,
     /// Star gift resale payment.
     pub gift_resale: bool,
     /// Star gift purchase offer.
@@ -1082,6 +1084,7 @@ pub fn stars_transaction_from_tl(
         stargift: t.stargift.is_some(),
         posts_search: t.posts_search,
         gift_upgraded: t.stargift_upgrade,
+        gift_prepaid_upgrade: t.stargift_prepaid_upgrade,
         gift_resale: t.stargift_resale,
         gift_offer: t.offer,
         reaction: t.reaction,

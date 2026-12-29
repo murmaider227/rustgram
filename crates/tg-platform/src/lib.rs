@@ -41,6 +41,7 @@ pub mod notifications;
 pub mod ocr;
 pub mod pointer;
 pub mod registration;
+pub mod screen_lock;
 pub mod screenshot_protection;
 pub mod session_end;
 pub mod single_instance;

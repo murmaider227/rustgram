@@ -12,7 +12,8 @@ use tg_app_core::business::model::{BusinessLocation, WorkingHours};
 use tg_app_core::history::backend::{ListState, SavedReactionTagItem, ServerList};
 use tg_app_core::info::backend::{STILL_LOADING, SharedMediaThumb};
 use tg_app_core::info::own_profile::{
-    CoverColors, CoverLook, OwnHours, OwnProfile, SavedChatRow, SavedChats, SavedTag,
+    CoverColors, CoverLook, OwnHours, OwnProfile, Rating, RatingDetails, SavedChatRow, SavedChats,
+    SavedTag, WornColors,
 };
 use tg_app_core::settings::backend::SettingsBackend;
 use tg_app_core::stand_in::types::PeerId;
@@ -35,6 +36,8 @@ const FULL: &str = "own profile";
 struct OwnFull {
     hours: Option<OwnHours>,
     location: Option<BusinessLocation>,
+    /// What the rating will be, and when.
+    pending: Option<(Rating, i32)>,
 }
 
 /// The stories that can be seen now, the oldest first, and which of them were not seen.
@@ -58,7 +61,9 @@ fn load_full(live: &LiveSession) -> Result<OwnFull, String> {
     let hours = full.business_work_hours.as_ref();
     let hours: Option<WorkingHours> = hours.map(crate::business::working_hours_from_tl);
     let location = full.business_location.as_ref();
+    let pending = full.stars_my_pending_rating.as_ref().map(rating_from_tl);
     Ok(OwnFull {
+        pending: pending.zip(full.stars_my_pending_rating_date),
         hours: hours.filter(WorkingHours::is_enabled).map(|hours| {
             // Without the zones the hours count as if the business was where the reader is.
             let zones = crate::business::known_timezones(live);
@@ -70,6 +75,17 @@ fn load_full(live: &LiveSession) -> Result<OwnFull, String> {
         }),
         location: location.map(crate::business::business_location_from_tl),
     })
+}
+
+fn rating_from_tl(rating: &tl_enums::StarsRating) -> Rating {
+    let tl_enums::StarsRating::StarsRating(rating) = rating;
+    let number = |stars: i64| i32::try_from(stars).unwrap_or(i32::MAX);
+    Rating {
+        level: rating.level,
+        stars: number(rating.stars),
+        this_level_stars: number(rating.current_level_stars),
+        next_level_stars: number(rating.next_level_stars.unwrap_or(0)),
+    }
 }
 
 /// `Data::Stories::requestPeerStories` for the own account.
@@ -136,11 +152,32 @@ impl LiveSession {
             let photo = common.userpic_photo_id;
             let has_photo = photo != UNKNOWN_PHOTO_ID && photo.0 != 0;
             let rating = user.stars_rating;
-            let pattern = common.profile_background_emoji_id.0;
+            // An expired status is none, though the session still has it.
+            let status = crate::peer_emoji_status::current_status(peer, now);
+            let worn = status.and_then(|status| status.colors);
+            let pattern = worn
+                .map(|worn| worn.pattern_id.0)
+                .filter(|id| *id != 0)
+                .unwrap_or(common.profile_background_emoji_id.0);
+            let rated = rating.level != 0 || rating.this_level_stars != 0;
             let look = CoverLook {
                 pattern_emoji_id: (pattern != 0).then_some(pattern),
-                rating_level: (rating.level != 0 || rating.this_level_stars != 0)
-                    .then_some(rating.level),
+                rating_level: rated.then_some(rating.level),
+                rating: rated.then_some(RatingDetails {
+                    now: Rating {
+                        level: rating.level,
+                        stars: rating.stars,
+                        this_level_stars: rating.this_level_stars,
+                        next_level_stars: rating.next_level_stars,
+                    },
+                    pending: None,
+                }),
+                worn: worn.map(|worn| WornColors {
+                    center: worn.center,
+                    edge: worn.edge,
+                    pattern: worn.pattern,
+                    text: worn.text,
+                }),
                 video_photo_id: (has_photo && common.userpic_has_video).then_some(photo.0 as i64),
                 ..CoverLook::default()
             };
@@ -165,6 +202,9 @@ impl LiveSession {
         }
         let state = state_of(&full);
         let full = full.unwrap_or_default();
+        if let Some(rating) = &mut look.rating {
+            rating.pending = full.pending;
+        }
         Some(OwnProfile {
             profile,
             look,
@@ -270,7 +310,15 @@ pub(crate) fn tell_story_change(state: &LiveBridgeState, update: &tl_enums::Upda
         tl_enums::Update::ReadStories(update) => &update.peer,
         _ => return,
     };
-    let peer = from_data_peer(tg_api::convert::peer_id_from_tl(peer)).0;
+    tell_story_lists(
+        state,
+        from_data_peer(tg_api::convert::peer_id_from_tl(peer)),
+    );
+}
+
+/// The lists of stories of `peer` changed.
+pub(crate) fn tell_story_lists(state: &LiveBridgeState, peer: PeerId) {
+    let peer = peer.0;
     state.mark_shown_old(format!("stories {peer} "));
     state.mark_shown_old(format!("stories active {peer}"));
     state.mark_shown_old(format!("stories archive {peer} "));

@@ -387,3 +387,60 @@ fn for_nobody() -> StoryPrivacyInput {
         ..StoryPrivacyInput::default()
     }
 }
+
+/// What was typed in an edit and not saved is there after a restart, with the new picture.
+#[test]
+fn a_kept_edit_of_a_story_is_there_after_a_restart() {
+    let dir = tempfile::tempdir().expect("dir");
+    let start = || {
+        let mut backend = MockStoriesBackend::new(1_760_000_000);
+        let mut store = StoriesStore::new(backend.self_peer_id());
+        backend.bootstrap_store(&mut store, 1_760_000_000);
+        let mut host = AppStoriesHost::with_backend(store, Box::new(backend));
+        host.keep_drafts_in(dir.path());
+        host
+    };
+    let story = FullStoryId::new(mock_peers::SELF, 101);
+    let draw = |run: &mut AppStoriesHost| {
+        let palette = Palette::day();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            run.update_and_render(ui.ctx(), &palette);
+        });
+        output.textures_delta.clear();
+    };
+    let photo = StoryUploadMedia::Photo {
+        bytes: b"another photo".to_vec(),
+        file_name: "b.jpg".to_owned(),
+    };
+    let mut run = start();
+    assert!(run.open_composer_for_edit(story));
+    draw(&mut run);
+    let composer = run.composer_mut().expect("composer");
+    "At the sea".clone_into(&mut composer.caption_text);
+    composer.media = Some(photo.clone());
+    // The program ends with the box open.
+    run.on_exit();
+    assert_eq!(files(dir.path()).len(), 2);
+
+    let mut run = start();
+    assert!(run.open_composer_for_edit(story));
+    draw(&mut run);
+    let composer = run.composer().expect("composer");
+    assert_eq!(composer.caption_text, "At the sea");
+    assert_eq!(composer.media, Some(photo));
+    let edit = composer.build_edit_request().expect("edit");
+    let mut composer = run.composer.take().expect("composer");
+    assert!(!run.handle_composer_outcome(
+        SendStoryOutcome::SubmitEdit(edit),
+        &mut composer,
+        1_760_000_000,
+        0,
+    ));
+    run.keep_edit(&composer);
+    assert!(files(dir.path()).is_empty(), "it is saved: nothing stays");
+
+    let mut run = start();
+    assert!(run.open_composer_for_edit(story));
+    assert_ne!(run.composer().expect("composer").caption_text, "At the sea");
+}

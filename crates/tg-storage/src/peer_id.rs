@@ -202,6 +202,13 @@ impl DraftKey {
         Self(Self::CLOUD_DRAFT_SHIFT + SERVER_MAX_MSG_ID - 2)
     }
 
+    /// As whom Stars are to be seen, where the server has not taken it yet, in the file of the own
+    /// account. A key like [`Self::forward_bar`].
+    #[must_use]
+    pub const fn paid_names() -> Self {
+        Self(Self::CLOUD_DRAFT_SHIFT + SERVER_MAX_MSG_ID - 3)
+    }
+
     /// Scheduled messages draft key.
     #[must_use]
     pub const fn scheduled() -> Self {

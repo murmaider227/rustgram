@@ -13,6 +13,7 @@
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
+use tg_app_core::button_text::paint_button_label;
 use tg_calls::{CallState, CallType, RemoteAudioState, RemoteBatteryState, VideoState};
 use tg_lang::tr;
 use tg_ui::fonts::ensure_tdesktop_fonts;
@@ -1104,13 +1105,11 @@ fn paint_call_circle_button(
     painter.circle_filled(center, r, fill);
     paint_icon(painter, center);
 
-    painter.text(
-        Pos2::new(center.x, center.y + r + 14.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        palette.call_name_fg,
-    );
+    // Up to the words of the next button.
+    let at = Pos2::new(center.x, center.y + r + 14.0);
+    let words = Rect::from_center_size(at, Vec2::new(CALL_BUTTON_WIDTH + 12.0, 14.0));
+    let font = FontId::proportional(11.0);
+    paint_button_label(painter, words, label, font, palette.call_name_fg);
     resp.clicked()
 }
 

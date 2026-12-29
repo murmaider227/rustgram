@@ -214,6 +214,10 @@ pub struct GiftBoxFacts {
     pub no_limited: bool,
     /// The recipient takes no unique gifts.
     pub no_unique: bool,
+    /// Subscriptions that can be given to the recipient, the shortest first (`GiftsPremium`).
+    pub premium: Vec<PremiumGift>,
+    /// The Stars of the account.
+    pub balance: Option<CreditsAmount>,
     /// The first name of the account.
     pub own_name: String,
     /// The account has Premium.
@@ -233,12 +237,46 @@ impl Default for GiftBoxFacts {
             no_unlimited: false,
             no_limited: false,
             no_unique: false,
+            premium: Vec::new(),
+            balance: None,
             own_name: String::new(),
             am_premium: false,
             my_unique: Vec::new(),
             text_limit: 255,
         }
     }
+}
+
+/// A subscription for somebody else (`GiftTypePremium`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PremiumGift {
+    /// For so many months.
+    pub months: i32,
+    /// Its price in the smallest unit of `currency`.
+    pub cost: i64,
+    /// The currency of `cost`.
+    pub currency: String,
+    /// What it costs in Stars, where it can be paid so.
+    pub stars: Option<i64>,
+    /// So many percent are saved against the shortest one; zero shows none.
+    pub discount: i32,
+    /// The box with the gift; zero while it is not known.
+    pub sticker_document_id: u64,
+    /// `storeProduct` and `storeQuantity`, which the invoice gives back to the server.
+    pub store: (String, i32),
+}
+
+/// A subscription to be paid for somebody else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PremiumGiftOrder {
+    /// Who gets it.
+    pub recipient: PeerId,
+    /// What was chosen, with the price the button said.
+    pub gift: PremiumGift,
+    /// The text sent with it.
+    pub message: String,
+    /// Its formatting and custom emoji.
+    pub entities: Vec<tg_text::EntityInText>,
 }
 
 /// Bundle for the Star Gifts screen (`boxes/star_gift_box.cpp`).
@@ -528,6 +566,17 @@ pub trait PaymentsBackend: Send {
     /// Sends a Star Gift (`payments.getPaymentForm` + `payments.sendStarsForm` when live), for the
     /// price in `order` only.
     fn send_star_gift(&mut self, order: &GiftOrder) -> Result<String, String>;
+
+    /// Pays for a subscription with Stars, for the price in `order` only.
+    fn send_premium_gift(&mut self, _order: &PremiumGiftOrder) -> Result<(), String> {
+        Err("Premium cannot be given here.".to_owned())
+    }
+
+    /// The invoice for a subscription that is paid with money: [`Self::load_checkout_form`] opens
+    /// it, and nothing is paid before the form is confirmed.
+    fn premium_gift_invoice(&mut self, _order: &PremiumGiftOrder) -> Result<String, String> {
+        Err("Premium cannot be given here.".to_owned())
+    }
 
     /// Applies an upgrade / convert / transfer / pin / visibility action on a received Star Gift.
     fn apply_received_gift_action(

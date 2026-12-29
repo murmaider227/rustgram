@@ -1316,6 +1316,20 @@ fn a_bid_is_raised_only_from_the_bid_the_button_counted_from() {
     assert!(sent(1).update_bid && sent(1).peer.is_some() && sent(1).hide_name);
 }
 
+fn cat_for(
+    recipient: PeerId,
+    price: i64,
+) -> tg_app_core::payments::marketplace_backend::UniqueGiftOrder {
+    tg_app_core::payments::marketplace_backend::UniqueGiftOrder {
+        slug: "Cat-1".to_owned(),
+        recipient,
+        price: CreditsAmount::stars(price),
+        message: "For you".to_owned(),
+        entities: Vec::new(),
+        hide_name: true,
+    }
+}
+
 #[test]
 fn a_gift_on_sale_goes_to_the_chosen_person_for_the_price_of_the_button() {
     let _background = as_background();
@@ -1324,18 +1338,18 @@ fn a_gift_on_sale_goes_to_the_chosen_person_for_the_price_of_the_button() {
     server.answers::<SendForm>(&paid());
     let mut live = session(&server);
     let told = live
-        .buy_unique_gift("Cat-1", friend(), CreditsAmount::stars(800))
+        .buy_unique_gift(&cat_for(friend(), 800))
         .expect_err("it costs more now");
     assert!(told.contains("Nothing was paid"), "{told}");
     // Nobody could tell later whether the gift of its own owner was paid.
     server.answers::<GetUnique>(&owned_by(FRIEND));
     let told = live
-        .buy_unique_gift("Cat-1", friend(), CreditsAmount::stars(900))
+        .buy_unique_gift(&cat_for(friend(), 900))
         .expect_err("it is theirs");
     assert!(told.contains("Nothing was paid"), "{told}");
     assert_eq!(server.times::<SendForm>(), 0);
     server.answers::<GetUnique>(&owned_by(SHOP));
-    live.buy_unique_gift("Cat-1", friend(), CreditsAmount::stars(900))
+    live.buy_unique_gift(&cat_for(friend(), 900))
         .expect("bought");
     let sent = SendForm::from_bytes(&server.requests::<SendForm>()[0]).expect("a request");
     let tl_enums::InputInvoice::StarGiftResale(invoice) = sent.invoice else {
@@ -1345,8 +1359,13 @@ fn a_gift_on_sale_goes_to_the_chosen_person_for_the_price_of_the_button() {
         invoice.to_id,
         tl_enums::InputPeer::User(to) if to.user_id == FRIEND as i64
     ));
+    assert!(!invoice.show_name, "the name was to be hidden");
+    let Some(tl_enums::TextWithEntities::TextWithEntities(text)) = invoice.message else {
+        panic!("a text");
+    };
+    assert_eq!(text.text, "For you");
     let nobody = PeerId::from_user(99);
-    let told = live.buy_unique_gift("Cat-1", nobody, CreditsAmount::stars(900));
+    let told = live.buy_unique_gift(&cat_for(nobody, 900));
     assert!(told.is_err(), "nobody is guessed");
     assert_eq!(server.times::<SendForm>(), 1);
 }
@@ -1382,4 +1401,137 @@ fn the_text_of_a_gift_keeps_its_formatting() {
             tl_enums::MessageEntity::CustomEmoji(_)
         ]
     ));
+}
+
+type Options = tl_fns::payments::GetPremiumGiftCodeOptions;
+
+fn premium_options() -> Vec<tl_enums::PremiumGiftCodeOption> {
+    let option = |users, months, currency: &str, amount| {
+        tl_enums::PremiumGiftCodeOption::PremiumGiftCodeOption(tl_types::PremiumGiftCodeOption {
+            users,
+            months,
+            store_product: None,
+            store_quantity: Some(1),
+            currency: currency.to_owned(),
+            amount,
+        })
+    };
+    vec![
+        option(1, 12, "USD", 3_600),
+        option(1, 3, "USD", 1_200),
+        option(1, 3, "XTR", 1_000),
+        option(10, 3, "USD", 12_000),
+    ]
+}
+
+/// A friend who does not take gifts of Premium when `refuses_premium`.
+fn full_friend(refuses_premium: bool) -> tl_enums::users::UserFull {
+    let mut full = crate::tests_profile_info_extras::make_user_full_with_personal_channel(
+        FRIEND as i64,
+        1,
+        "",
+        "",
+        0,
+    );
+    let tl_enums::users::UserFull::UserFull(answer) = &mut full;
+    (answer.users, answer.chats) = (Vec::new(), Vec::new());
+    let tl_enums::UserFull::UserFull(info) = &mut answer.full_user;
+    info.disallowed_gifts = Some(tl_enums::DisallowedGiftsSettings::DisallowedGiftsSettings(
+        tl_types::DisallowedGiftsSettings {
+            disallow_unlimited_stargifts: false,
+            disallow_limited_stargifts: false,
+            disallow_unique_stargifts: false,
+            disallow_premium_gifts: refuses_premium,
+            disallow_stargifts_from_channels: false,
+        },
+    ));
+    full
+}
+
+#[test]
+fn the_gift_box_has_the_subscriptions_the_person_takes() {
+    let _background = as_background();
+    let server = Server::default();
+    server.answers::<Options>(&premium_options());
+    let live = session(&server);
+    type Full = tl_fns::users::GetFullUser;
+    server.answers::<Full>(&full_friend(true));
+    let (.., facts) = live.load_gift_facts(friend()).expect("facts");
+    assert!(facts.premium.is_empty(), "they do not take them");
+    server.answers::<Full>(&full_friend(false));
+    let (.., facts) = live.load_gift_facts(friend()).expect("facts");
+    let list = facts.premium.iter();
+    let list: Vec<_> = list
+        .map(|gift| (gift.months, gift.cost, gift.stars, gift.discount))
+        .collect();
+    // A quarter is saved by the month.
+    assert_eq!(list, [(3, 1_200, Some(1_000), 0), (12, 3_600, None, 25)]);
+}
+
+#[test]
+fn a_subscription_for_somebody_is_paid_once_for_the_price_of_the_button() {
+    use tg_app_core::payments::backend::{PremiumGift, PremiumGiftOrder};
+    let _background = as_background();
+    let server = Server::default();
+    server.answers::<Spent>(&spent(&["old"]));
+    server.answers::<GetForm>(&form(1_100));
+    server.answers::<SendForm>(&paid());
+    let mut live = session(&server);
+    let mut order = PremiumGiftOrder {
+        recipient: friend(),
+        gift: PremiumGift {
+            months: 3,
+            cost: 1_200,
+            currency: "USD".to_owned(),
+            stars: Some(1_000),
+            discount: 0,
+            sticker_document_id: 0,
+            store: (String::new(), 1),
+        },
+        message: "For you".to_owned(),
+        entities: Vec::new(),
+    };
+    let told = live.send_premium_gift(&order).expect_err("another price");
+    assert!(told.contains("Nothing was paid"), "{told}");
+    assert_eq!(server.times::<SendForm>(), 0);
+
+    server.answers::<GetForm>(&form(1_000));
+    server.is_silent_to::<SendForm>();
+    let told = live.send_premium_gift(&order).expect_err("no answer");
+    assert_eq!(told, payment_unknown_text());
+    // The next click finds it in the transactions and pays nothing.
+    let tl_enums::payments::StarsStatus::StarsStatus(mut status) = spent(&["new", "old"]);
+    let entry = status.history.as_mut().and_then(|list| list.first_mut());
+    let tl_enums::StarsTransaction::StarsTransaction(entry) = entry.expect("an entry");
+    (entry.gift, entry.stargift, entry.premium_gift_months) = (false, None, Some(3));
+    entry.amount = tl_enums::StarsAmount::StarsAmount(tl_types::StarsAmount {
+        amount: -1_000,
+        nanos: 0,
+    });
+    server.answers::<Spent>(&tl_enums::payments::StarsStatus::StarsStatus(status));
+    live.send_premium_gift(&order).expect("it was paid");
+    assert_eq!(server.times::<SendForm>(), 1);
+    let sent = SendForm::from_bytes(&server.requests::<SendForm>()[0]).expect("a request");
+    let tl_enums::InputInvoice::PremiumGiftStars(invoice) = sent.invoice else {
+        panic!("Premium for Stars");
+    };
+    assert_eq!(invoice.months, 3);
+    assert!(matches!(
+        invoice.user_id,
+        tl_enums::InputUser::InputUser(to) if to.user_id == FRIEND as i64
+    ));
+
+    // With money: only the form is asked for.
+    order.gift.stars = None;
+    let before = server.times::<GetForm>();
+    let id = live.premium_gift_invoice(&order).expect("an invoice");
+    let _ = live.load_checkout_form(&id);
+    let asked = &server.requests::<GetForm>()[before..];
+    let asked = GetForm::from_bytes(&asked[0]).expect("a request");
+    let tl_enums::InputInvoice::PremiumGiftCode(invoice) = asked.invoice else {
+        panic!("Premium for money");
+    };
+    let tl_enums::PremiumGiftCodeOption::PremiumGiftCodeOption(option) = invoice.option;
+    assert_eq!((option.amount, option.currency.as_str()), (1_200, "USD"));
+    assert_eq!(server.times::<SendForm>(), 1, "nothing was paid by that");
 }

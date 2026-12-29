@@ -4,7 +4,7 @@
 
 use egui::epaint::PathStroke;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
-use tg_app_core::info::own_profile::{CoverColors, CoverLook};
+use tg_app_core::info::own_profile::CoverLook;
 use tg_ui::fonts::family_semibold;
 use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::Colors;
@@ -60,7 +60,9 @@ pub(super) struct CoverInk {
 impl CoverInk {
     pub(super) fn new(look: Option<&CoverLook>, colors: &dyn Colors) -> Self {
         let set = look.and_then(|look| look.colors(is_night(colors)));
-        let edge = set.map(|set| rgb(set.bg[0]));
+        let worn = look.and_then(|look| look.worn);
+        let edge = worn.map(|worn| rgb(worn.edge));
+        let edge = edge.or_else(|| set.map(|set| rgb(set.bg[0])));
         let (title, status) = (
             colors.color("windowBoldFg"),
             colors.color("windowSubTextFg"),
@@ -80,7 +82,7 @@ impl CoverInk {
         let is_light =
             0.299 * f32::from(back.r()) + 0.587 * f32::from(back.g()) + 0.114 * f32::from(back.b())
                 > 186.0;
-        Self {
+        let own = Self {
             edge,
             title: if title_is_hard { white } else { title },
             status: if title_is_hard || contrast(status, back) < MIN_CONTRAST {
@@ -89,15 +91,28 @@ impl CoverInk {
                 status
             },
             button: Some((button, if is_light { Color32::BLACK } else { white })),
+        };
+        match worn.map(|worn| rgb(worn.text)) {
+            Some(text) => Self {
+                title: text,
+                status: text,
+                ..own
+            },
+            None => own,
         }
     }
 }
 
 /// `TopBar::paintEvent`: one colour, or `CreateTopBgGradient` (the inner colour behind the photo).
-pub(super) fn paint_background(painter: &Painter, rect: Rect, set: &CoverColors) {
-    let edge = rgb(set.bg[0]);
+pub(super) fn paint_background(painter: &Painter, rect: Rect, look: &CoverLook, night: bool) {
+    let (edge, inner) = match (look.worn, look.colors(night)) {
+        (Some(worn), _) => (worn.edge, Some(worn.center)),
+        (None, Some(set)) => (set.bg[0], set.bg.get(1).copied()),
+        (None, None) => return,
+    };
+    let edge = rgb(edge);
     painter.rect_filled(rect, CornerRadius::ZERO, edge);
-    let Some(&inner) = set.bg.get(1) else {
+    let Some(inner) = inner else {
         return;
     };
     const SECTORS: u32 = 48;
@@ -161,24 +176,38 @@ fn pattern_alpha(photo: Rect, at: Pos2) -> f32 {
     (1.0 - far) * 0.5 * under
 }
 
+/// `CalculatePatternColors`.
+fn pattern_tint(look: &CoverLook, night: bool) -> Color32 {
+    if let Some(worn) = look.worn {
+        let (own, edge) = (rgb(worn.pattern), rgb(worn.edge));
+        let part = if night { 140.0 } else { 160.0 } / 255.0;
+        let dark = own.lerp_to_gamma(Color32::BLACK, part);
+        if contrast(dark, edge) > contrast(own, edge) {
+            dark
+        } else {
+            own
+        }
+    } else if look.colors(night).is_some() {
+        Color32::from_black_alpha(204)
+    } else {
+        let base = if night { 128 } else { 77 };
+        Color32::from_rgba_unmultiplied(base, base, base, 153)
+    }
+}
+
 /// `TopBar::paintAnimatedPattern`. Paints nothing until the emoji is here.
 pub(super) fn paint_pattern(
     painter: &Painter,
     photo: Rect,
     emoji_id: u64,
-    has_colors: bool,
+    look: &CoverLook,
     night: bool,
 ) {
     use crate::dialogs::emoji_status::{StatusLoops, is_loaded, paint_status};
     if !is_loaded(emoji_id) {
         return;
     }
-    let tint = if has_colors {
-        Color32::from_black_alpha(204)
-    } else {
-        let base = if night { 128 } else { 77 };
-        Color32::from_rgba_unmultiplied(base, base, base, 153)
-    };
+    let tint = pattern_tint(look, night);
     for (at, size) in pattern_points(photo) {
         let tint = tint.gamma_multiply(pattern_alpha(photo, at));
         paint_status(
@@ -324,6 +353,7 @@ pub(super) fn paint_rating(
 mod tests {
     use super::*;
     use crate::info::InfoColors;
+    use tg_app_core::info::own_profile::CoverColors;
     use tg_app_core::stand_in::theme::ThemeMode;
 
     fn look(bg: &[u32]) -> CoverLook {
@@ -356,6 +386,31 @@ mod tests {
             if mode == ThemeMode::Day {
                 assert_eq!(light.title, plain.title);
             }
+        }
+    }
+
+    /// `TopBar::effectiveCollectible`: the worn gift goes before the colours of the profile.
+    #[test]
+    fn a_worn_collectible_gives_its_colours() {
+        use tg_app_core::info::own_profile::WornColors;
+        let worn = WornColors {
+            center: 0x36_3D_4C,
+            edge: 0x1A_1E_28,
+            pattern: 0x6C_7A_98,
+            text: 0x9F_B4_E0,
+        };
+        let look = CoverLook {
+            worn: Some(worn),
+            ..look(&[0xF0_F0_E0])
+        };
+        for mode in [ThemeMode::Day, ThemeMode::Night] {
+            let colors = InfoColors::for_mode(mode);
+            let ink = CoverInk::new(Some(&look), &colors);
+            assert_eq!(ink.edge, Some(rgb(worn.edge)));
+            assert_eq!((ink.title, ink.status), (rgb(worn.text), rgb(worn.text)));
+            let tint = pattern_tint(&look, mode == ThemeMode::Night);
+            let own = contrast(rgb(worn.pattern), rgb(worn.edge));
+            assert!(contrast(tint, rgb(worn.edge)) >= own);
         }
     }
 

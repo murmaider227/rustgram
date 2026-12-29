@@ -2444,6 +2444,13 @@ impl Message {
         self.flags.contains(MessageFlags::IS_OR_WAS_SCHEDULED) && self.id.is_server()
     }
 
+    /// Whether the message can be unread for this account: one from somebody else, a post, and an own
+    /// one that the server sent at its time (`History::newItemAdded`, `countStillUnreadLocal`).
+    #[inline]
+    pub const fn counts_as_unread(&self) -> bool {
+        !self.is_outgoing() || self.is_post() || self.is_from_scheduled()
+    }
+
     /// Returns `true` if this is a regular server message in main history (`HistoryItem::isRegular`).
     #[inline]
     pub const fn is_regular(&self) -> bool {

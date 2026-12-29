@@ -12,11 +12,11 @@ use std::sync::Arc;
 use tg_lang::tag::format_count_decimal;
 use tg_lang::tr;
 use tg_ui::fonts::family_semibold;
-use tg_ui::style::{CheckStyle, CheckboxStyle, MediaSliderStyle, Size};
+use tg_ui::style::{CheckStyle, CheckboxStyle};
 use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::buttons::{IconKind, paint_icon};
 use tg_ui::widgets::checkbox::Checkbox;
-use tg_ui::widgets::sliders::MediaSlider;
+use tg_ui::widgets::star_slider::{Scale, StarSlider, paint_white_star};
 
 use super::reaction_buttons::{CREDITS_BG3, PAID_REACTION_KEY, paint_special_reaction};
 use super::{HistoryAction, HistoryWidget};
@@ -32,8 +32,6 @@ const DEFAULT_STARS: i32 = 50;
 /// `st::boxWideWidth`, `st::boxRowPadding`.
 const BOX_WIDTH: f32 = 364.0;
 const ROW_PADDING: f32 = 22.0;
-/// `st::paidReactSlider`: its height and the size of its knob.
-const KNOB: f32 = 16.0;
 /// `st::paidReactTopUserpic`, `paidReactTopNameSkip`, `paidReactTopBadgeSkip`.
 const TOP_USERPIC: f32 = 42.0;
 const TOP_NAME_SKIP: f32 = 47.0;
@@ -50,48 +48,6 @@ const NOTE_WIDTH: f32 = 380.0;
 /// `toastBg`, `mediaviewTextLinkFg`.
 const NOTE_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 0xb2);
 const UNDO_FG: Color32 = Color32::from_rgb(0x91, 0xd9, 0xff);
-
-/// `Ui::StarSelectDiscreterForMax`: where the slider stands for a number of Stars. Small numbers
-/// have more room than big ones.
-#[derive(Debug, Clone)]
-struct Scale(Vec<(f64, i32)>);
-
-impl Scale {
-    fn for_max(max: i32) -> Self {
-        let max = max.max(2);
-        let steps: &[(f64, i32)] = match max {
-            ..=40 => &[],
-            41..=300 => &[(1. / 4., 10)],
-            301..=600 => &[(1. / 8., 10), (1. / 2., 100)],
-            601..=1_900 => &[(1. / 8., 10), (1. / 3., 100)],
-            1_901..=10_000 => &[(1. / 8., 10), (1. / 3., 100), (2. / 3., 1_000)],
-            _ => &[(1. / 10., 10), (1. / 6., 100), (1. / 3., 1_000)],
-        };
-        let mut all = vec![(0., 1)];
-        all.extend_from_slice(steps);
-        all.push((1., max));
-        Self(all)
-    }
-
-    fn stars(&self, place: f64) -> i32 {
-        let place = place.clamp(0., 1.);
-        let found = self.0.windows(2).find(|pair| place <= pair[1].0);
-        let Some(&[(from, low), (till, high)]) = found else {
-            return self.0.last().map_or(1, |(_, max)| *max);
-        };
-        let part = (place - from) / (till - from);
-        (f64::from(low) + f64::from(high - low) * part).round() as i32
-    }
-
-    fn place(&self, stars: i32) -> f64 {
-        let found = self.0.windows(2).find(|pair| stars <= pair[1].1);
-        let Some(&[(from, low), (till, high)]) = found else {
-            return 1.;
-        };
-        let part = f64::from(stars.max(low) - low) / f64::from(high - low);
-        from + (till - from) * part
-    }
-}
 
 /// So long a click waits for the balance, in seconds: later nobody expects Stars to be sent.
 const ASK_FOR: f64 = 5.0;
@@ -391,32 +347,6 @@ fn paint_star(painter: &Painter, center: Pos2, side: f32) {
     paint_special_reaction(&ctx, painter, PAID_REACTION_KEY, rect, rect, Color32::WHITE);
 }
 
-/// A white star on gold (`settings/premium/star`).
-fn paint_white_star(painter: &Painter, center: Pos2, radius: f32) {
-    let corner = |at: usize| {
-        let angle = std::f32::consts::PI * (at as f32 / 5.0 - 0.5);
-        let radius = if at.is_multiple_of(2) {
-            radius
-        } else {
-            radius * 0.5
-        };
-        center + radius * Vec2::angled(angle)
-    };
-    // From the middle: egui fills only shapes without corners that go in.
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, Color32::WHITE);
-    for at in 0..10 {
-        mesh.colored_vertex(corner(at), Color32::WHITE);
-        mesh.add_triangle(0, at as u32 + 1, (at as u32 + 1) % 10 + 1);
-    }
-    painter.add(mesh);
-    let outline: Vec<Pos2> = (0..10).map(corner).collect();
-    painter.add(egui::Shape::closed_line(
-        outline,
-        Stroke::new(1.0, Color32::WHITE),
-    ));
-}
-
 /// Lays out a text with `**bold**` parts.
 fn rich(painter: &Painter, text: &str, size: f32, color: Color32, width: f32) -> Arc<Galley> {
     let mut job = egui::text::LayoutJob::default();
@@ -687,83 +617,20 @@ impl StarBox {
 
     /// `PaidReactionSlider` with the number over its knob (`AddStarSelectBubble`).
     fn slider(&mut self, ui: &mut Ui, info: &PaidBoxInfo, colors: &HistoryColors) {
-        let width = ui.available_width();
-        let inner = width - 2.0 * ROW_PADDING;
-        let scale = Scale::for_max(info.max);
-        let (bubble_row, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
-        let painter = ui.painter().clone();
-        ui.horizontal(|ui| {
-            ui.add_space(ROW_PADDING);
-            let style = MediaSliderStyle {
-                width: KNOB,
-                active_fg: CREDITS_BG3,
-                inactive_fg: colors.bar_bg_over,
-                active_fg_over: CREDITS_BG3,
-                inactive_fg_over: colors.bar_bg_over,
-                active_fg_disabled: CREDITS_BG3,
-                inactive_fg_disabled: colors.bar_bg_over,
-                received_till_fg: colors.bar_bg_over,
-                seek_size: Size::new(KNOB, KNOB),
-                duration_ms: 150,
-                border_fg: CREDITS_BG3,
-                border_width: 2.0,
-            };
-            let moved = MediaSlider::new(&mut self.place, style)
-                .always_display_marker(true)
-                .width(inner)
-                .show(ui);
-            moved.widget_info(|| {
-                WidgetInfo::slider(true, f64::from(self.stars), tr::lng_paid_react_title())
-            });
-            let stars = scale.stars(self.place);
-            if moved.changed() && stars != self.stars {
-                self.stars = stars;
-                self.moved = true;
-            }
-            let track = moved.rect;
-            let knob_x =
-                track.left() + KNOB / 2.0 + (track.width() - KNOB) * scale.place(self.stars) as f32;
-            painter.circle(
-                Pos2::new(knob_x, track.center().y),
-                KNOB / 2.0,
-                Color32::WHITE,
-                Stroke::new(2.0, CREDITS_BG3),
-            );
-            let count = painter.layout_no_wrap(
-                format_count_decimal(i64::from(self.stars)),
-                FontId::new(18.0, family_semibold()),
-                Color32::WHITE,
-            );
-            let size = Vec2::new(count.size().x + 52.0, 38.0);
-            let from = (knob_x - size.x / 2.0)
-                .min(track.right() - size.x)
-                .max(track.left());
-            let bubble = Rect::from_min_size(Pos2::new(from, bubble_row.top()), size);
-            painter.rect_filled(bubble, CornerRadius::same(19), CREDITS_BG3);
-            let tip = knob_x.clamp(bubble.left() + 20.0, bubble.right() - 20.0);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(tip - 9.0, bubble.bottom() - 1.0),
-                    Pos2::new(tip + 9.0, bubble.bottom() - 1.0),
-                    Pos2::new(tip, bubble.bottom() + 8.0),
-                ],
-                CREDITS_BG3,
-                Stroke::NONE,
-            ));
-            paint_white_star(
-                &painter,
-                Pos2::new(bubble.left() + 23.0, bubble.center().y),
-                9.0,
-            );
-            painter.galley(
-                Pos2::new(
-                    bubble.left() + 36.0,
-                    bubble.center().y - count.size().y / 2.0,
-                ),
-                count,
-                Color32::WHITE,
-            );
-        });
+        let slider = StarSlider {
+            label: &tr::lng_paid_react_title(),
+            max: info.max,
+            min: 1,
+            format: format_count_decimal,
+            below: "",
+            padding: ROW_PADDING,
+            active: CREDITS_BG3,
+            inactive: colors.bar_bg_over,
+        };
+        if let Some(stars) = slider.show(ui, &mut self.place, self.stars) {
+            self.stars = stars;
+            self.moved = true;
+        }
     }
 
     /// `FillTopReactors`.
@@ -1072,25 +939,4 @@ fn paint_arrow(painter: &Painter, center: Pos2, colors: &HistoryColors) {
     let tip = center + Vec2::new(0.0, 2.0);
     painter.line_segment([tip - Vec2::new(3.0, 3.0), tip], line);
     painter.line_segment([tip + Vec2::new(3.0, -3.0), tip], line);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_slider_has_the_steps_of_telegram_desktop() {
-        let scale = Scale::for_max(10_000);
-        let stars = [0.0, 1. / 8., 1. / 3., 2. / 3., 1.0].map(|place| scale.stars(place));
-        assert_eq!(stars, [1, 10, 100, 1_000, 10_000]);
-        for max in [2, 40, 41, 300, 600, 1_900, 2_500, 10_000, 100_000] {
-            let scale = Scale::for_max(max);
-            assert_eq!((scale.stars(0.0), scale.stars(1.0)), (1, max));
-            for stars in [1, 2, 7, 10, 50, 100, 777, 1_000, 9_999] {
-                if stars <= max {
-                    assert_eq!(scale.stars(scale.place(stars)), stars, "of {max}");
-                }
-            }
-        }
-    }
 }

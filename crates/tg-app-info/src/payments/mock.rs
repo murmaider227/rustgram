@@ -44,8 +44,8 @@ use crate::payments::backend::{
     GiftOrder, GiftRecipient, GiftRecipientKind, GiveawayInfoItem, PaidMediaPreview,
     PaidReactionContext, PaidReactorEntry, PassportBackend, PassportSessionBundle,
     PassportUnlockResult, PassportVerificationChallenge, PaymentSubmitOutcome, PaymentsBackend,
-    PremiumFeatureItem, PremiumInvoicePreview, PremiumPromoBundle, ReceivedGiftAction,
-    ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
+    PremiumFeatureItem, PremiumGiftOrder, PremiumInvoicePreview, PremiumPromoBundle,
+    ReceivedGiftAction, ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
 };
 
 /// Default sample invoice identifier served by [`MockPaymentsBackend`].
@@ -69,6 +69,8 @@ pub struct MockPaymentsBackend {
     next_tx_seq: u64,
     /// Gifts that were sent.
     pub gift_orders: Vec<GiftOrder>,
+    /// Subscriptions for others, and whether they were paid with Stars at once.
+    pub premium_orders: Vec<(PremiumGiftOrder, bool)>,
     /// Own unique gifts that went to somebody: which, to whom, for how much.
     pub gave_away: Vec<(u64, ShownPeerId, tg_app_core::info::peer_gifts::GiftCost)>,
 }
@@ -276,6 +278,7 @@ impl MockPaymentsBackend {
             saved_info,
             next_tx_seq: 200,
             gift_orders: Vec::new(),
+            premium_orders: Vec::new(),
             gave_away: Vec::new(),
         }
     }
@@ -830,6 +833,16 @@ impl PaymentsBackend for MockPaymentsBackend {
         Ok(format!(
             "Placeholder: Gift #{gift_id} queued for {recipient}{anon_note}{upgrade_note}{msg_note} (offline demo)."
         ))
+    }
+
+    fn send_premium_gift(&mut self, order: &PremiumGiftOrder) -> Result<(), String> {
+        self.premium_orders.push((order.clone(), true));
+        Ok(())
+    }
+
+    fn premium_gift_invoice(&mut self, order: &PremiumGiftOrder) -> Result<String, String> {
+        self.premium_orders.push((order.clone(), false));
+        Ok(SAMPLE_INVOICE_ID.to_owned())
     }
 
     fn apply_received_gift_action(

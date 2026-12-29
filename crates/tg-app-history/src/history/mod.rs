@@ -1858,6 +1858,26 @@ impl HistoryWidget {
         self.monoforum_over = None;
     }
 
+    /// Opens the direct messages of one person to a channel of this account.
+    pub fn open_direct_messages_of(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        channel_title: impl Into<String>,
+        person: PeerId,
+    ) {
+        self.open_monoforum_section(monoforum_peer_id, channel_title, true);
+        self.monoforum_section.active_sublist = Some(person);
+    }
+
+    /// The direct messages that are open at their end: the chat and the person.
+    #[must_use]
+    pub fn direct_read_now(&self) -> Option<(PeerId, PeerId)> {
+        let (chat, ..) = self.monoforum_active.as_ref()?;
+        let person = self.monoforum_section.active_sublist?;
+        let list = &self.open_place.as_ref()?.list;
+        list.reads_new_messages().then_some((*chat, person))
+    }
+
     /// Closes the Channel Direct Messages (monoforum) section if open.
     pub fn close_monoforum_section(&mut self) {
         self.monoforum_active = None;

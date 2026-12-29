@@ -1,6 +1,7 @@
 //! `tg-app-core`: Layer-0 shared traits, DTOs, stand-in primitives, and `AppSession`
 //! contract shared across all `tg-app-*` crates.
 
+pub mod button_text;
 pub mod clock;
 pub mod core_types;
 pub mod dates;

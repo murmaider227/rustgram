@@ -59,6 +59,16 @@ pub enum PeerListPurpose {
         /// Allowed chat types filter (`PeerTypes::empty()` allows any sendable chat).
         peer_types: tg_bots::markup::PeerTypes,
     },
+    /// Picking the chat where a page of the attachment menu opens
+    /// (`WebViewInstance::maybeChooseAndRequestButton`).
+    AttachBot {
+        /// The bot.
+        bot_id: PeerId,
+        /// What its page is started with.
+        start_param: Option<String>,
+        /// The kinds of chats it can be opened in.
+        peer_types: tg_bots::markup::PeerTypes,
+    },
     /// Generic peer selection.
     Generic,
 }

@@ -676,6 +676,7 @@ impl LiveActiveWorkspace {
                 controller.chat_read_now(),
                 controller.chats_read_in_windows(),
             );
+            notify_tray.set_read_direct(controller.direct_read_now());
             notify_tray.update_and_render(
                 ctx,
                 &palette,
@@ -875,6 +876,7 @@ impl LiveActiveWorkspace {
         }
         self.live_session.stop_all_prolong_web_views();
         self.controller.save_open_draft();
+        self.stories_host.on_exit();
         self.live_session.finish_drafts();
         if let Some(host) = &self.business_host
             && !host.finish(SAVES_WAIT)
@@ -1054,14 +1056,19 @@ impl LiveActiveWorkspace {
             &mut self.live_session,
             cache,
             palette,
-            |event| {
-                if let ChatHelpersEvent::EmojiChosen { emoji } = event {
-                    chosen.push(emoji);
-                }
+            |event| match event {
+                ChatHelpersEvent::EmojiChosen { emoji } => chosen.push((emoji, None)),
+                ChatHelpersEvent::CustomEmojiChosen {
+                    document_id, emoji, ..
+                } => chosen.push((emoji, Some(document_id))),
+                _ => {}
             },
         );
-        for emoji in chosen {
-            flow.insert_emoji(&emoji);
+        for (emoji, custom) in chosen {
+            match custom {
+                Some(document_id) => flow.insert_custom_emoji(&emoji, document_id),
+                None => flow.insert_emoji(&emoji),
+            }
         }
         let layer = egui::Id::unique("tg_tabbed_panel_area");
         ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, layer));

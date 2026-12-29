@@ -1155,6 +1155,28 @@ fn my_profile_part(name: &str) -> Option<MyProfilePart> {
     }
 }
 
+/// The bot of an [`AttachBotLink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachBot {
+    /// Known already.
+    Peer(PeerId),
+    /// The server is asked who that is.
+    Name(String),
+}
+
+/// A link to the page of a bot in the attachment menu (`WebViewSourceLinkAttachMenu`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachBotLink {
+    /// Whose page it is.
+    pub bot: AttachBot,
+    /// The chat the link names.
+    pub chat: Option<PeerId>,
+    /// The person chooses a chat of these kinds.
+    pub choose: PeerTypes,
+    /// What the page is started with.
+    pub start_param: Option<String>,
+}
+
 /// Action returned by [`dispatch_deep_link`] for [`crate::window::controller::WindowController`]
 /// to present modals, toasts, compose prefills, WebView/Instant View, or auxiliary overlays.
 #[derive(Debug)]
@@ -1219,6 +1241,8 @@ pub enum DeepLinkOutcome {
         /// Optional launch start parameter.
         start_param: Option<String>,
     },
+    /// Open the page a bot has in the attachment menu (`?startattach`, `?attach=`).
+    OpenAttachBot(AttachBotLink),
     /// Open an Instant View article directly (`t.me/iv?...`).
     OpenInstantView {
         /// Target Instant View URL.
@@ -2072,12 +2096,29 @@ fn dispatch_resolve_link(
         return DeepLinkOutcome::Handled;
     }
 
-    // Mini App launch (`appname`, `startapp`, or `startattach` / `attach`)
-    if info.resolve_type == ResolveType::BotApp
-        || info.attach_bot_main_open
-        || info.attach_bot_username.is_some()
-        || info.attach_bot_toggle_command.is_some()
-    {
+    let is_app = info.resolve_type == ResolveType::BotApp || info.attach_bot_main_open;
+    // The page of the attachment menu, `?attach=<bot>` in the chat of the link
+    // (`AttachWebView::openByUsername`), `?startattach` of a bot in a chat that is chosen.
+    if let Some(name) = info.attach_bot_username.filter(|name| !name.is_empty()) {
+        session.show_peer_history(peer_id, SectionShow::forward(), MsgId::SHOW_AT_UNREAD);
+        return DeepLinkOutcome::OpenAttachBot(AttachBotLink {
+            bot: AttachBot::Name(name),
+            chat: Some(peer_id),
+            choose: PeerTypes::empty(),
+            start_param: info.attach_bot_toggle_command.filter(|s| !s.is_empty()),
+        });
+    }
+    if !is_app && let Some(token) = info.attach_bot_toggle_command {
+        return DeepLinkOutcome::OpenAttachBot(AttachBotLink {
+            bot: AttachBot::Peer(peer_id),
+            chat: None,
+            choose: info.attach_bot_choose_types,
+            start_param: Some(token).filter(|token| !token.is_empty()),
+        });
+    }
+
+    // Mini App launch (`appname`, `startapp`)
+    if is_app {
         let start_param = info
             .start_token
             .or(info.attach_bot_toggle_command)

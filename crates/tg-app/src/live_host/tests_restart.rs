@@ -234,13 +234,13 @@ fn finished_downloads_are_in_the_list_after_a_restart_while_their_file_is_there(
 
 #[test]
 fn story_drafts_are_there_after_a_restart_and_go_with_the_account() {
-    use tg_app_media::stories::{StoryDraft, StoryUploadMedia};
+    use tg_app_media::stories::{SendStoryBox, StoryDraft, StoryUploadMedia};
     let dir = tempfile::tempdir().expect("dir");
     let mut run = start(dir.path());
     let stories = |run: &mut LiveActivePhase| {
         let account = run.host.account_mut(0).expect("slot");
         let host = account.workspace.stories_host_mut();
-        host.open_composer();
+        host.open_drafts(false);
         host.drafts()
             .iter()
             .map(|draft| draft.id)
@@ -249,7 +249,8 @@ fn story_drafts_are_there_after_a_restart_and_go_with_the_account() {
     assert!(stories(&mut run).is_empty());
     let account = run.host.account_mut(0).expect("slot");
     let host = account.workspace.stories_host_mut();
-    let composer = host.composer_mut().expect("composer");
+    let peer = host.store().self_peer_id();
+    let mut composer = SendStoryBox::new(peer, &[]);
     composer.set_media(StoryUploadMedia::Photo {
         bytes: vec![1, 2, 3],
         file_name: "a.jpg".to_owned(),

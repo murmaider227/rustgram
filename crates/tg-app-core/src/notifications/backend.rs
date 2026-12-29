@@ -238,6 +238,17 @@ pub enum IncomingNotifyEvent {
         /// Maximum read message ID.
         read_till_id: MsgId,
     },
+    /// The direct messages of one person to a channel of this account were read.
+    DirectRead {
+        /// Account session ID.
+        session_id: u64,
+        /// The chat with the direct messages.
+        peer_id: PeerId,
+        /// Who wrote them.
+        person: PeerId,
+        /// Maximum read message ID.
+        read_till_id: MsgId,
+    },
     /// A specific message was deleted.
     MessageDeleted {
         /// Account session ID.

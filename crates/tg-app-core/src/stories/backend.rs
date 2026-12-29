@@ -417,6 +417,13 @@ pub trait StoriesBackend {
         false
     }
 
+    /// Asks the server whether `peer` can post one more story now (`Api::Stories::checkCanSend`).
+    /// The error is the one a refused story has.
+    fn can_send_story(&mut self, peer: PeerId) -> Result<(), String> {
+        let _ = peer;
+        Ok(())
+    }
+
     /// What the server refused since the last call: reactions, deletions and so on are shown as
     /// done at once.
     fn take_notes(&mut self) -> Vec<String> {

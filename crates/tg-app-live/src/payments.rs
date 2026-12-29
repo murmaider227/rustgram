@@ -170,6 +170,8 @@ pub(crate) struct PaymentTargets {
 struct PaymentsLiveState {
     /// The invoices that are open, the last loaded one at the end.
     checkouts: Vec<ActiveCheckoutState>,
+    /// Invoices of gifts that are paid with money, by the name [`parse_input_invoice`] gets.
+    own_invoices: HashMap<String, tl_enums::InputInvoice>,
     /// The pictures of the invoices and receipts that were loaded, by invoice.
     invoice_photos: Vec<(String, tg_data::WebDocumentData)>,
     /// Cached temporary 2FA password `(bytes, valid_until)` (`main/main_session.cpp`).
@@ -364,6 +366,14 @@ pub(crate) fn stars_are_paid(live: &LiveSession, stars: i64, before: PushedBalan
     });
 }
 
+/// Keeps the invoice of a gift, for its form.
+pub(crate) fn keep_own_invoice(live: &LiveSession, id: &str, invoice: tl_enums::InputInvoice) {
+    with_payments_state(live, |st| {
+        st.checkouts.retain(|open| open.invoice_id != id);
+        st.own_invoices.insert(id.to_owned(), invoice)
+    });
+}
+
 /// The number that makes one payment of all tries to send it.
 pub(crate) fn next_random_id(live: &LiveSession) -> i64 {
     let now = live.server_unix_now();
@@ -527,6 +537,9 @@ fn invoice_trace(
             stars: stars.and_then(|price| before_paying(live, price).ok()),
         };
     }
+    if matches!(invoice, tl_enums::InputInvoice::PremiumGiftCode(_)) {
+        return Trace::Card;
+    }
     let mut numbers = id.trim().trim_start_matches("msg:").splitn(2, ':');
     let peer = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
     let msg = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -551,12 +564,17 @@ fn known_boosts_channel(live: &LiveSession) -> Result<Option<DataPeerId>, String
 ///
 /// Supported formats:
 /// - `"msg:<peer_id>:<msg_id>"` -> `InputInvoice::Message`
+/// - `"premium:<peer_id>:<months>"` -> what [`keep_own_invoice`] got
 /// - `"https://t.me/$<slug>"` / `"t.me/$<slug>"` / `"$<slug>"` / `"<slug>"` -> `InputInvoice::Slug`
 fn parse_input_invoice(
     live: &LiveSession,
     invoice_id: &str,
 ) -> Result<tl_enums::InputInvoice, String> {
     let trimmed = invoice_id.trim();
+    if trimmed.starts_with("premium:") {
+        let kept = with_payments_state(live, |st| st.own_invoices.get(trimmed).cloned());
+        return kept.ok_or_else(|| "The gift has to be chosen again.".to_owned());
+    }
     if let Some(rest) = trimmed.strip_prefix("msg:") {
         let mut parts = rest.splitn(2, ':');
         let peer_raw: i64 = parts
@@ -1926,6 +1944,22 @@ impl PaymentsBackend for LiveSession {
         handle.spawn(ask_own_stars(self.clone()));
         self.bridge_state().notify_ui();
         Ok(format!("Sent Star Gift #{gift_id}."))
+    }
+
+    fn send_premium_gift(
+        &mut self,
+        order: &tg_app_core::payments::backend::PremiumGiftOrder,
+    ) -> Result<(), String> {
+        crate::gift_facts::send_premium_gift(self, order)?;
+        self.bridge_state().notify_ui();
+        Ok(())
+    }
+
+    fn premium_gift_invoice(
+        &mut self,
+        order: &tg_app_core::payments::backend::PremiumGiftOrder,
+    ) -> Result<String, String> {
+        crate::gift_facts::premium_gift_invoice(self, order)
     }
 
     fn apply_received_gift_action(

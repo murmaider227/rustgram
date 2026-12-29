@@ -11,7 +11,7 @@ use tg_app_core::stand_in::theme::Palette;
 use crate::payments::{PaymentsScreen, PaymentsScreenHost};
 
 /// Stand-in sticker for every gift (repo asset), so cards show an animated sticker offline.
-pub(super) struct CakeStickers;
+pub(crate) struct CakeStickers;
 
 impl GiftStickerSource for CakeStickers {
     fn gift_sticker_media(&self, _document_id: u64) -> Option<StickerMedia> {

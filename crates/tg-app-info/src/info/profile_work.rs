@@ -25,6 +25,8 @@ pub(super) enum Card {
     AlbumName,
     DeleteAlbum,
     AlbumStories,
+    /// Posts are shown, hidden or deleted.
+    Stories,
 }
 
 /// What the profile does with an answer.
@@ -82,6 +84,27 @@ impl InfoWrapWidget {
         self.start(later);
     }
 
+    /// Asks for a new order that is shown already; `refused` shows the one of the server again.
+    pub(super) fn ask_order(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        chat: PeerId,
+        ask: impl FnOnce(&mut dyn InfoBackend) -> Result<(), String> + Send + 'static,
+        refused: impl FnOnce(&mut super::story_acts::StoryActs) + Send + 'static,
+    ) {
+        let later = Later::ask(backend, Some(chat), move |backend| -> End {
+            let answer = ask(backend);
+            Box::new(move |profile| match answer {
+                Ok(()) => Vec::new(),
+                Err(raw) => {
+                    refused(&mut profile.own.acts);
+                    vec![toast("stories", Err(raw))]
+                }
+            })
+        });
+        self.start(later);
+    }
+
     /// Saves `card`. Nothing happens while it is being saved already.
     pub(super) fn ask_card(
         &mut self,
@@ -121,6 +144,13 @@ impl InfoWrapWidget {
                 Vec::new()
             }
             answer => {
+                if card == Card::Stories {
+                    self.stories_changed();
+                    // Deleted ones are gone without a word.
+                    if answer.as_ref().is_ok_and(String::is_empty) {
+                        return Vec::new();
+                    }
+                }
                 if is_open {
                     self.clear_inline_drafts();
                     if card == Card::AlbumStories

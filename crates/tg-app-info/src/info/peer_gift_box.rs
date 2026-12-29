@@ -37,7 +37,7 @@ use tg_ui::widgets::scroll_area::TgScrollArea;
 use crate::boxes::peer_list::{peer_row, title_or_username_matches};
 use crate::boxes::waits::{box_button, paint_waiting};
 use crate::info::peer_gifts::{
-    ListLoad, Pager, PeerGifts, gift_grid, is_near_end, now_unix, unique_of,
+    ListLoad, Pager, PeerGifts, gift_grid, is_near_end, now_unix, open_deal, unique_of,
 };
 use crate::info::wrap_widget::InfoWrapEvent;
 use crate::payments::gift_card::{BOX_WIDE_WIDTH, format_gift_price, paint_gift_sticker};
@@ -72,6 +72,8 @@ pub(super) struct TransferBox {
 pub(super) struct UpgradeBox {
     pub(super) item: ReceivedGiftItem,
     pub(super) keep: bool,
+    /// Whose gift it is, when somebody else pays: the short name, and whether it is a channel.
+    pub(super) gifted: Option<(String, bool)>,
     pub(super) terms: Option<UpgradeTerms>,
     pub(super) load: ListLoad<UpgradeTerms>,
 }
@@ -85,6 +87,7 @@ impl UpgradeBox {
         Self {
             item,
             keep,
+            gifted: None,
             terms: None,
             load: ListLoad::default(),
         }
@@ -258,6 +261,63 @@ impl FillBox {
     }
 }
 
+/// `PeerListGlobalSearchController`: the people the server finds for what was typed.
+#[derive(Debug, Default)]
+pub(super) struct PeopleSearch {
+    /// What the field has, and since when.
+    typed: String,
+    since: f64,
+    /// What was asked for last.
+    asked: String,
+    load: ListLoad<(String, Vec<PeerProfile>)>,
+    found: Vec<PeerProfile>,
+}
+
+impl PeopleSearch {
+    /// `AutoSearchTimeout`, in seconds.
+    const PAUSE: f64 = 0.9;
+
+    /// Who was found for `query`. The server is asked when nothing more was typed for a while.
+    fn people(
+        &mut self,
+        ctx: &egui::Context,
+        backend: &mut dyn InfoBackend,
+        query: &str,
+    ) -> &[PeerProfile] {
+        let now = ctx.input(|i| i.time);
+        if self.typed != query {
+            self.typed = query.to_owned();
+            self.since = now;
+            self.found.clear();
+        }
+        if let Some((of, found)) = self.load.take(&*backend)
+            && of == self.typed
+        {
+            self.found = found;
+        }
+        let wait = self.since + Self::PAUSE - now;
+        if query.is_empty() || self.asked == query && !self.load.has_failed() {
+            return &self.found;
+        }
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        } else if self.load.refused.is_none() || self.asked != query {
+            self.load.refused = None;
+            self.asked = query.to_owned();
+            let query = query.to_owned();
+            self.load.ask(ctx, backend, move |gifts| {
+                gifts.find_people(&query).map(|found| (query, found))
+            });
+        }
+        &self.found
+    }
+
+    /// Whether an answer is on its way.
+    fn is_loading(&self) -> bool {
+        self.typed != self.asked || self.load.is_waiting()
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum GiftBoxKind {
     Detail(ReceivedGiftItem),
@@ -265,6 +325,9 @@ pub(super) enum GiftBoxKind {
     Recipient {
         item: ReceivedGiftItem,
         query: String,
+        search: PeopleSearch,
+        /// The gift becomes the look of the chat with the person; it stays where it is.
+        as_theme: bool,
     },
     Transfer(Box<TransferBox>),
     Sell(SellBox),
@@ -303,6 +366,16 @@ impl GiftBoxKind {
             id,
             ..FillBox::default()
         }))
+    }
+
+    /// The list of people for a gift.
+    pub(super) fn recipient(item: &ReceivedGiftItem, as_theme: bool) -> Self {
+        Self::Recipient {
+            item: item.clone(),
+            query: String::new(),
+            search: PeopleSearch::default(),
+            as_theme,
+        }
     }
 
     pub(super) fn transfer(item: ReceivedGiftItem, to: PeerProfile) -> Self {
@@ -463,15 +536,15 @@ pub(super) fn text(ui: &mut Ui, text: &str, color: &str, centered: bool, colors:
 }
 
 /// How a box looks and what its keys do.
-struct Card {
-    number: u64,
-    title: String,
+pub(super) struct Card {
+    pub(super) number: u64,
+    pub(super) title: String,
     /// The first one is the main one: it turns while the box is busy, and Enter clicks it.
-    buttons: Vec<BoxButton>,
+    pub(super) buttons: Vec<BoxButton>,
     /// The main button takes the whole width (`giveawayGiftCodeBox`).
-    wide: bool,
-    ready: bool,
-    busy: bool,
+    pub(super) wide: bool,
+    pub(super) ready: bool,
+    pub(super) busy: bool,
 }
 
 /// A step back out of a box.
@@ -499,7 +572,7 @@ fn pressed_enter(ctx: &Context) -> bool {
 
 impl Card {
     /// Draws the box; returns the button that was clicked, or [`BACK`].
-    fn show(
+    pub(super) fn show(
         self,
         ctx: &Context,
         colors: &dyn Colors,
@@ -1096,7 +1169,7 @@ fn error_line(ui: &mut Ui, error: Option<&str>, colors: &dyn Colors) {
 }
 
 /// A title and what it means (`infoRow`, `MakeFeatureListEntry`).
-fn feature(
+pub(super) fn feature(
     ui: &mut Ui,
     icon: tg_ui::tg_style::Icon,
     title: &str,
@@ -1167,14 +1240,35 @@ impl PeerGifts {
                     },
                 )
             }
-            GiftBoxKind::Recipient { item, query } => {
-                let title = tr::lng_gift_transfer_title(&item.title);
+            GiftBoxKind::Recipient {
+                item,
+                query,
+                search,
+                as_theme,
+            } => {
+                let as_theme = *as_theme;
+                let title = if as_theme {
+                    tr::lng_gift_transfer_choose()
+                } else {
+                    tr::lng_gift_transfer_title(&item.title)
+                };
                 let chosen = std::cell::Cell::new(None);
                 let own = self.of.map(|(_, owner)| owner);
                 // `Controller::createRow`.
                 let mut people = backend.contacts();
                 people.retain(|p| p.kind == InfoPeerKind::User && Some(p.id) != own);
-                let is_loading = backend.contacts_loading();
+                let wanted = query.trim().to_lowercase();
+                people.retain(|p| title_or_username_matches(p, &wanted));
+                let found = search.people(ctx, backend, &wanted);
+                // Who is no contact stands below, once.
+                for other in found {
+                    let is_new = !people.iter().any(|p| p.id == other.id);
+                    if is_new && other.kind == InfoPeerKind::User && Some(other.id) != own {
+                        people.push(other.clone());
+                    }
+                }
+                let is_loading =
+                    backend.contacts_loading() || (!wanted.is_empty() && search.is_loading());
                 let query = std::cell::RefCell::new(query);
                 let click = card(&title, vec![cancel()], false, true).show(
                     ctx,
@@ -1194,8 +1288,6 @@ impl PeerGifts {
                         ui.add_space(8.0);
                     },
                     |ui| {
-                        let wanted = query.borrow().trim().to_lowercase();
-                        people.retain(|p| title_or_username_matches(p, &wanted));
                         if people.is_empty() {
                             let note = if is_loading {
                                 tr::lng_contacts_loading()
@@ -1223,6 +1315,10 @@ impl PeerGifts {
                 let to = people.into_iter().find(|p| Some(p.id) == chosen);
                 if let Some(to) = to {
                     let item = item.clone();
+                    if as_theme {
+                        self.set_theme(&item, to.id, backend);
+                        return;
+                    }
                     self.boxes.push(top);
                     self.open(GiftBoxKind::transfer(item, to));
                     return;
@@ -1257,8 +1353,13 @@ impl PeerGifts {
                 }
                 if b.terms.is_none() && b.load.refused.is_none() {
                     let gift = b.item.saved.clone();
+                    let owner = self.of.map(|(_, owner)| owner);
+                    let owner = owner.filter(|_| b.gifted.is_some());
                     let ask = move |gifts: &mut dyn tg_app_core::info::peer_gifts::ProfileGifts| {
-                        gifts.upgrade_terms(&gift)
+                        match owner {
+                            Some(owner) => gifts.gifted_upgrade_terms(owner, &gift),
+                            None => gifts.upgrade_terms(&gift),
+                        }
                     };
                     b.load.ask(ctx, backend, ask);
                 }
@@ -1384,7 +1485,21 @@ impl PeerGifts {
         let can_toggle = self.can_toggle(item);
         let days = convert_days(item, &rights, now_unix());
         let can_upgrade = manages && gift.upgradable && gift.info.unique.is_none();
-        let label = if can_upgrade && gift.stars_upgraded_by_sender > 0 {
+        let can_gift_upgrade = !rights.manage
+            && gift.info.unique.is_none()
+            && !gift.gift_prepay_upgrade_hash.is_empty();
+        let price = unique_of(item).filter(|_| self.buys(item)).map(|unique| {
+            if unique.only_accept_ton || unique.stars_for_resale <= 0 {
+                grams(unique.nano_ton_for_resale)
+            } else {
+                stars(unique.stars_for_resale)
+            }
+        });
+        let label = if let Some(price) = &price {
+            tr::lng_gift_buy_resale_button(price)
+        } else if can_gift_upgrade {
+            tr::lng_gift_unique_gift_upgrade()
+        } else if can_upgrade && gift.stars_upgraded_by_sender > 0 {
             tr::lng_gift_upgrade_free()
         } else if can_upgrade {
             tr::lng_gift_unique_upgrade()
@@ -1490,6 +1605,15 @@ impl PeerGifts {
             }
             Some(Inside::ToggleHidden) => self.hide(item, !gift.hidden, true, backend),
             None => match click.as_deref() {
+                Some("main") if price.is_some() => {
+                    self.boxes.pop();
+                    events.extend(open_deal(item));
+                }
+                Some("main") if can_gift_upgrade => {
+                    let mut upgrade = UpgradeBox::new(item.clone(), &rights);
+                    upgrade.gifted = Some((short(&owner).to_owned(), rights.is_channel));
+                    self.open(GiftBoxKind::Upgrade(upgrade));
+                }
                 Some("main") if can_upgrade => {
                     let upgrade = UpgradeBox::new(item.clone(), &rights);
                     self.open(GiftBoxKind::Upgrade(upgrade));
@@ -1503,7 +1627,19 @@ impl PeerGifts {
                 None => {}
             },
         }
-        let _ = events;
+    }
+
+    /// `SendPeerThemeChangeRequest`, and the chat is shown with its new look.
+    fn set_theme(&mut self, item: &ReceivedGiftItem, peer: PeerId, backend: &mut dyn InfoBackend) {
+        let Some(slug) = unique_of(item).map(|unique| unique.slug.clone()) else {
+            return;
+        };
+        self.ask(
+            backend,
+            (Some(item.saved.list_key()), false, false),
+            move |gifts| gifts.set_gift_theme(peer, &slug),
+            move |_, (), _| vec![InfoWrapEvent::OpenHistory(peer)],
+        );
     }
 
     /// Does what the main button of the top box says.
@@ -1598,6 +1734,29 @@ impl PeerGifts {
                 };
                 let (gift, keep) = (b.item.saved.clone(), b.keep);
                 let key = gift.list_key();
+                if let Some((name, is_channel)) = b.gifted.clone() {
+                    let GiftCost::Stars(price) = terms.cost else {
+                        return;
+                    };
+                    self.ask(
+                        backend,
+                        (Some(key), true, true),
+                        move |gifts| gifts.gift_upgrade(owner, &gift, price),
+                        move |page, (), _| {
+                            page.boxes.retain(|b| b.kind.gift() != Some(key));
+                            page.reload();
+                            // `ShowUpgradeGiftedToast`.
+                            let title = tr::lng_gift_upgrade_gifted_title();
+                            let about = if is_channel {
+                                tr::lng_gift_upgrade_gifted_about_channel(&name)
+                            } else {
+                                tr::lng_gift_upgrade_gifted_about(&name)
+                            };
+                            vec![told(&format!("{title}\n{about}"))]
+                        },
+                    );
+                    return;
+                }
                 self.ask(
                     backend,
                     (Some(key), true, true),
@@ -1864,6 +2023,7 @@ fn show_upgrade(
     if left.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
+    let gifted = b.gifted.clone();
     let (item, keep) = (&b.item, &mut b.keep);
     frame.card("", buttons, true, b.terms.is_some()).show(
         ctx,
@@ -1872,33 +2032,42 @@ fn show_upgrade(
         |ui| {
             let title = tr::lng_gift_upgrade_title();
             cover(ui, item, (&title, ""), false, colors);
-            let about = tr::lng_gift_upgrade_about();
+            // What the owner can do then.
+            let [about, unique, transferable, tradable] = match &gifted {
+                None => [
+                    tr::lng_gift_upgrade_about(),
+                    tr::lng_gift_upgrade_unique_about(),
+                    tr::lng_gift_upgrade_transferable_about(),
+                    tr::lng_gift_upgrade_tradable_about(),
+                ],
+                Some((name, false)) => [
+                    tr::lng_gift_upgrade_preview_about(name),
+                    tr::lng_gift_upgrade_unique_about_user(name),
+                    tr::lng_gift_upgrade_transferable_about_user(name),
+                    tr::lng_gift_upgrade_tradable_about_user(name),
+                ],
+                Some((name, true)) => [
+                    tr::lng_gift_upgrade_preview_about_channel(name),
+                    tr::lng_gift_upgrade_unique_about_channel(name),
+                    tr::lng_gift_upgrade_transferable_about_channel(name),
+                    tr::lng_gift_upgrade_tradable_about_channel(name),
+                ],
+            };
             text(ui, &about, "windowSubTextFg", true, colors);
             ui.add_space(8.0);
-            for (icon, title, about) in [
-                (
-                    st::menu_icon_unique,
-                    tr::lng_gift_upgrade_unique_title(),
-                    tr::lng_gift_upgrade_unique_about(),
-                ),
-                (
-                    st::menu_icon_replace,
-                    tr::lng_gift_upgrade_transferable_title(),
-                    tr::lng_gift_upgrade_transferable_about(),
-                ),
-                (
-                    st::menu_icon_tradable,
-                    tr::lng_gift_upgrade_tradable_title(),
-                    tr::lng_gift_upgrade_tradable_about(),
-                ),
-            ] {
-                feature(ui, icon, &title, &about, colors);
-            }
+            let title = tr::lng_gift_upgrade_unique_title();
+            feature(ui, st::menu_icon_unique, &title, &unique, colors);
+            let title = tr::lng_gift_upgrade_transferable_title();
+            feature(ui, st::menu_icon_replace, &title, &transferable, colors);
+            let title = tr::lng_gift_upgrade_tradable_title();
+            feature(ui, st::menu_icon_tradable, &title, &tradable, colors);
             ui.add_space(8.0);
-            let (check, mark) = check_styles(colors);
-            ui.vertical_centered(|ui| {
-                Checkbox::new(keep, &keep_label, check, mark).show(ui);
-            });
+            if gifted.is_none() {
+                let (check, mark) = check_styles(colors);
+                ui.vertical_centered(|ui| {
+                    Checkbox::new(keep, &keep_label, check, mark).show(ui);
+                });
+            }
             price_note(ui, &b.load, b.terms.is_some(), colors);
             if let Some(left) = left {
                 let (hours, minutes, seconds) = (left / 3600, left % 3600 / 60, left % 60);

@@ -1,5 +1,6 @@
 //! Gifts of profiles without a server, for the demo and for tests.
 
+use tg_app_core::info::backend::PeerProfile;
 use tg_app_core::info::peer_gifts::{
     GiftCost, GiftLimits, GiftPinned, GiftRights, GiftsSlice, ProfileGifts, UpgradeTerms,
 };
@@ -29,6 +30,8 @@ pub struct GiftServer {
     pub transfer: GiftCost,
     /// What an upgrade costs when the sender has not paid it.
     pub upgrade: GiftCost,
+    /// Who is found in the search of all people.
+    pub strangers: Vec<PeerProfile>,
     /// The error of everything that is asked.
     pub refusal: Option<String>,
     /// What was asked for, in order.
@@ -48,6 +51,7 @@ impl GiftServer {
             page: 50,
             transfer: GiftCost::Stars(25),
             upgrade: GiftCost::Stars(1_000),
+            strangers: Vec::new(),
             refusal: None,
             asked: Vec::new(),
         }
@@ -183,6 +187,43 @@ impl ProfileGifts for ProfileExtrasMockStore {
         Ok(())
     }
 
+    fn reorder_pinned_gifts(
+        &mut self,
+        owner: PeerId,
+        order: &[SavedStarGift],
+    ) -> Result<(), String> {
+        let keys: Vec<u64> = order.iter().map(SavedStarGift::copy_key).collect();
+        self.gift_server.ask(format!("order pins {keys:?}"))?;
+        let list = self.peer_gifts.entry(owner).or_default();
+        list.sort_by_key(|item| {
+            let key = item.saved.copy_key();
+            keys.iter()
+                .position(|known| *known == key)
+                .unwrap_or(keys.len())
+        });
+        Ok(())
+    }
+
+    fn reorder_collection_gifts(
+        &mut self,
+        owner: PeerId,
+        collection: i32,
+        order: &[SavedStarGift],
+    ) -> Result<GiftCollection, String> {
+        let keys: Vec<u64> = order.iter().map(SavedStarGift::copy_key).collect();
+        self.gift_server
+            .ask(format!("order collection {collection} {keys:?}"))?;
+        self.collection(owner, collection)
+    }
+
+    fn reorder_gift_collections(&mut self, owner: PeerId, order: &[i32]) -> Result<(), String> {
+        self.gift_server
+            .ask(format!("order collections {order:?}"))?;
+        let all = self.gift_collections.entry(owner).or_default();
+        all.sort_by_key(|known| order.iter().position(|id| *id == known.id));
+        Ok(())
+    }
+
     fn wear_gift(&mut self, _owner: PeerId, gift: Option<&UniqueGift>) -> Result<(), String> {
         self.gift_server.ask(format!("wear {}", gift.is_some()))?;
         self.gift_server.worn = gift.map(|gift| gift.id);
@@ -201,6 +242,11 @@ impl ProfileGifts for ProfileExtrasMockStore {
         Ok(())
     }
 
+    fn find_people(&mut self, query: &str) -> Result<Vec<PeerProfile>, String> {
+        self.gift_server.ask(format!("find {query}"))?;
+        Ok(self.gift_server.strangers.clone())
+    }
+
     fn transfer_cost(&mut self, _gift: &SavedStarGift, to: PeerId) -> Result<GiftCost, String> {
         self.gift_server.ask(format!("transfer cost {}", to.0))?;
         Ok(self.gift_server.transfer)
@@ -216,6 +262,10 @@ impl ProfileGifts for ProfileExtrasMockStore {
             .ask(format!("transfer {} for {cost:?}", to.0))?;
         self.take_gift(gift);
         Ok(())
+    }
+
+    fn set_gift_theme(&mut self, peer: PeerId, slug: &str) -> Result<(), String> {
+        self.gift_server.ask(format!("theme {slug} for {}", peer.0))
     }
 
     fn gift_floor_price(&mut self, _title: &str) -> Result<i64, String> {
@@ -259,6 +309,31 @@ impl ProfileGifts for ProfileExtrasMockStore {
         let gift = self.gift_mut(gift)?;
         gift.upgradable = false;
         Ok(None)
+    }
+
+    fn gifted_upgrade_terms(
+        &mut self,
+        _owner: PeerId,
+        _gift: &SavedStarGift,
+    ) -> Result<UpgradeTerms, String> {
+        self.gift_server
+            .ask("terms of a gifted upgrade".to_owned())?;
+        Ok(UpgradeTerms {
+            cost: self.gift_server.upgrade,
+            cheaper_at: None,
+        })
+    }
+
+    fn gift_upgrade(
+        &mut self,
+        owner: PeerId,
+        gift: &SavedStarGift,
+        price: i64,
+    ) -> Result<(), String> {
+        self.gift_server
+            .ask(format!("gift an upgrade to {} for {price}", owner.0))?;
+        self.gift_mut(gift)?.gift_prepay_upgrade_hash.clear();
+        Ok(())
     }
 
     fn create_gift_collection(

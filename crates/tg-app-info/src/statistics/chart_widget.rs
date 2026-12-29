@@ -370,6 +370,9 @@ pub struct ChartWidgetState {
     pub view_type: ChartViewType,
     /// Async zoom token (`""` if not remotely zoomable).
     pub zoom_token: String,
+    /// The points that came after the page, by the token they were asked for with
+    /// ("Save the loaded async data to cache").
+    pub came_late: Option<(String, Box<StatisticalGraph>)>,
     /// Polymorphic view math state.
     pub view: ChartView,
     /// 60 fps X/Y/footer/ruler/filter animation controller.
@@ -498,6 +501,7 @@ impl ChartWidgetState {
             last_chart_rect: RectF::new(0.0, 0.0, 480.0, f64::from(STATISTICS_CHART_HEIGHT)),
             hovered_pie_line_id: None,
             wanted_day: None,
+            came_late: None,
             work: ViewWork::default(),
         }
     }
@@ -742,7 +746,9 @@ impl ChartWidgetState {
         }
         graph.chart.currency_rate = self.chart.currency_rate;
         let title = std::mem::take(&mut self.title);
-        *self = Self::new(title, graph, self.view_type, palette);
+        let token = std::mem::take(&mut self.zoom_token);
+        *self = Self::new(title, graph.clone(), self.view_type, palette);
+        self.came_late = Some((token, Box::new(graph)));
     }
 
     /// Asks for the wanted day.
@@ -2332,6 +2338,8 @@ mod tests {
         mock: MockStatsBackend,
         errors: Mutex<Vec<&'static str>>,
         asked: Mutex<usize>,
+        /// The first chart of a channel comes after the page.
+        is_late: bool,
     }
 
     impl Server {
@@ -2340,6 +2348,7 @@ mod tests {
                 mock: MockStatsBackend::new(),
                 errors: Mutex::new(errors.to_vec()),
                 asked: Mutex::new(0),
+                is_late: false,
             }
         }
 
@@ -2365,7 +2374,11 @@ mod tests {
             self.answer(self.mock.channel_statistics()?.stats.join_graph)
         }
         fn channel_statistics(&self) -> Result<ChannelStatsBundle, String> {
-            self.mock.channel_statistics()
+            let mut page = self.mock.channel_statistics()?;
+            if self.is_late {
+                page.stats.member_count_graph = without_points();
+            }
+            Ok(page)
         }
         fn supergroup_statistics(&self) -> Result<SupergroupStatsBundle, String> {
             self.mock.supergroup_statistics()
@@ -2425,6 +2438,34 @@ mod tests {
     fn chart_of(graph: StatisticalGraph) -> ChartWidgetState {
         let palette = ChartPalette::light();
         ChartWidgetState::new("Growth", graph, ChartViewType::Linear, &palette)
+    }
+
+    #[test]
+    fn a_chart_that_came_late_is_in_the_workbook() {
+        let mut server = Server::new(&[]);
+        server.is_late = true;
+        let theme = tg_app_core::stand_in::theme::ThemeMode::Day;
+        let mut host = crate::statistics::StatisticsScreenHost::new(Box::new(server), theme);
+        host.load_screen(crate::statistics::StatisticsScreen::Channel);
+        host.settle();
+        let sheets = |host: &crate::statistics::StatisticsScreenHost| -> Vec<String> {
+            let stats = host.current_statistics().expect("the page");
+            let sheets = tg_stats::sheets_from_statistics(&stats, None);
+            sheets.into_iter().map(|sheet| sheet.name).collect()
+        };
+        assert!(!sheets(&host).contains(&"Growth".to_owned()));
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                host.show(ui, false);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(sheets(&host).contains(&"Growth".to_owned()));
     }
 
     fn without_points() -> StatisticalGraph {

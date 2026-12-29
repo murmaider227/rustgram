@@ -218,6 +218,7 @@ fn read_drafts(
             || d.article.is_some()
             || d.forward.is_some()
             || d.key == DraftKey::unsent_note()
+            || d.key == DraftKey::paid_names()
     });
     Ok(out)
 }
@@ -644,8 +645,12 @@ mod tests {
             key: DraftKey::unsent_note(),
             ..draft("a poll was not sent")
         };
-        let all = [forward, note, draft("typed")];
-        assert!(all[0].key.is_cloud() && all[1].key.is_cloud());
+        let names = StoredDraft {
+            key: DraftKey::paid_names(),
+            ..draft("[]")
+        };
+        let all = [forward, note, names, draft("typed")];
+        assert!(all[..3].iter().all(|d| d.key.is_cloud()));
         store.write(peer, &all).expect("write");
         assert_eq!(store.read(peer).expect("read"), all);
     }

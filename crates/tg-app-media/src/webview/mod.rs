@@ -35,8 +35,8 @@ mod tests_waits;
 mod tests_wire2;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use egui::{Key, Modifiers, ViewportCommand};
 use tg_lang::tr;
@@ -90,6 +90,32 @@ pub struct AppWebViewHost {
 struct Opening {
     work: ViewWork<Self>,
     app: Option<Result<WebViewLaunchInfo, WebViewBackendError>>,
+    /// The Mini App that was asked for last.
+    asked: Arc<Mutex<AskedApp>>,
+}
+
+/// The server keeps the query of a page alive for as long as somebody prolongs it, and that begins
+/// before any window has it. So whoever does not want the page any more has to end it.
+#[derive(Default)]
+struct AskedApp {
+    number: u64,
+    /// The query of the page that came and has no window yet.
+    query: u64,
+}
+
+impl Opening {
+    fn asked(&self) -> MutexGuard<'_, AskedApp> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Nobody wants the page that was asked for; returns the query to end, when it came already.
+    fn leave_asked_app(&mut self) -> u64 {
+        self.work.forget_list(APP);
+        self.app = None;
+        let mut asked = self.asked();
+        asked.number += 1;
+        std::mem::take(&mut asked.query)
+    }
 }
 
 impl HasWork for Opening {
@@ -302,6 +328,8 @@ impl AppWebViewHost {
     fn show_app(&mut self, launch: Result<WebViewLaunchInfo, WebViewBackendError>) {
         // The window that waits for the page was closed: nobody wants it any more.
         let is_wanted = self.mini_app.take().is_some_and(|window| window.is_open());
+        // From here on the window has the query.
+        self.opening.asked().query = 0;
         let launch = match launch {
             Ok(launch) if !is_wanted => {
                 self.backend.close_web_view(launch.query_id);
@@ -345,7 +373,7 @@ impl AppWebViewHost {
         if locked {
             self.close_instant_view();
             self.close_mini_app();
-            self.opening = Opening::default();
+            self.opening.work = ViewWork::default();
         }
         self.passcode_locked = locked;
     }
@@ -376,14 +404,23 @@ impl AppWebViewHost {
             is_game: false,
         });
         self.mini_app = Some(MiniAppWindow::opening(bot));
+        let asked = Arc::clone(&self.opening.asked);
+        let number = self.opening.asked().number;
         ask_web(
             &mut self.opening,
             self.backend.as_mut(),
             Asks::List,
             APP,
             move |backend| {
-                let launch = backend.request_web_view(request);
-                launch.map(|launch| WebViewLaunchInfo { origin, ..launch })
+                let launch = backend.request_web_view(request)?;
+                let mut asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+                if asked.number == number {
+                    asked.query = launch.query_id;
+                } else if launch.query_id != 0 {
+                    drop(asked);
+                    backend.close_web_view(launch.query_id);
+                }
+                Ok(WebViewLaunchInfo { origin, ..launch })
             },
             |opening, launch| {
                 opening.app = Some(launch);
@@ -416,7 +453,10 @@ impl AppWebViewHost {
 
     /// Closes the Bot Mini App panel immediately if open.
     pub fn close_mini_app(&mut self) {
-        self.opening.work.forget_list(APP);
+        let query = self.opening.leave_asked_app();
+        if query != 0 {
+            self.backend.close_web_view(query);
+        }
         if let Some(mut ma) = self.mini_app.take() {
             ma.close_immediately();
             self.leave_app(ma);

@@ -266,6 +266,11 @@ impl AppNotifyTrayHost {
         self.focus.read_in_windows = windows;
     }
 
+    /// The direct messages of one person to a channel whose new ones are seen at once.
+    pub fn set_read_direct(&mut self, direct: Option<(PeerId, PeerId)>) {
+        self.focus.active_direct = direct;
+    }
+
     /// Returns the active [`NotificationPreferences`] applied to this host.
     #[must_use]
     pub fn preferences(&self) -> &NotificationPreferences {
@@ -435,6 +440,7 @@ impl AppNotifyTrayHost {
         self.focus.window_focused = focused;
         self.focus.window_minimized = minimized || self.window_hidden_to_tray;
         self.focus.passcode_locked = passcode_locked;
+        self.focus.screen_locked = tg_app_core::core_types::screen_lock::is_screen_locked(ctx);
         if became_focused {
             self.system.stop_window_flash(self.focus.hwnd);
         }
@@ -1679,6 +1685,70 @@ mod tests {
 
     const NOW: i64 = 1_700_000_000;
 
+    /// Each person who writes to a channel has notifications of their own: what is read, answered or
+    /// open of one leaves those of the others alone.
+    #[test]
+    fn direct_messages_of_a_channel_are_told_apart_by_person() {
+        let direct = PeerId::from_channel(702);
+        let [anna, ben] = [PeerId::from_user(11), PeerId::from_user(12)];
+        let from = |person: PeerId, id| IncomingMessageNotification {
+            monoforum_peer_id: person,
+            topic_title: Some(if person == anna { "Anna" } else { "Ben" }.to_owned()),
+            ..arrived(1, direct, 0, id)
+        };
+        let (mut sys, mut backend, mut focus) = reviewed();
+        for message in [from(anna, 10), from(ben, 11), from(anna, 12)] {
+            backend.events.push(event(message));
+        }
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        sys.tick(&mut backend, &focus, 2_000, NOW);
+        let titles = |sys: &NotificationSystem| {
+            let cards = sys.custom_popups().visible_cards().iter();
+            let mut titles: Vec<_> = cards
+                .filter(|card| !card.unlinked)
+                .map(|card| (card.content.id.msg_id, card.content.title.contains("Anna")))
+                .collect();
+            titles.sort_unstable();
+            titles
+        };
+        assert_eq!(titles(&sys), [(10, true), (11, false), (12, true)]);
+        // Read on another device: only hers, and only up to there.
+        backend.events.push(IncomingNotifyEvent::DirectRead {
+            session_id: 1,
+            peer_id: direct,
+            person: anna,
+            read_till_id: MsgId(11),
+        });
+        sys.tick(&mut backend, &focus, 3_000, NOW);
+        assert_eq!(titles(&sys), [(11, false), (12, true)]);
+        // A click on hers.
+        let opened = tg_platform::notifications::ToastActivationEvent {
+            pid: std::process::id(),
+            raw_args: String::new(),
+            id: NotificationId {
+                context: ContextId {
+                    session_id: 1,
+                    peer_id: direct.0,
+                    topic_root_id: 0,
+                    monoforum_peer_id: anna.0,
+                },
+                msg_id: 12,
+            },
+            action: tg_platform::notifications::ToastAction::Open,
+            draft: None,
+        };
+        sys.handle_toast_activation(opened, &mut backend, &focus, 3_100);
+        assert_eq!(titles(&sys), [(11, false)]);
+
+        // Her messages are on screen now, his are not.
+        focus.window_focused = true;
+        focus.active_direct = Some((direct, anna));
+        assert!(focus.is_viewing(&from(anna, 13)));
+        assert!(!focus.is_viewing(&from(ben, 13)));
+        focus.screen_locked = true;
+        assert!(!focus.is_viewing(&from(anna, 13)));
+    }
+
     #[test]
     fn a_deleted_message_takes_its_notification_from_a_topic_too() {
         let (mut sys, mut backend, focus) = reviewed();
@@ -1878,6 +1948,49 @@ mod tests {
         core.desktop_notify = false;
         host.apply_core_settings(&core);
         assert_eq!(shown_ids(host.system()), Vec::<i32>::new());
+    }
+
+    /// The window keeps its focus behind the lock screen, but nobody sees the chat in it.
+    #[test]
+    fn a_message_of_the_open_chat_is_told_behind_the_lock_screen() {
+        use tg_app_core::core_types::screen_lock::set_screen_locked;
+        let platform = Box::new(std::sync::Arc::new(std::sync::Mutex::new(
+            MockTrayPlatform::default(),
+        )));
+        let (sys, _, _) = reviewed();
+        let chat = PeerId::from_user(70);
+        let mut host = crate::notifications::AppNotifyTrayHost::with_backend_and_platform(
+            Box::new(MockNotifyBackend::new()),
+            sys,
+            platform,
+            Box::new(|_| {}),
+        );
+        host.focus.active_peer_id = Some(chat);
+        let ctx = egui::Context::default();
+        let mut told = |locked| {
+            set_screen_locked(&ctx, locked);
+            let input = egui::RawInput {
+                focused: true,
+                ..egui::RawInput::default()
+            };
+            let palette = tg_app_core::stand_in::theme::Palette::day();
+            let mut out = ctx.run_ui(input, |ui| {
+                host.update_and_render(ui.ctx(), &palette, false);
+            });
+            out.textures_delta.clear();
+            let message = IncomingMessageNotification {
+                session_id: host.focus.active_session_id,
+                peer_id: chat,
+                msg_id: MsgId(10),
+                ..IncomingMessageNotification::default()
+            };
+            let skip = host
+                .system()
+                .evaluate_skip(&message, &host.focus, 1_000, NOW);
+            skip != SkipDecision::Skip(SkipReason::ActiveChatFocused)
+        };
+        assert!(!told(false), "it is on screen");
+        assert!(told(true));
     }
 
     #[test]

@@ -12,20 +12,24 @@ use tg_payments::star_gifts::{
     GiftCollection, PeerGiftsFilter, SavedStarGift, SavedStarGiftId, UniqueGift,
     build_channel_wear_unique_gift, build_convert_star_gift, build_create_star_gift_collection,
     build_delete_star_gift, build_delete_star_gift_collection, build_get_star_gift_upgrade_preview,
-    build_get_star_gifts, build_save_star_gift, build_toggle_star_gifts_pinned_to_top,
-    build_transfer_invoice, build_transfer_star_gift, build_unwear_emoji_status,
-    build_update_star_gift_collection, build_update_star_gift_price, build_upgrade_invoice,
-    build_upgrade_star_gift, build_wear_unique_gift, gift_collection_from_tl, star_gift_from_tl,
-    star_gift_upgrade_preview_from_tl, star_gifts_from_tl, validate_collection_title,
+    build_get_star_gifts, build_reorder_star_gift_collections, build_save_star_gift,
+    build_toggle_star_gifts_pinned_to_top, build_transfer_invoice, build_transfer_star_gift,
+    build_unwear_emoji_status, build_update_star_gift_collection, build_update_star_gift_price,
+    build_upgrade_invoice, build_upgrade_star_gift, build_wear_unique_gift,
+    gift_collection_from_tl, star_gift_from_tl, star_gift_upgrade_preview_from_tl,
+    star_gifts_from_tl, validate_collection_title,
 };
 use tg_tl::{RemoteCall, enums as tl_enums, types as tl_types};
 
+use tg_app_core::dialogs::backend::SearchTab;
+use tg_app_core::info::backend::PeerProfile;
 use tg_app_core::info::peer_gifts::{
     GiftCost, GiftPinned, GiftRights, GiftsSlice, ProfileGifts, UpgradeTerms,
 };
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::themes::backend::{ChatThemeChoice, ThemesBackend as _};
 
-use crate::convert::{now_unix_i32, to_data_peer};
+use crate::convert::{now_unix_i32, peer_to_info_profile, to_data_peer};
 use crate::money::{
     ASK_WITHIN, KeptGift, Shown, Trace, ask, before_paying, pay_for_answer, stars_asked,
     take_for_free,
@@ -143,6 +147,46 @@ fn transfer_invoice(
     Ok((invoice, input))
 }
 
+/// When the upgrade of `gift` gets cheaper.
+fn cheaper_at(live: &LiveSession, gift: &SavedStarGift) -> Option<i32> {
+    let preview = invoke(live, build_get_star_gift_upgrade_preview(gift.info.id)).ok()?;
+    let preview = star_gift_upgrade_preview_from_tl(&preview);
+    let now = now_unix_i32();
+    let prices = preview.prices.iter().chain(&preview.next_prices);
+    prices.map(|p| p.date).filter(|date| *date > now).min()
+}
+
+fn prepaid_upgrade_invoice(
+    live: &LiveSession,
+    owner: PeerId,
+    gift: &SavedStarGift,
+) -> Result<tl_enums::InputInvoice, String> {
+    if gift.gift_prepay_upgrade_hash.is_empty() {
+        return Err(NO_NUMBER.to_owned());
+    }
+    Ok(tl_enums::InputInvoice::StarGiftPrepaidUpgrade(
+        tl_types::InputInvoiceStarGiftPrepaidUpgrade {
+            peer: input_peer(live, owner)?,
+            hash: gift.gift_prepay_upgrade_hash.clone(),
+        },
+    ))
+}
+
+/// The colours that `gift` gives a profile when it is worn (`Data::EmojiStatuses::fromUniqueGift`).
+fn worn_colors(gift: &UniqueGift) -> tg_data::CollectibleColors {
+    let rgb = |color: tg_payments::star_gifts::RgbColor| {
+        u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
+    };
+    let backdrop = &gift.backdrop;
+    tg_data::CollectibleColors {
+        pattern_id: gift.pattern.document_id,
+        center: rgb(backdrop.center_color),
+        edge: rgb(backdrop.edge_color),
+        pattern: rgb(backdrop.pattern_color),
+        text: rgb(backdrop.text_color),
+    }
+}
+
 impl ProfileGifts for LiveSession {
     fn gift_rights(&self, owner: PeerId) -> GiftRights {
         let peer = to_data_peer(owner);
@@ -217,6 +261,43 @@ impl ProfileGifts for LiveSession {
         set_pins(self, owner, pins?)
     }
 
+    fn reorder_pinned_gifts(
+        &mut self,
+        owner: PeerId,
+        order: &[SavedStarGift],
+    ) -> Result<(), String> {
+        // As the server has them now: a pin that came from another device meanwhile is not lost.
+        let slice = saved_gifts_slice(self, owner, &PeerGiftsFilter::default(), "")?;
+        let mut pins = slice.gifts;
+        pins.retain(|item| item.saved.pinned);
+        let place = |item: &tg_app_core::payments::backend::ReceivedGiftItem| {
+            let key = item.saved.copy_key();
+            let found = order.iter().position(|gift| gift.copy_key() == key);
+            found.unwrap_or(order.len())
+        };
+        pins.sort_by_key(place);
+        let pins: Result<_, _> = pins.iter().map(|i| input_gift(self, &i.saved)).collect();
+        set_pins(self, owner, pins?)
+    }
+
+    fn reorder_collection_gifts(
+        &mut self,
+        owner: PeerId,
+        collection: i32,
+        order: &[SavedStarGift],
+    ) -> Result<GiftCollection, String> {
+        let order = Some(input_gifts(self, order)?);
+        let peer = input_peer(self, owner)?;
+        let request = build_update_star_gift_collection(peer, collection, None, None, None, order);
+        Ok(gift_collection_from_tl(&invoke(self, request)?))
+    }
+
+    fn reorder_gift_collections(&mut self, owner: PeerId, order: &[i32]) -> Result<(), String> {
+        let peer = input_peer(self, owner)?;
+        let request = build_reorder_star_gift_collections(peer, order.to_vec());
+        invoke(self, request).and_then(agreed)
+    }
+
     fn wear_gift(&mut self, owner: PeerId, gift: Option<&UniqueGift>) -> Result<(), String> {
         let peer = to_data_peer(owner);
         let id = gift.map(|gift| gift.id);
@@ -243,6 +324,7 @@ impl ProfileGifts for LiveSession {
         let status = gift.map_or_else(EmojiStatus::default, |gift| EmojiStatus {
             document_id: gift.model.document_id,
             collectible_id: Some(gift.id),
+            colors: Some(worn_colors(gift)),
             until: 0,
         });
         self.write_session(|s| {
@@ -269,6 +351,19 @@ impl ProfileGifts for LiveSession {
         invoke(self, request).and_then(agreed)?;
         remove_cached_received_gift(self, gift.copy_key());
         Ok(())
+    }
+
+    fn find_people(&mut self, query: &str) -> Result<Vec<PeerProfile>, String> {
+        let found = self.search_peers(query, SearchTab::Chats, 0)?;
+        let global = found.global_results.iter().map(|found| found.peer_id);
+        let ids: Vec<PeerId> = found.my_results.iter().copied().chain(global).collect();
+        let now = now_unix_i32();
+        Ok(self.read_session(|s| {
+            let people = ids.into_iter().filter(|id| to_data_peer(*id).is_user());
+            people
+                .filter_map(|id| peer_to_info_profile(s, to_data_peer(id), now))
+                .collect()
+        }))
     }
 
     fn transfer_cost(&mut self, gift: &SavedStarGift, to: PeerId) -> Result<GiftCost, String> {
@@ -307,6 +402,19 @@ impl ProfileGifts for LiveSession {
         Ok(())
     }
 
+    fn set_gift_theme(&mut self, peer: PeerId, slug: &str) -> Result<(), String> {
+        let choice = ChatThemeChoice::UniqueGift(slug.to_owned());
+        self.set_chat_theme(peer.0, &choice)?;
+        let has_wallpaper = self.read_session(|s| {
+            let peer = s.peer(to_data_peer(peer));
+            peer.is_some_and(|peer| peer.common().wallpaper.is_some())
+        });
+        if has_wallpaper {
+            self.set_chat_wallpaper(peer.0, None, false, false, None)?;
+        }
+        Ok(())
+    }
+
     fn gift_floor_price(&mut self, title: &str) -> Result<i64, String> {
         let answer = invoke(self, build_get_star_gifts(0))?;
         let (_, gifts) = star_gifts_from_tl(&answer).unwrap_or_default();
@@ -331,13 +439,7 @@ impl ProfileGifts for LiveSession {
         let invoice = build_upgrade_invoice(input_gift(self, gift)?, false);
         let cost = stars_asked(self, invoice)?.map_or(GiftCost::Free, GiftCost::Stars);
         // Only the note under the button comes from the preview.
-        let preview = invoke(self, build_get_star_gift_upgrade_preview(gift.info.id)).ok();
-        let now = now_unix_i32();
-        let cheaper_at = preview.and_then(|preview| {
-            let preview = star_gift_upgrade_preview_from_tl(&preview);
-            let prices = preview.prices.iter().chain(&preview.next_prices);
-            prices.map(|p| p.date).filter(|date| *date > now).min()
-        });
+        let cheaper_at = cheaper_at(self, gift);
         Ok(UpgradeTerms { cost, cheaper_at })
     }
 
@@ -372,6 +474,39 @@ impl ProfileGifts for LiveSession {
         };
         remove_cached_received_gift(self, gift.copy_key());
         Ok(updates.as_ref().and_then(unique_name_in))
+    }
+
+    fn gifted_upgrade_terms(
+        &mut self,
+        owner: PeerId,
+        gift: &SavedStarGift,
+    ) -> Result<UpgradeTerms, String> {
+        let invoice = prepaid_upgrade_invoice(self, owner, gift)?;
+        let price = stars_asked(self, invoice)?;
+        // Nothing to pay means that it is paid already.
+        let price = price.ok_or_else(|| "RPC error 400: STARGIFT_ALREADY_UPGRADED".to_owned())?;
+        Ok(UpgradeTerms {
+            cost: GiftCost::Stars(price),
+            cheaper_at: cheaper_at(self, gift),
+        })
+    }
+
+    fn gift_upgrade(
+        &mut self,
+        owner: PeerId,
+        gift: &SavedStarGift,
+        price: i64,
+    ) -> Result<(), String> {
+        let invoice = prepaid_upgrade_invoice(self, owner, gift)?;
+        let what = format!("gift upgrade:{}", gift.gift_prepay_upgrade_hash);
+        let shown = Shown::Price(CreditsAmount::stars(price));
+        pay_for_answer(self, &what, invoice, shown, || {
+            Ok(Trace::UpgradeForSomebody {
+                to: to_data_peer(owner).0,
+                spent: before_paying(self, price)?,
+            })
+        })?;
+        Ok(())
     }
 
     fn create_gift_collection(

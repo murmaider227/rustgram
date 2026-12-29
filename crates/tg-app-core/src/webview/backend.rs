@@ -105,6 +105,9 @@ pub struct MiniAppOrigin {
     pub reply_to: Option<i32>,
     /// The text of the button.
     pub button_text: String,
+    /// The person agreed that the bot is added to the attachment menu first
+    /// (`AttachWebView::requestAddToMenu`).
+    pub adds_to_menu: bool,
 }
 
 impl MiniAppOrigin {

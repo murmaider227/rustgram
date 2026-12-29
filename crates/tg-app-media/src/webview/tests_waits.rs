@@ -32,6 +32,8 @@ struct Server {
     pages: Vec<String>,
     /// Queries whose result the bot has sent.
     sent: Vec<u64>,
+    /// Queries that nobody uses any more.
+    closed: Vec<u64>,
 }
 
 /// A session whose server answers when the test says so.
@@ -107,7 +109,8 @@ impl WebViewBackend for Later {
         self.ask("open", || Ok(page))
     }
 
-    fn close_web_view(&mut self, _: u64) {
+    fn close_web_view(&mut self, query: u64) {
+        self.0.lock().expect("server").closed.push(query);
         let _ = self.ask("closed", || Ok(()));
     }
 
@@ -700,4 +703,45 @@ fn the_window_closes_when_the_bot_has_sent_the_result() {
     server.0.lock().expect("server").sent.push(7);
     frame(&mut host);
     assert!(host.mini_app().is_none());
+}
+
+/// The server prolongs a query from its answer on: also for a page nobody waits for any more.
+#[test]
+fn a_mini_app_that_was_replaced_before_it_came_is_not_kept_alive() {
+    let server = Later::default();
+    let closed = || std::mem::take(&mut server.0.lock().expect("server").closed);
+    let new_host = || {
+        AppWebViewHost::with_dependencies(
+            Box::new(server.clone()),
+            Box::new(Outside::default()),
+            Box::new(NoClipboard),
+        )
+    };
+    // The answers come after the second click.
+    let mut host = new_host();
+    host.open_mini_app(request(1));
+    host.open_mini_app(request(2));
+    server.answer();
+    host.show_opened();
+    assert_eq!(host.mini_app().expect("the second").query_id(), 2);
+    assert_eq!(closed(), [1]);
+
+    // The first one has come, but no frame has seen it.
+    host.open_mini_app(request(3));
+    assert_eq!(closed(), [2]);
+    server.answer();
+    host.open_mini_app(request(4));
+    assert_eq!(closed(), [3]);
+    server.answer();
+    host.set_passcode_locked(true);
+    assert_eq!(closed(), [4]);
+    host.set_passcode_locked(false);
+
+    // One that is shown is ended once.
+    host.open_mini_app(request(5));
+    server.answer();
+    host.show_opened();
+    assert_eq!(closed(), [0_u64; 0]);
+    host.close_mini_app();
+    assert_eq!(closed(), [5]);
 }

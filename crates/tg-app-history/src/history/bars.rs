@@ -22,6 +22,7 @@ use crate::history::backend::{
     ContactStatusBanner, HistoryPeerInfo, MediaUploadStatus, PinnedMessageSummary,
 };
 use crate::history::theme::HistoryColors;
+pub(crate) use tg_app_core::button_text::{button_widths, ellipsize_to_width, paint_button_label};
 use tg_app_core::stand_in::types::{MsgId, PeerKind};
 
 /// Pinned message bar height matching `st::historyPinnedBarHeight` (`49px`).
@@ -262,33 +263,6 @@ pub fn compute_top_bar_layout_ext(
         menu_rect,
         compact,
     }
-}
-
-/// Truncates `text` with `'…'` so it fits strictly within `max_width` pixels.
-///
-/// Returns `(display_text, was_truncated)`.
-pub(crate) fn ellipsize_to_width(
-    painter: &egui::Painter,
-    text: &str,
-    font: &FontId,
-    max_width: f32,
-) -> (String, bool) {
-    if max_width <= 4.0 || text.is_empty() {
-        return (String::new(), !text.is_empty());
-    }
-    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    if full.size().x <= max_width {
-        return (text.to_owned(), false);
-    }
-    let ellipsis = "…";
-    let kept = tg_history::text_cut::longest_fitting_prefix(text, |prefix| {
-        painter
-            .layout_no_wrap(format!("{prefix}{ellipsis}"), font.clone(), Color32::WHITE)
-            .size()
-            .x
-            <= max_width
-    });
-    (format!("{}{ellipsis}", text[..kept].trim_end()), true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,53 +703,12 @@ pub fn paint_selection_top_bar(
 }
 
 const BAR_PILL_FONT: f32 = 13.0;
-/// Between the words of a button and its sides.
-const BUTTON_PADDING: f32 = 10.0;
-
-/// How wide buttons beside each other are: as their words need, at least `min`. When that is more
-/// than `room`, with `gap` between them, each gives up a part, and its words end with "…"
-/// ([`paint_button_label`]).
-pub(crate) fn button_widths(
-    painter: &egui::Painter,
-    labels: &[&str],
-    font: &FontId,
-    min: f32,
-    gap: f32,
-    room: f32,
-) -> Vec<f32> {
-    let of = |label: &&str| {
-        let galley = painter.layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE);
-        (galley.size().x + 2.0 * BUTTON_PADDING).ceil().max(min)
-    };
-    let mut widths: Vec<f32> = labels.iter().map(of).collect();
-    let room = room - gap * labels.len().saturating_sub(1) as f32;
-    let wanted: f32 = widths.iter().sum();
-    if wanted > room {
-        let part = (room / wanted).max(0.0);
-        for width in &mut widths {
-            *width = (*width * part).floor();
-        }
-    }
-    widths
-}
 
 /// One button at the end of `bar`: never more than a quarter of it.
 fn side_button_width(painter: &egui::Painter, label: &str, bar: Rect) -> f32 {
     let font = FontId::proportional(BAR_PILL_FONT);
     let room = (bar.width() / 4.0).max(62.0);
     button_widths(painter, &[label], &font, 62.0, 0.0, room)[0]
-}
-
-/// Writes the words of a button into its middle, cut where its sides are.
-pub(crate) fn paint_button_label(
-    painter: &egui::Painter,
-    rect: Rect,
-    label: &str,
-    font: FontId,
-    color: Color32,
-) {
-    let (label, _) = ellipsize_to_width(painter, label, &font, rect.width() - BUTTON_PADDING);
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
 }
 
 fn paint_bar_action_pill(

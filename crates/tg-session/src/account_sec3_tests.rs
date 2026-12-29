@@ -195,3 +195,102 @@ fn a_retry_while_running_deletes_bot_data_and_nothing_else() {
         vec!["live:0011223344556677".to_owned()]
     );
 }
+
+/// The folder of the ended login cannot be deleted, not even renamed: the next login of the same
+/// person starts with an empty one beside it, and the old one goes when it can.
+#[test]
+fn a_busy_folder_of_mini_apps_is_not_used_again() {
+    let tmp = TempDir::new().expect("tempdir");
+    let tdata = tmp.path().join("tdata");
+    let user = UserId(5);
+    let old = tdata.join("bot_storage").join("user_5");
+    assert_eq!(bot_data_dir(&tdata, user), old);
+    let generation = "00112233aabbccdd";
+    let new = choose_bot_data_dir(&tdata, user, generation, true).expect("another one");
+    assert_eq!(
+        new,
+        tdata
+            .join("bot_storage")
+            .join(format!("user_5_{generation}"))
+    );
+    assert_eq!(bot_data_dir(&tdata, user), new, "also after a restart");
+    assert_eq!(
+        bot_data_dir(&tdata, UserId(6)),
+        tdata.join("bot_storage").join("user_6")
+    );
+
+    // A note somebody else wrote leads nowhere.
+    fs::write(bot_data_note(&tdata, user), "user_5_../../elsewhere").expect("write");
+    assert_eq!(bot_data_dir(&tdata, user), old);
+
+    choose_bot_data_dir(&tdata, user, generation, true).expect("another one");
+    let back = choose_bot_data_dir(&tdata, user, generation, false).expect("the usual one");
+    assert_eq!(back, old);
+}
+
+/// The logout removes the folder the login really used.
+#[tokio::test]
+async fn a_logout_removes_the_other_folder_of_mini_apps_too() {
+    let tmp = TempDir::new().expect("tempdir");
+    let opts = WorkingDirOpenOptions::new(tmp.path(), test_creds());
+    let mut mgr = AccountManager::open_and_unlock(opts, b"").expect("open");
+    let tdata = tmp.path().join("tdata");
+    mgr.complete_login(0, &user_with_id(777_001))
+        .expect("login");
+    let user = UserId(777_001);
+    let used = choose_bot_data_dir(&tdata, user, "00112233aabbccdd", true).expect("folder");
+    fs::create_dir_all(&used).expect("mkdir");
+    fs::write(used.join("cookies"), b"secret").expect("seed");
+    mgr.logout_account(0).await.expect("logout");
+    assert!(!used.exists());
+    assert!(!bot_data_note(&tdata, user).exists());
+}
+
+/// The program ends when the files of the login are gone and no account has its keys yet.
+#[test]
+fn a_logout_that_was_cut_short_still_ends_the_keys() {
+    for others in [false, true] {
+        let tmp = TempDir::new().expect("tempdir");
+        let open = || {
+            let opts = WorkingDirOpenOptions::new(tmp.path(), test_creds())
+                .with_transport_factory(Arc::new(tg_mtproto::FakeTransportFactory::new()))
+                .with_pfs(false)
+                .with_logout_timeout(Duration::from_millis(20))
+                .with_destroy_keys_timeout(Duration::from_millis(20));
+            AccountManager::open_and_unlock(opts, b"").expect("open")
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _in_runtime = runtime.enter();
+        let mut mgr = open();
+        let login = |mgr: &mut AccountManager, slot, user, key| {
+            let keys = vec![(2, AuthKey::new([key; 256]))];
+            let account = mgr.account_mut(slot).expect("slot");
+            account.client.import_persistent_keys(keys);
+            mgr.complete_login(slot, &user_with_id(user))
+                .expect("login");
+        };
+        login(&mut mgr, 0, 1, 0x11);
+        if others {
+            let slot = mgr.add_account(Environment::Production).expect("add");
+            login(&mut mgr, slot, 2, 0x22);
+        }
+        ENDS_AFTER_WIPE.set(true);
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(mgr.logout_account(0))
+        }));
+        ENDS_AFTER_WIPE.set(false);
+        assert!(ended.is_err());
+        drop(mgr);
+
+        let waiting = |mgr: &AccountManager| -> Vec<u8> {
+            let accounts = mgr.live_accounts.values();
+            let keys = accounts.flat_map(|live| &live.keys_to_destroy);
+            keys.map(|(_, key)| key.data()[0]).collect()
+        };
+        for _ in 0..2 {
+            let mgr = open();
+            assert_eq!(waiting(&mgr), [0x11], "others: {others}");
+            assert!(!tmp.path().join("tdata").join(ENDED_KEYS_FILE).exists());
+        }
+    }
+}

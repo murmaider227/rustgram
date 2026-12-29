@@ -43,7 +43,7 @@ use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::info::backend::{
     ChatAvailableReactionsMode, EmojiUserpicRequest, PeerReactionsConfig, PeerVerificationStatus,
     ProfileMainTab, ProfilePeerGiftsPage, ProfilePhotoRef, ProfileStoriesPage, ProfileStoryAlbum,
-    ProfileStoryItem, ReportReason, SavedMusicTrack, default_standard_reactions,
+    ProfileStoryItem, ReportReason, SavedMusicTrack, default_standard_reactions, pins_after,
 };
 use tg_app_core::info::peer_gifts::GiftsSlice;
 use tg_app_core::info::values::Birthday;
@@ -285,7 +285,8 @@ fn parse_tl_stories_page(
                 peer_id,
                 date: st.date,
                 caption: st.caption.unwrap_or_default(),
-                pinned: st.pinned || pinned_to_top.contains(&st.id),
+                pinned: pinned_to_top.contains(&st.id),
+                in_profile: st.pinned,
                 is_video,
                 duration_secs,
                 views_count,
@@ -358,6 +359,97 @@ pub fn update_story_album(
 pub fn delete_story_album(live: &LiveSession, peer: PeerId, album_id: i32) -> Result<(), String> {
     let peer = input_peer(live, peer).ok_or("Peer not found.")?;
     invoke_rpc(live, tl_fns::stories::DeleteAlbum { peer, album_id }).map(drop)
+}
+
+/// Puts the albums in this order (`stories.reorderAlbums`).
+pub fn reorder_story_albums(live: &LiveSession, peer: PeerId, order: &[i32]) -> Result<(), String> {
+    let request = tl_fns::stories::ReorderAlbums {
+        peer: input_peer(live, peer).ok_or("Peer not found.")?,
+        order: order.to_vec(),
+    };
+    agreed(invoke_rpc(live, request)?)?;
+    stories_are_old(live, peer);
+    Ok(())
+}
+
+/// Puts the stories of an album in this order (`Stories::albumReorderStories`).
+pub fn reorder_album_stories(
+    live: &LiveSession,
+    peer: PeerId,
+    album_id: i32,
+    order: &[i32],
+) -> Result<(), String> {
+    let request = tl_fns::stories::UpdateAlbum {
+        peer: input_peer(live, peer).ok_or("Peer not found.")?,
+        album_id,
+        title: None,
+        delete_stories: None,
+        add_stories: None,
+        order: Some(order.to_vec()),
+    };
+    invoke_rpc(live, request)?;
+    stories_are_old(live, peer);
+    Ok(())
+}
+
+/// Puts posts on top of the profile or takes them away from there (`Stories::togglePinnedList`).
+pub fn pin_stories(
+    live: &LiveSession,
+    peer: PeerId,
+    stories: &[i32],
+    on_top: bool,
+) -> Result<(), String> {
+    // The request replaces the whole list. What was read a while ago can miss a pin, of another
+    // device or of the last click, and that one would be gone.
+    let now = peer_pinned_stories(live, peer, 0, 1)?.pinned_to_top;
+    let input = input_peer(live, peer).ok_or("Peer not found.")?;
+    let request = tl_fns::stories::TogglePinnedToTop {
+        peer: input,
+        id: pins_after(&now, stories, on_top),
+    };
+    agreed(invoke_rpc(live, request)?)?;
+    stories_are_old(live, peer);
+    Ok(())
+}
+
+/// The lists of `peer` are read again: the server tells nobody about an own change of the order.
+fn stories_are_old(live: &LiveSession, peer: PeerId) {
+    crate::own_profile::tell_story_lists(live.bridge_state(), peer);
+}
+
+/// Posts stories to the profile or hides them there (`Stories::toggleInProfileList`).
+pub fn set_stories_in_profile(
+    live: &LiveSession,
+    peer: PeerId,
+    stories: &[i32],
+    in_profile: bool,
+) -> Result<(), String> {
+    let request = tl_fns::stories::TogglePinned {
+        peer: input_peer(live, peer).ok_or("Peer not found.")?,
+        id: stories.to_vec(),
+        pinned: in_profile,
+    };
+    // It names the ones it changed; some can have been there already.
+    let changed = invoke_rpc(live, request)?;
+    stories_are_old(live, peer);
+    agreed(!changed.is_empty())
+}
+
+/// Deletes stories (`Stories::deleteList`).
+pub fn delete_stories(live: &LiveSession, peer: PeerId, stories: &[i32]) -> Result<(), String> {
+    let request = tl_fns::stories::DeleteStories {
+        peer: input_peer(live, peer).ok_or("Peer not found.")?,
+        id: stories.to_vec(),
+    };
+    let deleted = invoke_rpc(live, request)?;
+    stories_are_old(live, peer);
+    agreed(stories.iter().all(|id| deleted.contains(id)))
+}
+
+fn agreed(answer: bool) -> Result<(), String> {
+    answer
+        .then_some(())
+        .ok_or_else(tg_app_core::user_error::no_answer_text)
 }
 
 fn story_media_video_duration(media: &tl_enums::MessageMedia) -> (bool, u32) {

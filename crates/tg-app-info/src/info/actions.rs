@@ -52,6 +52,8 @@ pub enum ProfileAction {
     OpenSavedMusic,
     /// A click on a link, a name or a tag in the description.
     OpenLink(String),
+    /// "Hide with spoiler" in the menu of the own phone number (`AddPhoneSpoilerMenu`).
+    CoverPhone(bool),
     /// The covered phone number was clicked (`PhoneWithSpoilerValue`): show it.
     ShowPhone,
     /// Open the Profile QR Card modal (`PeerQrBox`).
@@ -123,6 +125,8 @@ pub enum ProfileAction {
 pub(super) struct DetailOptions {
     /// The phone is covered.
     pub phone_covered: bool,
+    /// Whether the own phone is hidden: its menu switches that. `None` for others.
+    pub phone_hidden: Option<bool>,
     /// The phone has the button for the QR code.
     pub phone_qr: bool,
     /// The username has it.
@@ -224,8 +228,25 @@ impl ProfileActionsView {
                 } else {
                     tr::lng_info_mobile_label()
                 };
+                let row_top = ui.cursor().min;
                 let (clicked, qr_clicked) =
                     phone_row(ui, phone, &caption, collectible_phone, options, colors);
+                let row = Rect::from_min_max(row_top, ui.min_rect().max);
+                match phone_menu(ui, row, collectible_phone, options, colors) {
+                    Some(PhoneMenu::Copy) => {
+                        ui.ctx().copy_text(phone.clone());
+                        action = Some(ProfileAction::CopyValue {
+                            label: strings::PHONE_NUMBER_LABEL.to_owned(),
+                            value: phone.clone(),
+                        });
+                    }
+                    Some(PhoneMenu::Cover(on)) => action = Some(ProfileAction::CoverPhone(on)),
+                    Some(PhoneMenu::Fragment) => {
+                        let link = "https://fragment.com".to_owned();
+                        action = Some(ProfileAction::OpenLink(link));
+                    }
+                    None => {}
+                }
                 if qr_clicked {
                     action = Some(ProfileAction::OpenQrCode);
                 } else if clicked {
@@ -634,6 +655,64 @@ pub(super) fn info_value_row(
         colors.color("windowSubTextFg"),
     );
     resp.clicked()
+}
+
+/// A line of the menu of the phone number.
+enum PhoneMenu {
+    Copy,
+    /// Covers the own number, or not any more.
+    Cover(bool),
+    Fragment,
+}
+
+/// The menu of a right click on the phone number (`AddPhoneMenu`, `AddPhoneSpoilerMenu`).
+fn phone_menu(
+    ui: &Ui,
+    row: Rect,
+    is_collectible: bool,
+    options: &DetailOptions,
+    colors: &dyn Colors,
+) -> Option<PhoneMenu> {
+    // Only for the secondary button: the row below keeps its clicks.
+    let resp = ui.interact(
+        row,
+        ui.make_persistent_id("info_phone_menu"),
+        Sense::hover(),
+    );
+    let mut picked = None;
+    let at = ui.ctx().pointer_interact_pos();
+    let opens = ui.input(|input| input.pointer.secondary_clicked())
+        && at.is_some_and(|at| row.contains(at))
+        && ui.rect_contains_pointer(row);
+    egui::Popup::menu(&resp)
+        .id(resp.id.with("menu"))
+        .open_memory(opens.then_some(egui::SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .show(|ui| {
+            if ui.button(tr::lng_profile_copy_phone()).clicked() {
+                picked = Some(PhoneMenu::Copy);
+            }
+            if let Some(hidden) = options.phone_hidden {
+                let mut is_on = hidden;
+                if ui
+                    .checkbox(&mut is_on, tr::lng_context_spoiler_effect())
+                    .clicked()
+                {
+                    picked = Some(PhoneMenu::Cover(!hidden));
+                    ui.close();
+                }
+            } else if is_collectible {
+                ui.separator();
+                let link = tr::lng_info_mobile_context_menu_fragment_about_link();
+                let about = tr::lng_info_mobile_context_menu_fragment_about(&link);
+                let about = egui::RichText::new(about).color(colors.color("windowSubTextFg"));
+                if ui.link(about).clicked() {
+                    picked = Some(PhoneMenu::Fragment);
+                    ui.close();
+                }
+            }
+        });
+    picked
 }
 
 /// The phone: covered until it is clicked, and with the button for the QR code when there is no

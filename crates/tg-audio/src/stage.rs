@@ -155,7 +155,34 @@ pub fn pause_music() {
     });
 }
 
+/// A sound of another kind is heard for so long, as that of a notification: whatever plays gets
+/// quieter meanwhile (`mixer()->suppressAll`, `scheduleFaderCallback`).
+pub fn lower_music(duration_ms: i64) {
+    STAGE.with_borrow(|stage| {
+        for seat in &stage.seats {
+            seat.lower(duration_ms);
+        }
+    });
+}
+
 impl Seat {
+    fn lower(&self, duration_ms: i64) {
+        let Some(mixer) = self.mixer.upgrade() else {
+            return;
+        };
+        let Ok(mut mixer) = mixer.lock() else {
+            return;
+        };
+        // The time goes on only while something is played: what starts later must not begin quiet.
+        let kinds = [AudioType::Voice, AudioType::Song, AudioType::Video];
+        if kinds
+            .iter()
+            .any(|kind| mixer.current_state(*kind).state.is_active())
+        {
+            mixer.suppress_all(duration_ms);
+        }
+    }
+
     fn stop(&self, audio_type: AudioType) {
         if let Some(taken) = self.taken.of(audio_type) {
             taken.set(true);

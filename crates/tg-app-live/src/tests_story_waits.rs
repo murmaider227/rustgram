@@ -603,3 +603,31 @@ fn stories_are_posted_only_where_the_server_lets_one() {
     assert_eq!(live.stories_posting(), StoriesPosting::Disabled);
     assert!(!live.can_post_stories_as(me));
 }
+
+/// `Api::Stories::checkCanSend`: no story is left, or the server says why not.
+#[test]
+fn the_server_says_whether_one_more_story_is_allowed() {
+    let _background = as_background();
+    let server = Server::default();
+    let mut live = session(&server);
+    let own = live.self_peer_id();
+    let remains = |count_remains| {
+        tl_enums::stories::CanSendStoryCount::CanSendStoryCount(
+            tl_types::stories::CanSendStoryCount { count_remains },
+        )
+    };
+    type Ask = tl_fns::stories::CanSendStory;
+    server.answers::<Ask>(&remains(1));
+    assert_eq!(live.can_send_story(own), Ok(()));
+    server.answers::<Ask>(&remains(0));
+    let refused = live.can_send_story(own).expect_err("none left");
+    let poster = tg_app_core::user_error::StoryPoster::default();
+    let told = tg_app_core::user_error::story_refused(&refused, poster);
+    assert_eq!(
+        told,
+        tg_lang::tr::lng_story_limit_count_premium(50).replace("**", "")
+    );
+    server.refuses::<Ask>(400, "STORY_SEND_FLOOD_WEEKLY_86400");
+    let refused = live.can_send_story(own).expect_err("refused");
+    assert!(refused.contains("STORY_SEND_FLOOD_WEEKLY"), "{refused}");
+}

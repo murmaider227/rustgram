@@ -786,6 +786,9 @@ fn kittest_strip_add_story_opens_composer_edits_privacy_and_posts_live_story() {
         if ctor == tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID {
             return Some(Ok(true.to_bytes()));
         }
+        if ctor == tl_fns::stories::CanSendStory::CONSTRUCTOR_ID {
+            return Some(Ok(crate::send_wait::stories_left(3).to_bytes()));
+        }
         if ctor == tl_fns::stories::SendStory::CONSTRUCTOR_ID {
             let updates = tl_enums::Updates::Updates(tl_types::Updates {
                 updates: vec![tl_enums::Update::Story(tl_types::UpdateStory {
@@ -840,6 +843,7 @@ fn kittest_strip_add_story_opens_composer_edits_privacy_and_posts_live_story() {
         "an empty stories strip must not be shown"
     );
     harness.state_mut().host.open_composer();
+    crate::send_wait::wait_stories(&h.live);
     harness.step();
     harness.step();
     assert!(

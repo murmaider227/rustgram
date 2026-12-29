@@ -123,6 +123,17 @@ fn follow_time_format(ctx: &egui::Context) {
     tg_app_core::dates::follow_system_format(move || ctx.request_repaint());
 }
 
+/// Behind the lock screen of the system nothing is seen or read.
+fn follow_screen_lock(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    let watched = tg_platform::screen_lock::watch(move |locked| {
+        tg_app_core::core_types::screen_lock::set_screen_locked(&ctx, locked);
+    });
+    if let Err(err) = watched {
+        tracing::warn!(%err, "the lock screen of the system is not watched");
+    }
+}
+
 impl TgforkApp {
     /// Creates a new `TgforkApp` wired to one shared [`MockSession`].
     #[must_use]
@@ -608,6 +619,8 @@ impl DemoShell {
             self.controller.chat_read_now(),
             self.controller.chats_read_in_windows(),
         );
+        self.notify_tray
+            .set_read_direct(self.controller.direct_read_now());
         self.notify_tray.update_and_render(
             ctx,
             &self.controller.palette(),
@@ -977,6 +990,7 @@ pub fn run_app(mut config: AppConfig) -> anyhow::Result<()> {
         native_options,
         Box::new(move |cc| {
             crate::startup::profiler::mark("creator_cb_enter");
+            follow_screen_lock(&cc.egui_ctx);
             let mut app = if let Some((working_dir, data_name)) = live_target {
                 TgforkApp::new_live_prefetched(
                     cc,

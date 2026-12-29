@@ -94,6 +94,22 @@ pub struct AllowedReactions {
     pub paid_enabled: bool,
 }
 
+/// How a collectible that is worn as status colours a profile (`Data::EmojiStatusCollectible`),
+/// `0xRRGGBB`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct CollectibleColors {
+    /// The emoji of the pattern (`patternDocumentId`).
+    pub pattern_id: DocumentId,
+    /// Inner colour of the backdrop.
+    pub center: u32,
+    /// Outer colour of the backdrop.
+    pub edge: u32,
+    /// Colour of the pattern.
+    pub pattern: u32,
+    /// Colour of texts on the backdrop.
+    pub text: u32,
+}
+
 /// Peer emoji status (`EmojiStatusId` + expiration timestamp).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct EmojiStatus {
@@ -101,6 +117,8 @@ pub struct EmojiStatus {
     pub document_id: DocumentId,
     /// Optional collectible gift ID if this is a collectible emoji status.
     pub collectible_id: Option<CollectibleId>,
+    /// The colours of that gift.
+    pub colors: Option<CollectibleColors>,
     /// Optional expiration Unix timestamp (`0` = no expiry).
     pub until: TimeId,
 }

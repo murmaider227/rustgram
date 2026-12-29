@@ -27,7 +27,8 @@ use tg_mtproto::{
     Client as MtprotoClient, KeysDestroyResult, KeysDestroyer, TgTransportFactory, TransportFactory,
 };
 use tg_storage::cache::media_cache::{
-    derive_media_cache_key, register_cache_key, rekey_or_purge_cache_dir, unregister_cache_key,
+    derive_media_cache_key, read_encrypted_blob_bound, register_cache_key,
+    rekey_or_purge_cache_dir, unregister_cache_key, write_encrypted_blob_bound,
 };
 use tg_storage::peer_id::PeerId as StoragePeerId;
 use tg_storage::serialize::peer::{
@@ -416,6 +417,47 @@ pub fn record_pending_cleanup(tdata_dir: &Path, target: &Path) {
     write_pending_queue(tdata_dir, &entries);
 }
 
+/// The folder where the Mini Apps of `user` keep their data. It has another name than `user_<id>`
+/// when that one was locked at a logout and is still there: what an ended login left must not come
+/// back when the same person logs in again.
+#[must_use]
+pub fn bot_data_dir(tdata_dir: &Path, user: UserId) -> PathBuf {
+    let folder = tdata_dir.join("bot_storage");
+    let usual = format!("user_{}", user.0);
+    let other = fs::read_to_string(bot_data_note(tdata_dir, user)).unwrap_or_default();
+    let is_ours = other
+        .strip_prefix(&usual)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(is_valid_cache_generation);
+    folder.join(if is_ours { other } else { usual })
+}
+
+/// The file with the name [`bot_data_dir`] takes.
+fn bot_data_note(tdata_dir: &Path, user: UserId) -> PathBuf {
+    let name = format!("user_{}.folder", user.0);
+    tdata_dir.join("bot_storage").join(name)
+}
+
+/// Gives the Mini Apps of a new login of `user` an empty folder. `is_busy`: the usual one has the
+/// data of the ended login and cannot be deleted yet. Returns the folder.
+fn choose_bot_data_dir(
+    tdata_dir: &Path,
+    user: UserId,
+    generation: &str,
+    is_busy: bool,
+) -> std::io::Result<PathBuf> {
+    let note = bot_data_note(tdata_dir, user);
+    if is_busy {
+        fs::create_dir_all(tdata_dir.join("bot_storage"))?;
+        fs::write(&note, format!("user_{}_{generation}", user.0))?;
+    } else if let Err(err) = fs::remove_file(&note)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err);
+    }
+    Ok(bot_data_dir(tdata_dir, user))
+}
+
 /// Whoever deletes what the queue names, or takes a path out of it, holds this: a retry in the
 /// background must not delete what a new login has just begun to write.
 static CLEANUPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -425,6 +467,16 @@ fn hold_cleanups() -> std::sync::MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+#[cfg(test)]
+thread_local! {
+    /// The program ends right after the files of an account are gone.
+    static ENDS_AFTER_WIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keys of ended logins that no account has yet, encrypted with the key of the program.
+const ENDED_KEYS_FILE: &str = "ended_keys";
+const ENDED_KEYS_CONTEXT: &[u8] = b"rustgram.ended_keys.v1\0";
 
 /// Tries again to delete the data of Mini Apps that was locked at logout: the programs of the web
 /// view close their files a little after its window. Nobody has to restart for that.
@@ -1338,6 +1390,7 @@ impl AccountManager {
             self.wipe_account_files_for(index, None, index + 1 == slots);
         }
         self.wipe_folders_by_user();
+        self.forget_ended_keys();
         self.domain.reset_with_forgotten_passcode()?;
         self.start_loaded_accounts()
     }
@@ -1395,6 +1448,7 @@ impl AccountManager {
                 }
             }
         }
+        self.take_ended_keys();
 
         Ok(())
     }
@@ -1590,10 +1644,13 @@ impl AccountManager {
         if read_pending_queue(&tdata).contains(&queued) {
             leftovers.push(bot_data.clone());
         }
+        let mut is_bot_data_busy = false;
         for leftover in &leftovers {
             unregister_cache_key(leftover);
             match remove_via_tombstone(leftover) {
                 Some(busy) if busy != *leftover => record_pending_cleanup(&tdata, &busy),
+                // It stays in the queue; this login takes another one.
+                Some(busy) if busy == bot_data => is_bot_data_busy = true,
                 Some(busy) => warn!(
                     index,
                     path = %busy.display(),
@@ -1602,14 +1659,16 @@ impl AccountManager {
                 None => {}
             }
         }
+        let bot_data_now = choose_bot_data_dir(&tdata, user_id, &generation, is_bot_data_busy)?;
         // The new login owns every path of this slot now: queued retries for them must not run.
         let mut owned = leftovers;
+        owned.retain(|path| !is_bot_data_busy || *path != bot_data);
         owned.extend([
             tdata.join(&file_part),
             tdata.join("media_cache").join(&current),
             tdata.join(format!("user_{acc_data_name}")),
             tdata.join(format!("temp_{acc_data_name}")),
-            bot_data,
+            bot_data_now,
         ]);
         drop_live_pending_cleanups(&tdata, &owned);
         drop(held);
@@ -2147,6 +2206,10 @@ impl AccountManager {
             })
             .collect();
 
+        // The wipe takes the keys away, and another account gets them only after it: a program that
+        // ends in between would leave them on the servers for good.
+        self.note_ended_keys(&remaining_entries, main_dc_id);
+
         if self.domain.accounts().len() > 1 {
             // Multi-account: remove this slot completely, wipe its cache/webview/wallet/temp
             // folders, and drop its live client.
@@ -2163,7 +2226,9 @@ impl AccountManager {
                         .keys_to_destroy
                         .extend(destroy_result.remaining.iter().cloned());
                 }
-                let _ = self.save_account(active_idx);
+                if self.save_account(active_idx).is_ok() {
+                    self.forget_ended_keys();
+                }
             }
         } else {
             // Last remaining account: wipe account files (including media cache, WebView2
@@ -2185,6 +2250,7 @@ impl AccountManager {
                 self.domain
                     .storage()
                     .write_account_mtp_auth(index, &residual)?;
+                self.forget_ended_keys();
             }
 
             let _ = self.domain.remove_redundant_accounts()?;
@@ -2266,6 +2332,73 @@ impl AccountManager {
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
+
+    /// The file with the keys of ended logins, and what encrypts it.
+    fn ended_keys_file(&self) -> Option<(PathBuf, StorageEncryptionKey)> {
+        let storage = self.domain.storage();
+        let key = derive_media_cache_key(storage.local_key()?, ENDED_KEYS_FILE);
+        Some((storage.tdata_path().join(ENDED_KEYS_FILE), key))
+    }
+
+    fn note_ended_keys(&self, keys: &[MtpAuthKeyEntry], main_dc_id: DcId) {
+        let Some((path, key)) = self.ended_keys_file().filter(|_| !keys.is_empty()) else {
+            return;
+        };
+        let note = MtpAuthorization {
+            user_id: 0,
+            main_dc_id,
+            keys: Vec::new(),
+            keys_to_destroy: keys.to_vec(),
+        };
+        let written =
+            write_encrypted_blob_bound(&path, &key, ENDED_KEYS_CONTEXT, &note.serialize());
+        if let Err(err) = written {
+            warn!(error = %err, "the keys of an ended login are not noted");
+        }
+    }
+
+    fn forget_ended_keys(&self) {
+        let _ = fs::remove_file(self.domain.storage().tdata_path().join(ENDED_KEYS_FILE));
+    }
+
+    /// Takes over the keys of a login whose end was cut short: they are destroyed like all others
+    /// that wait ([`Self::destroy_pending_keys`]).
+    fn take_ended_keys(&mut self) {
+        let Some((path, key)) = self.ended_keys_file().filter(|(path, _)| path.exists()) else {
+            return;
+        };
+        let note = read_encrypted_blob_bound(&path, &key, ENDED_KEYS_CONTEXT)
+            .and_then(|bytes| MtpAuthorization::deserialize(&bytes));
+        let note = match note {
+            Ok(note) => note,
+            Err(err) => {
+                // Written half, or under a key nobody has any more.
+                warn!(error = %err, "the note about the keys of an ended login is not readable");
+                self.forget_ended_keys();
+                return;
+            }
+        };
+        let Some(index) = self.domain.active_index() else {
+            return;
+        };
+        let Some(live) = self.live_accounts.get_mut(&index) else {
+            return;
+        };
+        // An account that still has the login ends it by itself.
+        let own = live.client.export_persistent_keys();
+        for entry in note.keys_to_destroy {
+            let is_same = |(dc, key): &(DcId, AuthKey)| {
+                *dc == entry.dc_id && key.key_id_u64() == entry.key.key_id_u64()
+            };
+            if !own.iter().any(is_same) && !live.keys_to_destroy.iter().any(is_same) {
+                live.keys_to_destroy.push((entry.dc_id, entry.key));
+            }
+        }
+        match self.save_account(index) {
+            Ok(_) => self.forget_ended_keys(),
+            Err(err) => warn!(error = %err, "the keys of an ended login wait for the next start"),
+        }
+    }
 
     async fn run_keys_destroyer(
         &self,
@@ -2436,7 +2569,9 @@ impl AccountManager {
         if let Some(uid) = user_id
             && uid.0 != 0
         {
+            targets.push(bot_data_dir(tdata, uid));
             targets.push(tdata.join("bot_storage").join(format!("user_{}", uid.0)));
+            targets.push(bot_data_note(tdata, uid));
         }
         if is_last_account {
             targets.push(tdata.join("webview_profiles"));
@@ -2463,6 +2598,10 @@ impl AccountManager {
         // account in this slot does not start from the old map, prefs or self user.
         if base_dir.exists() {
             clear_name("map", &base_dir);
+        }
+        #[cfg(test)]
+        if ENDS_AFTER_WIPE.get() {
+            panic!("the program ends here");
         }
     }
 

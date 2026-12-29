@@ -1673,6 +1673,20 @@ impl StoriesBackend for LiveSession {
         !crate::box_work::may_wait()
     }
 
+    fn can_send_story(&mut self, peer: DataPeerId) -> Result<(), String> {
+        let peer = self
+            .resolve_story_input_peer(peer)
+            .ok_or_else(|| format!("Unknown story peer {}", peer.raw()))?;
+        let tl_enums::stories::CanSendStoryCount::CanSendStoryCount(answer) =
+            self.invoke_stories_rpc(tl_fns::stories::CanSendStory { peer })?;
+        if answer.count_remains > 0 {
+            Ok(())
+        } else {
+            // `CanSendStory::Type::CountLimit`.
+            Err("RPC error 400: STORIES_TOO_MUCH".to_owned())
+        }
+    }
+
     fn take_notes(&mut self) -> Vec<String> {
         let state = stories_state_for(self);
         let notes = state.lock().map(|mut g| std::mem::take(&mut g.notes));

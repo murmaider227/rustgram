@@ -820,3 +820,60 @@ fn closing_the_program_keeps_a_note_about_stars_that_were_not_sent() {
     assert!(note.contains("Shop: 5 Stars"), "{note}");
     assert!(sent(&server).is_empty());
 }
+
+/// The server never took the name, so only the file of the account knows it.
+#[test]
+fn a_chosen_name_outlives_a_restart() {
+    let folder = tempfile::tempdir().expect("folder");
+    let key = tg_storage::DomainStorage::create_fresh(folder.path(), "data")
+        .expect("domain")
+        .local_key()
+        .clone();
+    let start = || {
+        let (server, live) = channel(Duration::from_millis(50));
+        let storage =
+            tg_storage::AccountStorage::open(folder.path(), "data", 0, key.clone()).expect("open");
+        live.attach_drafts_store(storage.drafts_store());
+        assert!(live.flush_drafts(SOON), "the file is read");
+        server.answers::<Privacy>(&seen(tl_enums::PaidReactionPrivacy::Default));
+        server.answers::<Send>(&updates());
+        (server, live)
+    };
+    let (server, mut live) = start();
+    server.refuses::<Send>(400, "BALANCE_TOO_LOW");
+    click_as(&mut live, 7, 5, HIDDEN);
+    settled(&live);
+    assert!(live.flush_drafts(SOON));
+    drop(live);
+
+    let (server, mut live) = start();
+    assert_eq!(live.paid_shown(post(7)), HIDDEN);
+    click(&mut live, 8, 1);
+    click(&mut live, 7, 1);
+    settled(&live);
+    assert!(sent(&server).iter().all(|s| s.private == TL_HIDDEN));
+    assert_eq!(sent(&server).len(), 2);
+    assert!(live.flush_drafts(SOON));
+    drop(live);
+
+    // The server has it now: the file holds nothing that could go against a choice made elsewhere.
+    let (_server, live) = start();
+    assert_eq!(live.paid_shown(post(7)), None);
+}
+
+/// The last choice counts for the next post, also when an older one never reached the server.
+#[test]
+fn a_name_chosen_later_ends_an_older_anonymity() {
+    let (server, mut live) = channel(Duration::from_millis(50));
+    server.answers::<Privacy>(&seen(tl_enums::PaidReactionPrivacy::Default));
+    server.refuses::<Send>(400, "BALANCE_TOO_LOW");
+    click_as(&mut live, 7, 1, HIDDEN);
+    settled(&live);
+    server.answers::<Send>(&updates());
+    click_as(&mut live, 8, 1, Some(PaidReactionPrivacy::Default));
+    settled(&live);
+    assert!(wait_until(
+        || live.paid_shown(post(9)) == Some(PaidReactionPrivacy::Default)
+    ));
+    assert_eq!(live.paid_shown(post(7)), HIDDEN);
+}

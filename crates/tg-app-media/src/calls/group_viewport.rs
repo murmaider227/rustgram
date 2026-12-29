@@ -4,6 +4,7 @@
 //! `Telegram/SourceFiles/calls/group/calls_group_viewport_tile.cpp`.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use tg_app_core::button_text::{button_width, paint_button_label};
 use tg_calls::{VideoEndpoint, VideoEndpointType, VideoQuality};
 use tg_lang::tr;
 
@@ -598,21 +599,27 @@ pub fn render_group_viewport(
 
         // Top overlay controls (Back + Pin/Unpin) when viewing a spotlighted tile among >= 2 tiles.
         if is_large && has_two_or_more {
+            let font = FontId::proportional(12.0);
+            let room = (screen_rect.width() - 40.0) / 2.0;
+            // The arrow stands before the words.
+            let back = tr::lng_create_group_back();
+            let back_w = button_width(&painter, &back, &font, 57.0, room - 15.0) + 15.0;
             let back_rect = Rect::from_min_size(
                 Pos2::new(screen_rect.left() + 14.0, screen_rect.top() + 14.0),
-                Vec2::new(72.0, 26.0),
+                Vec2::new(back_w, 26.0),
             );
             let pin_label = if snapshot.large_video_pinned {
                 strings::UNPIN_LABEL
             } else {
                 strings::PIN_LABEL
             };
+            let pin_w = button_width(&painter, pin_label, &font, 64.0, room);
             let pin_rect = Rect::from_min_size(
-                Pos2::new(screen_rect.right() - 78.0, screen_rect.top() + 14.0),
-                Vec2::new(64.0, 26.0),
+                Pos2::new(screen_rect.right() - 14.0 - pin_w, screen_rect.top() + 14.0),
+                Vec2::new(pin_w, 26.0),
             );
 
-            paint_back_tile_pill(&painter, back_rect, &tr::lng_create_group_back(), palette);
+            paint_back_tile_pill(&painter, back_rect, &back, palette);
             paint_tile_pill(&painter, pin_rect, pin_label, palette);
 
             if resp.clicked()
@@ -646,13 +653,10 @@ fn paint_back_tile_pill(painter: &Painter, rect: Rect, text: &str, palette: &Cal
         13.0,
         palette.group_video_text_fg,
     );
-    painter.text(
-        Pos2::new(rect.left() + 25.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(12.0),
-        palette.group_video_text_fg,
-    );
+    let mut words = rect;
+    words.set_left(rect.left() + 15.0);
+    let ink = palette.group_video_text_fg;
+    paint_button_label(painter, words, text, FontId::proportional(12.0), ink);
 }
 
 fn paint_tile_pill(painter: &Painter, rect: Rect, text: &str, palette: &CallPalette) {
@@ -661,13 +665,8 @@ fn paint_tile_pill(painter: &Painter, rect: Rect, text: &str, palette: &CallPale
         CornerRadius::same(13),
         Color32::from_rgba_unmultiplied(18, 22, 27, 175),
     );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(12.0),
-        palette.group_video_text_fg,
-    );
+    let ink = palette.group_video_text_fg;
+    paint_button_label(painter, rect, text, FontId::proportional(12.0), ink);
 }
 
 fn paint_video_tile(

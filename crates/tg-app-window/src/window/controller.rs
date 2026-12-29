@@ -19,7 +19,8 @@ use crate::mock_session::{MockSession, SharedSessionHandle, session_peers};
 use crate::window::chat_preview::{SavedWindowsManager, WindowShellExtras};
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
 use crate::window::deep_links::{
-    DeepLinkOutcome, DeepLinkOverlayRequest, dispatch_unauthenticated_deep_link, split_fragment,
+    AttachBot, AttachBotLink, DeepLinkOutcome, DeepLinkOverlayRequest,
+    dispatch_unauthenticated_deep_link, split_fragment,
 };
 use crate::window::layer_stack::{LayerAction, LayerStack, ModalBox};
 use crate::window::lock_widgets::{PasscodeLockAction, PasscodeLockWidget};
@@ -39,7 +40,7 @@ use tg_app_core::stand_in::settings::{ShellSettings, WindowPosition};
 use tg_app_core::stand_in::strings::{Strings, TgLangStrings};
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{AuthUser, FilterId, MsgId, PeerId};
-use tg_app_core::webview::backend::MiniAppOrigin;
+use tg_app_core::webview::backend::{MiniAppOrigin, MiniAppSource};
 use tg_app_history::history::HistoryWidget;
 use tg_app_history::history::backend::{HistoryBackend, HistoryMedia};
 use tg_app_history::history::delete_box::{DeleteConfirmAction, DeleteConfirmBoxState};
@@ -121,6 +122,12 @@ pub enum WebViewHostRequest {
 /// Something with a link that waits for the server.
 #[derive(Debug, Clone)]
 enum WaitingLink {
+    /// `?attach=<bot>`: its page opens in the chat of the link.
+    AttachBot {
+        /// The name of the bot.
+        name: String,
+        link: AttachBotLink,
+    },
     /// `#tag@channel`: the tag is searched in the chat with that name.
     SearchTag {
         tag: String,
@@ -185,6 +192,10 @@ pub struct WindowController {
     pending_overlay_requests: Vec<DeepLinkOverlayRequest>,
     /// The link that is opened when the server has answered, and the chat it was clicked in.
     waiting_link: Option<(LinkQuestion, WaitingLink, PeerId)>,
+    /// The chat the last link was clicked in; `None` for one from outside a chat.
+    clicked_in: Option<PeerId>,
+    /// The next link is one of this chat.
+    next_click_in: Option<PeerId>,
     /// The code of a phone number on its way: the question, the number, the hash and the code.
     waiting_phone_code: Option<(LinkQuestion, String, String, String)>,
     /// Logins the person agreed to, without an answer.
@@ -338,6 +349,8 @@ impl WindowController {
             pending_webview_requests: Vec::new(),
             pending_overlay_requests: Vec::new(),
             waiting_link: None,
+            clicked_in: None,
+            next_click_in: None,
             waiting_phone_code: None,
             waiting_logins: Vec::new(),
             pending_login_code: None,
@@ -807,8 +820,15 @@ impl WindowController {
             .active_focused_peer()
             .zip(self.active_focused_topic())?;
         let history = self.main_widget.history();
-        // The people of the direct messages of a channel are not told apart.
+        // Of direct messages of a channel: [`Self::direct_read_now`].
         (!history.is_monoforum_open() && history.list().reads_new_messages()).then_some(place)
+    }
+
+    /// The same for the direct messages of one person to a channel: the chat and the person.
+    #[must_use]
+    pub fn direct_read_now(&self) -> Option<(PeerId, PeerId)> {
+        self.active_focused_peer()?;
+        self.main_widget.history().direct_read_now()
     }
 
     /// The same for the separate windows.
@@ -1418,6 +1438,7 @@ impl WindowController {
         if self.is_passcode_locked() {
             return;
         }
+        self.clicked_in = self.next_click_in.take();
         // A tag in a text outside a chat. The address of a text link is what its author wrote,
         // never one of our own.
         if !is_hidden
@@ -1443,7 +1464,8 @@ impl WindowController {
         let question = match &link {
             WaitingLink::Open { url, .. } => crate::window::deep_links::question_of_link(url),
             WaitingLink::Join { hash, .. } => Some(LinkQuestion::Join(hash.clone())),
-            WaitingLink::SearchTag { username, .. } => {
+            WaitingLink::SearchTag { username, .. }
+            | WaitingLink::AttachBot { name: username, .. } => {
                 Some(LinkQuestion::Username(username.clone(), None))
             }
         };
@@ -1462,6 +1484,16 @@ impl WindowController {
                 telegram_only,
             } => self.open_answered_link(&url, is_hidden, force_confirm, telegram_only),
             WaitingLink::Join { hash, is_group } => self.join_answered(&hash, is_group, true),
+            WaitingLink::AttachBot { name, link } => {
+                let bot = self.session_backend.resolve_username_remote(&name, None);
+                match bot {
+                    Ok(bot) => self.open_attach_bot(bot, link),
+                    Err(err) => {
+                        let text = tg_app_core::user_error::toast_error("deep links", &err);
+                        self.layer_stack.show_toast(text);
+                    }
+                }
+            }
             WaitingLink::SearchTag { tag, username } => {
                 match self
                     .session_backend
@@ -1528,7 +1560,9 @@ impl WindowController {
                 }
                 // The person went to another chat meanwhile: that one stays on screen.
                 WaitingLink::Join { hash, is_group } => self.join_answered(&hash, is_group, false),
-                WaitingLink::Open { .. } | WaitingLink::SearchTag { .. } => {}
+                WaitingLink::Open { .. }
+                | WaitingLink::SearchTag { .. }
+                | WaitingLink::AttachBot { .. } => {}
             }
         }
         if let Some(media) = self.waiting_media.take()
@@ -1888,6 +1922,12 @@ impl WindowController {
             } => {
                 self.open_mini_app_from_link(bot_id, None, start_param, MiniAppOrigin::default());
             }
+            DeepLinkOutcome::OpenAttachBot(link) => match link.bot.clone() {
+                AttachBot::Name(name) => {
+                    self.open_when_answered(WaitingLink::AttachBot { name, link });
+                }
+                AttachBot::Peer(bot) => self.open_attach_bot(bot, link),
+            },
             DeepLinkOutcome::OpenInstantView { url, fragment } => {
                 self.pending_webview_requests
                     .push(WebViewHostRequest::OpenInstantView {
@@ -2217,6 +2257,66 @@ impl WindowController {
             });
     }
 
+    /// `WebViewInstance::requestWithMenuAdd`, `maybeChooseAndRequestButton`: the page opens in the
+    /// chat of the link, in one the person chooses, or in the chat with the person the link was
+    /// clicked at.
+    fn open_attach_bot(&mut self, bot: PeerId, link: AttachBotLink) {
+        let known = self.attach_menu_bot(bot);
+        let choose = match &known {
+            Some(known) => link.choose & known.peer_types,
+            None => link.choose,
+        };
+        if choose.is_empty() {
+            let clicked_in = self
+                .clicked_in
+                .filter(|chat| chat.kind() == tg_app_core::stand_in::types::PeerKind::User);
+            let chat = link.chat.or(clicked_in).unwrap_or(bot);
+            self.open_attach_bot_in(bot, chat, link.start_param);
+            return;
+        }
+        let state = PeerListBoxState::new(
+            tg_lang::tr::lng_inline_switch_choose(),
+            tg_lang::tr::lng_continue(),
+            PeerSelectionMode::Single,
+            PeerListPurpose::AttachBot {
+                bot_id: bot,
+                start_param: link.start_param,
+                peer_types: choose,
+            },
+        );
+        self.media_overlay.close();
+        self.box_host
+            .push_immediate(BoxKind::PeerList(state), &self.theme_manager);
+    }
+
+    /// Asks first whether the bot is to be added to the menu, when it is not there yet.
+    fn open_attach_bot_in(&mut self, bot: PeerId, chat: PeerId, start_param: Option<String>) {
+        let mut origin = MiniAppOrigin::in_chat(MiniAppSource::AttachMenu, chat);
+        if self.attach_menu_bot(bot).is_some_and(|bot| !bot.inactive) {
+            self.open_bot_mini_app_with_params(bot, None, start_param, origin);
+            return;
+        }
+        origin.adds_to_menu = true;
+        let name = self.peer_display_name(bot);
+        self.media_overlay.close();
+        self.box_host.push_immediate(
+            BoxKind::MiniAppOpenConfirm(MiniAppOpenConfirmBoxState::new(
+                bot,
+                name,
+                None,
+                start_param,
+                origin,
+            )),
+            &self.theme_manager,
+        );
+    }
+
+    fn attach_menu_bot(&mut self, bot: PeerId) -> Option<tg_bots::mini_app::AttachMenuBot> {
+        let bots = self.session_backend.as_bots_backend_mut()?;
+        let id = tg_bots::stand_in::UserId(bot.bare());
+        bots.load_attach_menu().find(id).cloned()
+    }
+
     /// Opens a Mini App requested by a link: unless the user already confirmed this bot, shows
     /// the `confirmOpen` box first (`bot_attach_web_view.cpp:1148-1181`). Like tdesktop's clicked
     /// links (`botAppForceConfirmation`), being verified does not skip the box.
@@ -2528,12 +2628,24 @@ impl WindowController {
         }
     }
 
+    /// The direct messages of `person` to the channel of `peer_id`, which is open.
+    pub fn open_direct_messages_of(&mut self, peer_id: PeerId, person: PeerId) {
+        if self.root_screen == RootScreen::Main {
+            let title = self.peer_display_name(peer_id);
+            let history = self.main_widget.history_mut();
+            history.open_direct_messages_of(peer_id, title, person);
+        }
+    }
+
     /// Processes any pending notification clicks (`NotifyBackend::open_chat`) queued on the shared session.
     pub fn poll_notification_opens(&mut self, ctx: Option<&egui::Context>) {
         let opens = self.session_backend.take_pending_chat_opens();
         for open in opens {
             let to = (open.peer_id, open.topic_root_id);
             self.open_chat_from_notification(to.0, to.1, open.msg_id, open.draft, ctx);
+            if let Some(person) = open.person {
+                self.open_direct_messages_of(open.peer_id, person);
+            }
         }
     }
 
@@ -3503,7 +3615,10 @@ impl WindowController {
             // `Sticker::link`: the clicked sticker's pack (`StickerSetBox` for
             // `inputStickerSetID`); a failed lookup is "Sticker set not found." (TGB-3126).
             MainWidgetAction::OpenStickerSet(set) => self.open_set_of_sticker(ctx, set),
-            MainWidgetAction::OpenLink(url) => self.open_link(&url),
+            MainWidgetAction::OpenLink(url) => {
+                self.next_click_in = Some(self.chat_on_screen());
+                self.open_link(&url);
+            }
             MainWidgetAction::SearchTag(tag) => self.search_tag(tag, None),
             MainWidgetAction::OpenFile {
                 peer_id,
@@ -4508,6 +4623,11 @@ impl WindowController {
                 self.open_when_answered(WaitingLink::Join { hash, is_group });
             }
             BoxEvent::TermsResolved { .. } => {}
+            BoxEvent::AttachBotChatChosen {
+                bot_id,
+                chat,
+                start_param,
+            } => self.open_attach_bot_in(bot_id, chat, start_param),
             BoxEvent::SwitchInlinePeerChosen {
                 target_peer,
                 bot_id,
@@ -4594,8 +4714,11 @@ impl WindowController {
                 start_param,
                 origin,
             } => {
-                self.trusted_open_webview.insert(bot_id);
-                self.session_backend.trust_mini_app_bot(bot_id);
+                // Being in the menu is something else than being trusted with every link.
+                if !origin.adds_to_menu {
+                    self.trusted_open_webview.insert(bot_id);
+                    self.session_backend.trust_mini_app_bot(bot_id);
+                }
                 self.open_bot_mini_app_with_params(bot_id, url, start_param, origin);
             }
             BoxEvent::BotStartConfirmed {

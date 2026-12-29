@@ -20,6 +20,7 @@ pub mod gift_auction;
 pub mod gift_box;
 pub mod gift_card;
 pub mod gift_flow;
+mod gift_premium;
 pub mod gift_resale;
 mod gift_transfer;
 pub mod giveaways_ui;
@@ -661,8 +662,9 @@ impl PaymentsScreenHost {
         }
         self.invoice_target = Some(trimmed.to_owned());
         self.drop_checkout();
-        let is_message = trimmed.starts_with("msg:") || trimmed.starts_with("receipt:");
-        self.open_invoice = (!is_message).then(|| trimmed.to_owned());
+        let is_ours = ["msg:", "receipt:", "premium:"];
+        let is_ours = is_ours.iter().any(|kind| trimmed.starts_with(kind));
+        self.open_invoice = (!is_ours).then(|| trimmed.to_owned());
         self.links.push(PaymentsScreen::Checkout);
         self.select_screen(PaymentsScreen::Checkout);
         self.link_opened(PaymentsScreen::Checkout)
@@ -1142,6 +1144,11 @@ impl PaymentsScreenHost {
             }
             Some(FlowEnd::Sent(peer, note)) => self.sent_gift = Some((peer, note)),
             Some(FlowEnd::Premium) => self.select_screen(PaymentsScreen::Premium),
+            Some(FlowEnd::Stars) => self.select_screen(PaymentsScreen::Stars),
+            Some(FlowEnd::Invoice(invoice)) => {
+                // Its failure is told by the page of the form.
+                let _ = self.open_invoice(&invoice);
+            }
             None => {}
         }
     }

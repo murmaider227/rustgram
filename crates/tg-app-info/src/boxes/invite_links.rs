@@ -26,6 +26,7 @@ use crate::boxes::{BoxEvent, waits};
 use crate::info::backend::{
     AdminWithInvitesEntry, InfoBackend, InviteImporterInfo, InviteLinkInfo, InviteLinkRequest,
 };
+use tg_app_core::button_text::{button_width, paint_button_label};
 use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
@@ -914,15 +915,20 @@ impl EditInviteLinksBoxState {
         }
 
         let right_x = rect.max.x - INVITE_LINKS_SCROLLBAR_GUTTER;
-        let btn1_rect = Rect::from_center_size(
-            Pos2::new(right_x - 28.0, rect.center().y),
-            Vec2::new(52.0, 26.0),
-        );
         let btn1_lbl = if is_revoked {
             &tg_lang::tr::lng_box_delete()
         } else {
             &tg_lang::tr::lng_group_invite_context_revoke()
         };
+        let font = FontId::new(11.5, family_semibold());
+        let place = |label: &str, right: f32, min: f32| {
+            let width = button_width(ui.painter(), label, &font, min, rect.width() / 4.0);
+            let corner = Pos2::new(right - width, rect.center().y - 13.0);
+            Rect::from_min_size(corner, Vec2::new(width, 26.0))
+        };
+        let btn1_rect = place(btn1_lbl, right_x - 2.0, 52.0);
+        let edit = tg_lang::tr::lng_proxy_menu_edit();
+        let edit_rect = place(&edit, btn1_rect.min.x - 7.0, 42.0);
         let btn1_resp = ui.interact(
             btn1_rect,
             ui.make_persistent_id(("inv_row_act1", &link.link)),
@@ -939,13 +945,8 @@ impl EditInviteLinksBoxState {
                 colors.color("windowBgRipple"),
             );
         }
-        ui.painter().text(
-            btn1_rect.center(),
-            Align2::CENTER_CENTER,
-            btn1_lbl,
-            FontId::new(11.5, family_semibold()),
-            colors.color("attentionButtonFg"),
-        );
+        let ink = colors.color("attentionButtonFg");
+        paint_button_label(ui.painter(), btn1_rect, btn1_lbl, font.clone(), ink);
         if btn1_resp.clicked() {
             let url = link.link.clone();
             self.ask_change(move |state, backend| {
@@ -959,10 +960,6 @@ impl EditInviteLinksBoxState {
 
         let mut text_right = btn1_rect.min.x - 6.0;
         if !is_revoked {
-            let edit_rect = Rect::from_center_size(
-                Pos2::new(text_right - 22.0, rect.center().y),
-                Vec2::new(42.0, 26.0),
-            );
             let edit_resp = ui.interact(
                 edit_rect,
                 ui.make_persistent_id(("inv_row_edit", &link.link)),
@@ -979,13 +976,8 @@ impl EditInviteLinksBoxState {
                     colors.color("windowBgRipple"),
                 );
             }
-            ui.painter().text(
-                edit_rect.center(),
-                Align2::CENTER_CENTER,
-                tg_lang::tr::lng_proxy_menu_edit(),
-                FontId::new(11.5, family_semibold()),
-                colors.color("windowActiveTextFg"),
-            );
+            let ink = colors.color("windowActiveTextFg");
+            paint_button_label(ui.painter(), edit_rect, &edit, font, ink);
             if edit_resp.clicked() {
                 self.open_edit_form(link);
                 action = Some(InviteLinksBoxAction::RefreshModal);
@@ -1303,8 +1295,23 @@ fn render_importer_row(
         user.user_id.0,
     );
 
+    let font = FontId::new(11.0, family_semibold());
+    let dismiss = tg_lang::tr::lng_group_requests_dismiss();
+    let buttons = show_request_buttons.then(|| {
+        let place = |label: &str, right: f32, min: f32| {
+            let width = button_width(ui.painter(), label, &font, min, rect.width() / 3.0);
+            let corner = Pos2::new(right - width, rect.center().y - 12.0);
+            Rect::from_min_size(corner, Vec2::new(width, 24.0))
+        };
+        let right = rect.max.x - INVITE_LINKS_SCROLLBAR_GUTTER;
+        let rej_rect = place(&dismiss, right, 54.0);
+        (place("Approve", rej_rect.min.x - 6.0, 60.0), rej_rect)
+    });
+    let text_end = buttons.map_or(rect.max.x, |(accept, _)| accept.min.x - 6.0);
+    let of_text = Rect::from_min_max(rect.min, Pos2::new(text_end, rect.max.y));
+    let words = ui.painter().with_clip_rect(of_text);
     let text_x = av_rect.max.x + 10.0;
-    ui.painter().text(
+    words.text(
         Pos2::new(text_x, rect.min.y + 6.0),
         Align2::LEFT_TOP,
         &user.name,
@@ -1319,7 +1326,7 @@ fn render_importer_row(
     } else {
         "Joined via invite link".to_owned()
     };
-    ui.painter().text(
+    words.text(
         Pos2::new(text_x, rect.min.y + 24.0),
         Align2::LEFT_TOP,
         sub,
@@ -1327,18 +1334,7 @@ fn render_importer_row(
         colors.color("windowSubTextFg"),
     );
 
-    if show_request_buttons {
-        let rej_rect = Rect::from_center_size(
-            Pos2::new(
-                rect.max.x - INVITE_LINKS_SCROLLBAR_GUTTER - 27.0,
-                rect.center().y,
-            ),
-            Vec2::new(54.0, 24.0),
-        );
-        let acc_rect = Rect::from_center_size(
-            Pos2::new(rej_rect.min.x - 36.0, rect.center().y),
-            Vec2::new(60.0, 24.0),
-        );
+    if let Some((acc_rect, rej_rect)) = buttons {
         let acc_resp = ui.interact(
             acc_rect,
             ui.make_persistent_id(("inv_imp_acc", user.user_id.0)),
@@ -1352,13 +1348,8 @@ fn render_importer_row(
             CornerRadius::same(6),
             colors.color("activeButtonBg"),
         );
-        ui.painter().text(
-            acc_rect.center(),
-            Align2::CENTER_CENTER,
-            "Approve",
-            FontId::new(11.0, family_semibold()),
-            Color32::WHITE,
-        );
+        let white = Color32::WHITE;
+        paint_button_label(ui.painter(), acc_rect, "Approve", font.clone(), white);
         if acc_resp.clicked() {
             decision = Some(true);
         }
@@ -1376,13 +1367,8 @@ fn render_importer_row(
             CornerRadius::same(6),
             colors.color("windowBgOver"),
         );
-        ui.painter().text(
-            rej_rect.center(),
-            Align2::CENTER_CENTER,
-            tg_lang::tr::lng_group_requests_dismiss(),
-            FontId::new(11.0, family_semibold()),
-            colors.color("attentionButtonFg"),
-        );
+        let ink = colors.color("attentionButtonFg");
+        paint_button_label(ui.painter(), rej_rect, &dismiss, font, ink);
         if rej_resp.clicked() {
             decision = Some(false);
         }

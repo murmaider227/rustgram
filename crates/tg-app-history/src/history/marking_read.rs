@@ -10,6 +10,8 @@
 
 use std::time::Duration;
 
+use tg_app_core::core_types::screen_lock::is_screen_locked;
+
 /// `offlineIdleTimeout` default (`help.getConfig`, 30 s, same as
 /// `tg_api::DEFAULT_OFFLINE_IDLE_TIMEOUT_MS`): after this long without input the user counts as
 /// idle and nothing is marked read.
@@ -24,6 +26,8 @@ pub struct WindowReadState {
     pub minimized: bool,
     /// A box, layer, menu, the media viewer or another overlay covers the chat (`_layer`).
     pub covered: bool,
+    /// The screen of the system is locked.
+    pub screen_locked: bool,
     /// Time since the last user input anywhere in the OS, when known.
     pub idle: Option<Duration>,
 }
@@ -34,6 +38,7 @@ pub fn marking_as_read(state: WindowReadState) -> bool {
     state.focused
         && !state.minimized
         && !state.covered
+        && !state.screen_locked
         && state.idle.is_none_or(|idle| idle < OFFLINE_IDLE_TIMEOUT)
 }
 
@@ -58,6 +63,7 @@ pub fn window_marking_as_read(ctx: &egui::Context, covered: bool) -> bool {
         focused,
         minimized,
         covered,
+        screen_locked: is_screen_locked(ctx),
         idle: Some(idle),
     })
 }
@@ -140,6 +146,7 @@ mod tests {
             focused: true,
             minimized: false,
             covered: false,
+            screen_locked: false,
             idle: Some(Duration::from_secs(1)),
         }
     }
@@ -164,6 +171,10 @@ mod tests {
             ..present()
         }));
         assert!(!marking_as_read(WindowReadState {
+            screen_locked: true,
+            ..present()
+        }));
+        assert!(!marking_as_read(WindowReadState {
             idle: Some(OFFLINE_IDLE_TIMEOUT),
             ..present()
         }));
@@ -171,6 +182,28 @@ mod tests {
             idle: Some(Duration::from_secs(70)),
             ..present()
         }));
+    }
+
+    /// The window keeps its focus behind the lock screen, and nobody has been away for long yet.
+    #[test]
+    fn nothing_is_read_behind_the_lock_screen() {
+        use tg_app_core::core_types::screen_lock::set_screen_locked;
+        let ctx = egui::Context::default();
+        let marks = || {
+            let input = egui::RawInput {
+                focused: true,
+                ..egui::RawInput::default()
+            };
+            let mut marks = false;
+            let mut out = ctx.run_ui(input, |ui| marks = window_marking_as_read(ui.ctx(), false));
+            out.textures_delta.clear();
+            marks
+        };
+        assert!(marks());
+        set_screen_locked(&ctx, true);
+        assert!(!marks());
+        set_screen_locked(&ctx, false);
+        assert!(marks());
     }
 
     #[test]

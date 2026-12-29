@@ -1752,6 +1752,7 @@ impl InfoWrapWidget {
     pub(super) fn is_card_open(&self) -> bool {
         self.own.album_name.is_some()
             || self.own.delete_album.is_some()
+            || self.own.acts.is_asking()
             || self.delete_own_photo_draft.is_some()
             || self.personal_channel_picker_open
     }
@@ -1821,6 +1822,8 @@ impl InfoWrapWidget {
     ) {
         let peer_id = peer.id;
         match action {
+            // Only the own cover has them, and [`Self::own_cover`] answers them.
+            CoverAction::Rating | CoverAction::Gift(_) => {}
             CoverAction::Button(button) => {
                 let act = match button {
                     CoverButton::Message => Some(ProfileAction::SendMessage(peer_id)),
@@ -1973,7 +1976,7 @@ impl InfoWrapWidget {
                 self.push_section(InfoSection::SavedMusic { peer_id: peer.id });
             }
             ProfileAction::OpenLink(url) => events.push(InfoWrapEvent::OpenLink(url)),
-            ProfileAction::ShowPhone => {}
+            ProfileAction::ShowPhone | ProfileAction::CoverPhone(_) => {}
             ProfileAction::OpenQrCode => events.push(InfoWrapEvent::OpenPeerQr(peer.id)),
             ProfileAction::OpenEmojiUserpic => {
                 events.push(InfoWrapEvent::OpenEmojiUserpic(peer.id))
@@ -2244,7 +2247,9 @@ impl InfoWrapWidget {
             Card::DeleteOwnPhoto => self.delete_own_photo_draft.as_mut().map(|d| &mut d.error),
             Card::ContactPhoto => self.contact_photo_draft.as_mut().map(|d| &mut d.error),
             Card::AlbumName => self.own.album_name.as_mut().map(|d| &mut d.error),
-            Card::DeleteAlbum | Card::AlbumStories => Some(&mut self.own.card_error),
+            Card::DeleteAlbum | Card::AlbumStories | Card::Stories => {
+                Some(&mut self.own.card_error)
+            }
         };
         if let Some(error) = error {
             *error = Some(text);
@@ -2262,6 +2267,7 @@ impl InfoWrapWidget {
         self.contact_photo_draft = None;
         self.own.album_name = None;
         self.own.delete_album = None;
+        self.own.acts.close();
         self.own.card_error = None;
     }
 

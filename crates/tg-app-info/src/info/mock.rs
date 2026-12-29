@@ -194,6 +194,8 @@ pub struct MockBackend {
     pub profile_extras: ProfileExtrasMockStore,
     /// The own profile in place of the made-up one.
     pub own_page: Option<tg_app_core::info::own_profile::OwnProfile>,
+    /// How the own phone was covered last.
+    pub phone_covered: Option<bool>,
     /// WP-27 communities, managed bots, moderation, welcome messages, and anti-spam mock store.
     pub communities: CommunitiesMockStore,
     /// The server a test can slow down or let refuse.
@@ -1087,6 +1089,7 @@ impl MockBackend {
                 mock_peers::CHANNEL_DIGEST,
             ),
             own_page: None,
+            phone_covered: None,
             profile_extras: ProfileExtrasMockStore::new_for_peers(
                 mock_peers::SAVED_MESSAGES,
                 mock_peers::USER_MIRA,
@@ -2379,6 +2382,13 @@ impl InfoBackend for MockBackend {
         ]
     }
 
+    fn cover_own_phone(&mut self, covered: bool) {
+        self.phone_covered = Some(covered);
+        if let Some(own) = &mut self.own_page {
+            own.phone_hidden = covered;
+        }
+    }
+
     fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
         self.profile_extras.create_story_album(peer_id, title)
     }
@@ -2397,6 +2407,43 @@ impl InfoBackend for MockBackend {
 
     fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
         self.profile_extras.delete_story_album(peer_id, album_id)
+    }
+
+    fn reorder_story_albums(&mut self, peer_id: PeerId, order: &[i32]) -> Result<(), String> {
+        self.profile_extras.reorder_story_albums(peer_id, order)
+    }
+
+    fn reorder_album_stories(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        self.profile_extras
+            .reorder_album_stories(peer_id, album_id, order)
+    }
+
+    fn pin_stories(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        on_top: bool,
+    ) -> Result<(), String> {
+        self.profile_extras.pin_stories(peer_id, stories, on_top)
+    }
+
+    fn set_stories_in_profile(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        in_profile: bool,
+    ) -> Result<(), String> {
+        self.profile_extras
+            .set_stories_in_profile(peer_id, stories, in_profile)
+    }
+
+    fn delete_stories(&mut self, peer_id: PeerId, stories: &[i32]) -> Result<(), String> {
+        self.profile_extras.delete_stories(peer_id, stories)
     }
 
     fn peer_story_albums(&self, peer_id: PeerId) -> Result<Vec<ProfileStoryAlbum>, String> {

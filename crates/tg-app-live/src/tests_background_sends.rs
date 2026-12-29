@@ -622,6 +622,60 @@ fn a_new_time_shows_once_the_server_took_it_and_the_old_one_stays_when_refused()
     assert_eq!(kept[0].extra.scheduled_date, Some(EVEN_LATER));
 }
 
+/// A request for each part could split the album when one of them is refused.
+#[test]
+fn an_album_gets_its_new_time_by_one_request() {
+    let (rpc, server, mut live) = chat();
+    let own = server.clone();
+    rpc.set_handler(move |ctor, bytes| {
+        if ctor != tl_fns::messages::GetScheduledHistory::CONSTRUCTOR_ID {
+            return own.handle(ctor, bytes);
+        }
+        let part = |id, album| {
+            let mut part = tl_message(id, tl_user_peer(PEER_ID), SELF_ID, "", None);
+            if let tl_enums::Message::Message(m) = &mut part {
+                m.date = LATER;
+                m.from_scheduled = true;
+                m.grouped_id = album;
+                m.invert_media = true;
+                m.schedule_repeat_period = Some(86_400);
+            }
+            part
+        };
+        let list = vec![part(901, Some(5)), part(902, Some(5)), part(903, None)];
+        Some(plain_messages(list, Vec::new()))
+    });
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        3
+    );
+    live.reschedule_message(user(), MsgId(902), at(EVEN_LATER))
+        .expect("new time");
+    let list = live.scheduled_messages(user(), None);
+    let waiting = list.iter().filter(|m| m.is_sending).map(|m| m.id.0);
+    assert_eq!(waiting.collect::<Vec<_>>(), [901, 902]);
+    server.answer_now();
+    finished(&mut live, 1);
+    let list = live.scheduled_messages(user(), None);
+    let times: Vec<_> = list
+        .iter()
+        .map(|m| (m.id.0, m.extra.scheduled_date, m.is_sending))
+        .collect();
+    assert_eq!(
+        times,
+        [
+            (903, Some(LATER), false),
+            (901, Some(EVEN_LATER), false),
+            (902, Some(EVEN_LATER), false),
+        ]
+    );
+    let asked = rpc.calls::<tl_fns::messages::EditMessage>();
+    assert_eq!(asked.len(), 1);
+    // It repeats as before, and its text stays above the picture.
+    assert_eq!(asked[0].schedule_repeat_period, Some(86_400));
+    assert!(asked[0].invert_media);
+}
+
 /// It used to report an error after ten seconds while the change stayed queued and was made later.
 #[test]
 fn a_slow_server_is_no_refusal_of_a_new_time() {

@@ -1842,3 +1842,16 @@ impl Layer233ExtrasBackend for LiveSession {
 #[path = "tests_entities_cut.rs"]
 #[cfg(test)]
 mod tests_entities_cut;
+
+impl LiveSession {
+    /// An answer from a notification goes to the person who wrote, not to the channel.
+    pub(crate) fn reply_to_direct_message(
+        &mut self,
+        peer_id: PeerId,
+        person: PeerId,
+        request: tg_app_core::history::backend::SendMessageRequest,
+    ) -> Result<HistoryMessage, String> {
+        let answered = request.reply_to.map(|id| (id, None));
+        self.send_monoforum_reply(peer_id, person, request.text, None, answered)
+    }
+}

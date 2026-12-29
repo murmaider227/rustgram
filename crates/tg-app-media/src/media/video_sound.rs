@@ -349,6 +349,10 @@ mod tests {
 
     /// A player of another window or account, with its own mixer, that plays a song.
     fn player_elsewhere() -> tg_audio::PlayerInstance {
+        player_with(Arc::new(Mutex::new(MixerCore::new())))
+    }
+
+    fn player_with(mixer: Arc<Mutex<MixerCore>>) -> tg_audio::PlayerInstance {
         let source = Arc::new(tg_audio::MemoryAudioSource::new());
         let song = AudioMsgId {
             document_id: tg_audio::DocumentId(41),
@@ -359,7 +363,7 @@ mod tests {
         let wav = tg_audio::encode_wav_pcm_s16le(&vec![900; 48_000 * 2 * 5], 48_000, 2);
         source.insert(song.document_id, wav, Some("wav".to_owned()));
         let mut player = tg_audio::PlayerInstance::new(
-            Arc::new(Mutex::new(MixerCore::new())),
+            mixer,
             None,
             source,
             Arc::new(tg_audio::InMemoryPositionStore::new()),
@@ -367,6 +371,29 @@ mod tests {
         );
         player.play_item(song, None).expect("the song plays");
         player
+    }
+
+    /// The music gets quieter for the sound of a notification, which has a mixer of its own, and
+    /// what starts later is as loud as always.
+    #[test]
+    fn a_notification_turns_the_music_down_while_it_sounds() {
+        let mixer = Arc::new(Mutex::new(MixerCore::new()));
+        let level_after = |ms: usize| {
+            let mut mixer = mixer.lock().expect("mixer");
+            for _ in 0..ms / 10 {
+                mixer.render_stereo_48k(&mut [0.0; 480 * 2]);
+            }
+            mixer.suppression_multipliers().1
+        };
+        let mut chime = crate::notifications::sound::NotificationSoundPlayer::headless();
+        chime.play(0, 100).expect("a sound");
+        let mut player = player_with(Arc::clone(&mixer));
+        assert!((level_after(100) - 1.0).abs() < 1e-6, "nothing played then");
+        let sound = chime.play(0, 100).expect("a sound");
+        assert!((level_after(200) - 0.2).abs() < 1e-6);
+        let rest = usize::try_from(sound.duration_ms).expect("length");
+        assert!((level_after(rest) - 1.0).abs() < 1e-6, "it is over");
+        player.play(AudioType::Song).expect("still there");
     }
 
     #[test]

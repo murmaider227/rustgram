@@ -38,7 +38,7 @@ use crate::payments::backend::ReceivedGiftItem;
 use crate::payments::marketplace_backend::{
     AuctionBid, ConnectedStarRefItem, CraftExecutionOutcome, GiftOffer, GiveawayOptionsBundle,
     PeerGiftsPage, ReplaceBoostBundle, StarGiftsMarketplaceBackend, StarRefOverviewBundle,
-    SuggestedStarRefItem, UniqueGiftDetailBundle,
+    SuggestedStarRefItem, UniqueGiftDetailBundle, UniqueGiftOrder,
 };
 use crate::payments::mock::MockPaymentsBackend;
 
@@ -1798,16 +1798,14 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
             .map(drop)
     }
 
-    fn buy_unique_gift(
-        &mut self,
-        slug: &str,
-        recipient: tg_app_core::stand_in::types::PeerId,
-        price: CreditsAmount,
-    ) -> Result<(), String> {
+    fn buy_unique_gift(&mut self, order: &UniqueGiftOrder) -> Result<(), String> {
         self.deals.push(format!(
-            "buy {slug} for {} at {}",
-            recipient.0,
-            price.value()
+            "buy {} for {} at {}, \"{}\"{}",
+            order.slug,
+            order.recipient.0,
+            order.price.value(),
+            order.message,
+            if order.hide_name { ", hidden" } else { "" },
         ));
         Ok(())
     }
@@ -1869,7 +1867,7 @@ pub mod __macro_reexports {
 
     pub use super::with_mock_marketplace;
     pub use crate::payments::backend::ReceivedGiftItem;
-    pub use crate::payments::marketplace_backend::{AuctionBid, GiftOffer};
+    pub use crate::payments::marketplace_backend::{AuctionBid, GiftOffer, UniqueGiftOrder};
     pub use crate::payments::marketplace_backend::{
         ConnectedStarRefItem, CraftExecutionOutcome, GiveawayOptionsBundle, PeerGiftsPage,
         ReplaceBoostBundle, StarGiftsMarketplaceBackend, StarRefOverviewBundle,
@@ -2245,9 +2243,9 @@ macro_rules! delegate_marketplace_via_registry {
                 $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.place_bid(bid))
             }
 
-            fn buy_unique_gift(&mut self, slug: &str, recipient: $crate::payments::mock_marketplace::__macro_reexports::ShownPeerId, price: $crate::payments::mock_marketplace::__macro_reexports::CreditsAmount) -> Result<(), String> {
+            fn buy_unique_gift(&mut self, order: &$crate::payments::mock_marketplace::__macro_reexports::UniqueGiftOrder) -> Result<(), String> {
                 let key = (self as *const Self) as usize;
-                $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.buy_unique_gift(slug, recipient, price))
+                $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.buy_unique_gift(order))
             }
 
             fn offer_for_gift(&mut self, offer: &$crate::payments::mock_marketplace::__macro_reexports::GiftOffer) -> Result<(), String> {

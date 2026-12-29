@@ -2162,7 +2162,8 @@ impl LiveSession {
 
     /// Moves a scheduled message to another time via `messages.editMessage` (`schedule_date`), in
     /// the background. Returns it as it stays in its list, with the old time, until the server
-    /// answered (`Api::RescheduleMessage`, `api/api_editing.cpp`).
+    /// answered (`Api::RescheduleMessage`, `api/api_editing.cpp`). The server moves an album as a
+    /// whole when one part gets the new time: a request for each part could split it.
     pub fn reschedule_message_live(
         &self,
         peer_id: PeerId,
@@ -2175,11 +2176,19 @@ impl LiveSession {
         let Some(mut message) = self.cached_scheduled(peer_id, msg_id) else {
             return Err("Scheduled message not found.".to_owned());
         };
-        let entities = read_session(self, |s| ui_text_to_tl_entities(&message.text, s));
+        let (entities, invert_media, repeat) = read_session(self, |s| {
+            let scheduled = s.scheduled_messages();
+            let known = scheduled.lookup_remote(to_data_peer(peer_id), to_data_msg(msg_id));
+            (
+                ui_text_to_tl_entities(&message.text, s),
+                known.is_some_and(|m| m.flags.contains(tg_data::MessageFlags::INVERT_MEDIA)),
+                known.and_then(|m| m.schedule_repeat_period),
+            )
+        });
         let date = target.to_time_id();
         let request = tl_fns::messages::EditMessage {
             no_webpage: false,
-            invert_media: false,
+            invert_media,
             peer,
             id: msg_id.0,
             message: (!message.text.text.is_empty()).then(|| message.text.text.clone()),
@@ -2187,42 +2196,65 @@ impl LiveSession {
             reply_markup: None,
             entities: (!entities.is_empty()).then_some(entities),
             schedule_date: Some(date),
-            schedule_repeat_period: None,
+            schedule_repeat_period: repeat,
             quick_reply_shortcut_id: None,
             rich_message: None,
         };
-        self.queue_scheduled_work(peer_id, msg_id, Edit::Reschedule(date), |live, edit| {
-            live.queue_edit(peer_id, msg_id, request, edit);
-        });
+        let ids = self.scheduled_album(peer_id, &message);
+        self.queue_scheduled_work(
+            peer_id,
+            msg_id,
+            Edit::Reschedule(date, ids),
+            |live, edit| {
+                live.queue_edit(peer_id, msg_id, request, edit);
+            },
+        );
         message.is_sending = true;
         Ok(message)
     }
 
-    /// The server took the new time of a scheduled message.
+    /// All parts of the album `message` is in; only itself when it is in none.
+    fn scheduled_album(&self, peer_id: PeerId, message: &HistoryMessage) -> Vec<MsgId> {
+        let state = sections_state_for(self);
+        let guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.scheduled_messages.get(&peer_id).into_iter().flatten();
+        let of_album = |m: &&HistoryMessage| {
+            m.id == message.id
+                || (message.extra.grouped_id.is_some()
+                    && m.extra.grouped_id == message.extra.grouped_id
+                    && !m.id.is_local())
+        };
+        list.filter(of_album).map(|m| m.id).collect()
+    }
+
+    /// The server took the new time of a scheduled message and of the album it is in.
     pub(crate) fn show_rescheduled(
         &self,
         peer_id: PeerId,
         msg_id: MsgId,
+        ids: &[MsgId],
         date: i32,
     ) -> Option<HistoryMessage> {
         let data_peer = to_data_peer(peer_id);
         let state = sections_state_for(self);
         write_session(self, |session| {
-            if let Some(mut existing) = session
-                .scheduled_messages()
-                .lookup_remote(data_peer, to_data_msg(msg_id))
-                .cloned()
-            {
-                existing.id = to_data_msg(msg_id);
-                existing.date = date;
-                let _ = session
-                    .scheduled_messages_mut()
-                    .upsert_server_message(data_peer, existing);
+            for &id in ids {
+                let id = to_data_msg(id);
+                let scheduled = session.scheduled_messages();
+                if let Some(mut existing) = scheduled.lookup_remote(data_peer, id).cloned() {
+                    existing.id = id;
+                    existing.date = date;
+                    let _ = session
+                        .scheduled_messages_mut()
+                        .upsert_server_message(data_peer, existing);
+                }
             }
             if let Ok(mut guard) = state.lock()
                 && let Some(list) = guard.scheduled_messages.get_mut(&peer_id)
             {
-                if let Some(item) = list.iter_mut().find(|m| m.id == msg_id) {
+                for item in list.iter_mut().filter(|m| ids.contains(&m.id)) {
                     item.date_unix = date;
                     item.extra.scheduled_date = Some(date);
                 }

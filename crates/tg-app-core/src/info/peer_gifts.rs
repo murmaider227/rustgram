@@ -10,7 +10,7 @@ use tg_data::{CollectibleId, TimeId};
 use tg_payments::credits::CreditsAmount;
 use tg_payments::star_gifts::{GiftCollection, PeerGiftsFilter, SavedStarGift, UniqueGift};
 
-use crate::info::backend::InfoBackend;
+use crate::info::backend::{InfoBackend, PeerProfile};
 use crate::payments::backend::ReceivedGiftItem;
 use crate::stand_in::types::PeerId;
 
@@ -143,6 +143,26 @@ pub trait ProfileGifts {
     /// Takes the pin of a gift away.
     fn unpin_gift(&mut self, owner: PeerId, gift: &SavedStarGift) -> Result<(), String>;
 
+    /// Puts the pinned gifts in the order of `order`
+    /// (`RecentSharedMediaGifts::reorderPinned`). A pin that is not in it stays, at the end.
+    fn reorder_pinned_gifts(
+        &mut self,
+        owner: PeerId,
+        order: &[SavedStarGift],
+    ) -> Result<(), String>;
+
+    /// Puts the gifts of a collection in the order of `order`
+    /// (`payments.updateStarGiftCollection`).
+    fn reorder_collection_gifts(
+        &mut self,
+        owner: PeerId,
+        collection: i32,
+        order: &[SavedStarGift],
+    ) -> Result<GiftCollection, String>;
+
+    /// Puts the collections of a profile in this order (`payments.reorderStarGiftCollections`).
+    fn reorder_gift_collections(&mut self, owner: PeerId, order: &[i32]) -> Result<(), String>;
+
     /// Wears a collectible, or takes off what is worn (`account.updateEmojiStatus`).
     fn wear_gift(&mut self, owner: PeerId, gift: Option<&UniqueGift>) -> Result<(), String>;
 
@@ -151,6 +171,10 @@ pub trait ProfileGifts {
 
     /// Deletes a gift for good (`payments.deleteStarGift`).
     fn delete_gift(&mut self, gift: &SavedStarGift) -> Result<(), String>;
+
+    /// People whose name or user name fits `query`, also those the account does not know
+    /// (`PeerListGlobalSearchController`). The own account and bots can be among them.
+    fn find_people(&mut self, query: &str) -> Result<Vec<PeerProfile>, String>;
 
     /// What the transfer of `gift` to `to` costs (`payments.getPaymentForm`).
     fn transfer_cost(&mut self, gift: &SavedStarGift, to: PeerId) -> Result<GiftCost, String>;
@@ -162,6 +186,10 @@ pub trait ProfileGifts {
         to: PeerId,
         cost: GiftCost,
     ) -> Result<(), String>;
+
+    /// Makes the unique gift with this name the look of the chat with `peer`, in the place of its
+    /// own wallpaper (`SetThemeFromUniqueGift`).
+    fn set_gift_theme(&mut self, peer: PeerId, slug: &str) -> Result<(), String>;
 
     /// The price a sale of gifts with this title starts with; 0 when it is not known
     /// (`InvokeWithUniqueGiftResellPrice`).
@@ -182,6 +210,23 @@ pub trait ProfileGifts {
         keep_details: bool,
         cost: GiftCost,
     ) -> Result<Option<String>, String>;
+
+    /// What the upgrade of `gift` costs when somebody else pays it for `owner`
+    /// (`inputInvoiceStarGiftPrepaidUpgrade`).
+    fn gifted_upgrade_terms(
+        &mut self,
+        owner: PeerId,
+        gift: &SavedStarGift,
+    ) -> Result<UpgradeTerms, String>;
+
+    /// Pays the upgrade of a gift of `owner` for `price`, which the person has seen
+    /// (`GiftUpgrade`). The owner makes it unique then.
+    fn gift_upgrade(
+        &mut self,
+        owner: PeerId,
+        gift: &SavedStarGift,
+        price: i64,
+    ) -> Result<(), String>;
 
     /// Makes a collection (`payments.createStarGiftCollection`).
     fn create_gift_collection(

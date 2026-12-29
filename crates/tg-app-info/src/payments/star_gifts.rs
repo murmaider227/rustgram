@@ -23,7 +23,7 @@ use crate::payments::backend::{
 };
 use crate::payments::credits::format_stars_count;
 use crate::payments::gift_box::{GiftBoxState, show_gift_box};
-use crate::payments::gift_flow::{GiftFlow, GiftFor};
+use crate::payments::gift_flow::{FlowEnd, GiftFlow, GiftFor};
 use crate::payments::gift_resale::UniquePage;
 use crate::payments::marketplace_backend::{
     PeerGiftsPage, StarGiftsMarketplaceBackend, UniqueGiftDetailBundle,
@@ -741,6 +741,14 @@ impl StarGiftsView {
         }
         if let Some(at) = outcome.clicked_mine {
             note = self.flow.open_own_gift(at, now_unix);
+        }
+        if let Some(at) = outcome.clicked_premium
+            && let Some(gift) = self.flow.to.facts.premium.get(at).cloned()
+        {
+            self.flow.open_premium(gift);
+        }
+        if outcome.wants_features {
+            self.flow.ends(FlowEnd::Premium);
         }
         (note, outcome.back)
     }

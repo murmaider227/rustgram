@@ -1007,7 +1007,14 @@ impl MockSectionsData {
         let ts = target.to_time_id();
         msg.date_unix = ts;
         msg.extra.scheduled_date = Some(ts);
-        Ok(msg.clone())
+        let moved = msg.clone();
+        for part in list.iter_mut() {
+            if part.extra.grouped_id.is_some() && part.extra.grouped_id == moved.extra.grouped_id {
+                part.date_unix = ts;
+                part.extra.scheduled_date = Some(ts);
+            }
+        }
+        Ok(moved)
     }
 
     /// Builds an outgoing message from [`SendMessageExtended`] for routing to scheduled / topic /

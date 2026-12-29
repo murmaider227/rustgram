@@ -467,31 +467,45 @@ impl StatisticsScreenHost {
         self.toast_message = Some((msg, now_ms + 3_000));
     }
 
+    /// What the page on screen shows, with the charts that came after it (`_state.stats`).
+    fn current_statistics(&self) -> Option<AnyStatistics> {
+        let (mut stats, charts) = match self.active_screen {
+            StatisticsScreen::Channel => self.channel_view.as_ref().map(|v| {
+                let stats = AnyStatistics::Channel(Box::new(v.bundle.stats.clone()));
+                (stats, &v.charts)
+            }),
+            StatisticsScreen::Supergroup => self.supergroup_view.as_ref().map(|v| {
+                let stats = AnyStatistics::Supergroup(Box::new(v.bundle.stats.clone()));
+                (stats, &v.charts)
+            }),
+            StatisticsScreen::Message(_) => self.message_view.as_ref().map(|v| {
+                let stats = AnyStatistics::Message(Box::new(v.bundle.stats.clone()));
+                (stats, &v.charts)
+            }),
+            StatisticsScreen::Story(_) => self.message_view.as_ref().map(|v| {
+                let stats = AnyStatistics::Story(Box::new(v.bundle.stats.clone()));
+                (stats, &v.charts)
+            }),
+            _ => None,
+        }?;
+        for graph in stats.graphs_mut() {
+            let late = charts.iter().filter_map(|chart| chart.came_late.as_ref());
+            let mut late = late.filter(|(token, _)| *token == graph.zoom_token);
+            if graph.chart.is_empty()
+                && !graph.zoom_token.is_empty()
+                && let Some((_, points)) = late.next()
+            {
+                *graph = (**points).clone();
+            }
+        }
+        Some(stats)
+    }
+
     /// Exports the currently loaded statistics screen into `.xlsx` bytes (`statistics_xlsx`).
     pub fn export_current_xlsx_bytes(&self) -> Result<Vec<u8>, String> {
-        let stats = match self.active_screen {
-            StatisticsScreen::Channel => self
-                .channel_view
-                .as_ref()
-                .map(|v| AnyStatistics::Channel(Box::new(v.bundle.stats.clone()))),
-            StatisticsScreen::Supergroup => self
-                .supergroup_view
-                .as_ref()
-                .map(|v| AnyStatistics::Supergroup(Box::new(v.bundle.stats.clone()))),
-            StatisticsScreen::Message(_) => self
-                .message_view
-                .as_ref()
-                .map(|v| AnyStatistics::Message(Box::new(v.bundle.stats.clone()))),
-            StatisticsScreen::Story(_) => self
-                .message_view
-                .as_ref()
-                .map(|v| AnyStatistics::Story(Box::new(v.bundle.stats.clone()))),
-            _ => None,
-        }
-        .ok_or_else(|| {
+        let stats = self.current_statistics().ok_or_else(|| {
             "XLSX export is available on Channel, Supergroup, Message, and Story stats.".to_owned()
         })?;
-
         let sheets = sheets_from_statistics(&stats, None);
         serialize_xlsx(&sheets).map_err(|e| format!("XLSX export failed: {e}"))
     }

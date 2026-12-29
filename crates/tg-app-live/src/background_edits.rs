@@ -33,8 +33,8 @@ pub(crate) enum Edit {
     Text(TextWithEntities),
     /// The new caption of a message with media.
     Caption(TextWithEntities),
-    /// The new time of a scheduled message.
-    Reschedule(i32),
+    /// The new time of a scheduled message, or of all parts of a scheduled album.
+    Reschedule(i32, Vec<MsgId>),
     /// "Send now" of a scheduled message, or of all parts of a scheduled album.
     SendNow(Vec<MsgId>),
     Article(Box<ArticleEdit>),
@@ -46,7 +46,7 @@ impl Edit {
             Self::Text(_) => SubmitKind::Edit,
             Self::Article(_) => SubmitKind::Article,
             Self::Caption(_) => SubmitKind::Caption,
-            Self::Reschedule(_) => SubmitKind::Reschedule,
+            Self::Reschedule(..) => SubmitKind::Reschedule,
             Self::SendNow(_) => SubmitKind::SendNow,
         }
     }
@@ -141,7 +141,7 @@ impl Submits {
                 let what = match &q.edit {
                     Edit::Text(_) => return None,
                     Edit::Caption(text) => format!("New caption “{}”", text.text.trim()),
-                    Edit::Reschedule(_) => "New time of a scheduled message".to_owned(),
+                    Edit::Reschedule(..) => "New time of a scheduled message".to_owned(),
                     Edit::SendNow(_) => "“Send now” of a scheduled message".to_owned(),
                     Edit::Article(edit) => {
                         format!("Changes of the Article “{}”", edit.new.summary().trim())
@@ -499,7 +499,7 @@ impl LiveSession {
     ) -> bool {
         let free = self.submits.begin_scheduled_work(peer_id, msg_id);
         if free {
-            if let Edit::SendNow(ids) = &edit {
+            if let Edit::SendNow(ids) | Edit::Reschedule(_, ids) = &edit {
                 for id in ids {
                     self.submits.begin_scheduled_work(peer_id, *id);
                 }
@@ -550,7 +550,7 @@ impl LiveSession {
         if matches!(kind, SubmitKind::Reschedule | SubmitKind::SendNow) {
             self.submits.end_scheduled_work(peer_id, msg_id);
         }
-        if let Edit::SendNow(ids) = &edit {
+        if let Edit::SendNow(ids) | Edit::Reschedule(_, ids) = &edit {
             for id in ids {
                 self.submits.end_scheduled_work(peer_id, *id);
             }
@@ -561,11 +561,11 @@ impl LiveSession {
                 self.show_edited_text(peer_id, msg_id, &text, updates.as_ref()),
                 None,
             ),
-            (Edit::Reschedule(date), Ok(updates)) => {
+            (Edit::Reschedule(date, ids), Ok(updates)) => {
                 if let Some(updates) = &updates {
                     self.apply_updates_side_caches(updates);
                 }
-                (self.show_rescheduled(peer_id, msg_id, date), None)
+                (self.show_rescheduled(peer_id, msg_id, &ids, date), None)
             }
             (Edit::SendNow(ids), Ok(updates)) => {
                 if let Some(updates) = &updates {

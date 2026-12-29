@@ -27,6 +27,8 @@ struct Server {
     uploads: Vec<StoryUploadStatus>,
     /// The edits that were sent.
     edits: Vec<EditStoryRequest>,
+    /// Why nobody can post another story.
+    no_more_stories: Option<&'static str>,
     /// The time of the server, when it is not that of the computer.
     clock: Option<TimeId>,
 }
@@ -49,6 +51,7 @@ impl Later {
             fails: false,
             uploads: Vec::new(),
             edits: Vec::new(),
+            no_more_stories: None,
             clock: None,
         };
         (store, Self(Arc::new(Mutex::new(server))))
@@ -82,6 +85,11 @@ impl StoriesBackend for Later {
 
     fn answers_later(&self) -> bool {
         true
+    }
+
+    fn can_send_story(&mut self, _: PeerId) -> Result<(), String> {
+        let refused = self.with(|server| server.no_more_stories);
+        refused.map_or(Ok(()), |error| Err(error.to_owned()))
     }
 
     fn self_peer_id(&self) -> PeerId {
@@ -582,6 +590,11 @@ fn draw(host: &mut AppStoriesHost, ctx: &egui::Context) {
     output.textures_delta.clear();
 }
 
+/// The composer for a new story of the account; the server has allowed it.
+fn open_box(host: &mut AppStoriesHost) {
+    host.open_new_composer(mock_peers::SELF);
+}
+
 fn press(host: &mut AppStoriesHost, outcome: crate::stories::SendStoryOutcome) {
     let mut composer = host.composer.take().expect("composer");
     // Drafts of a week ago are left out.
@@ -649,7 +662,7 @@ fn a_story_that_was_not_posted_is_tried_again_from_the_menu_of_the_strip() {
     let (mut host, server) = host();
     let ctx = egui::Context::default();
     server.with(|server| server.fails = true);
-    host.open_composer();
+    open_box(&mut host);
     draw(&mut host, &ctx);
     let composer = host.composer_mut().expect("composer");
     composer.set_media(StoryUploadMedia::Photo {
@@ -722,7 +735,7 @@ fn a_posted_story_takes_only_its_own_draft_away() {
     server.with(|server| server.fails = true);
     let mut posts = Vec::new();
     for text in ["one", "two", "three"] {
-        host.open_composer();
+        open_box(&mut host);
         draw(&mut host, &ctx);
         photo_box(&mut host, text);
         submit(&mut host);
@@ -850,21 +863,21 @@ fn a_new_story_is_a_draft_when_its_box_closes_by_itself() {
     use crate::stories::SendStoryOutcome;
     let (mut host, _server) = host();
     let ctx = egui::Context::default();
-    host.open_composer();
+    open_box(&mut host);
     draw(&mut host, &ctx);
     photo_box(&mut host, "locked");
     host.close_for_passcode_lock();
     assert_eq!(drafts(&host), ["locked"]);
-    host.open_composer();
+    open_box(&mut host);
     draw(&mut host, &ctx);
     photo_box(&mut host, "looked");
     press(&mut host, SendStoryOutcome::OpenDrafts);
     assert_eq!(drafts(&host), ["locked", "looked"]);
     // An empty box, and one that was closed on purpose, leave nothing.
-    host.open_composer();
+    open_box(&mut host);
     draw(&mut host, &ctx);
     host.close_for_passcode_lock();
-    host.open_composer();
+    open_box(&mut host);
     draw(&mut host, &ctx);
     photo_box(&mut host, "thrown away");
     press(&mut host, SendStoryOutcome::Close);
@@ -876,7 +889,7 @@ fn a_new_story_is_a_draft_when_its_box_closes_by_itself() {
 fn a_story_of_a_channel_has_no_audience_to_choose() {
     use egui_kittest::{Harness, kittest::Queryable};
     let (mut host, _) = host();
-    host.open_composer_as(mock_peers::AURORA);
+    host.open_new_composer(mock_peers::AURORA);
     let palette = tg_app_core::stand_in::theme::Palette::day();
     let mut harness = Harness::builder()
         .with_size(Vec2::new(900.0, 900.0))
@@ -893,7 +906,7 @@ fn a_story_of_a_channel_has_no_audience_to_choose() {
     let sent = photo_box(harness.state_mut(), "news").build_send_request();
     let sent = sent.expect("a story").privacy;
     assert_eq!(sent, crate::stories::StoryPrivacyInput::default());
-    harness.state_mut().open_composer();
+    open_box(harness.state_mut());
     harness.run_steps(3);
     assert!(harness.query_by_label_contains("Edit Privacy").is_some());
 }
@@ -929,11 +942,13 @@ fn a_clock_that_is_behind_does_not_show_a_story_openly() {
 fn a_new_story_from_the_drafts_stays_with_the_channel() {
     use crate::stories::{SendStoryOutcome, StoryDraftsOutcome};
     use egui_kittest::{Harness, kittest::Queryable};
-    let (mut host, _) = host();
-    host.open_composer_as(mock_peers::AURORA);
+    let (mut host, server) = host();
+    host.open_new_composer(mock_peers::AURORA);
     press(&mut host, SendStoryOutcome::OpenDrafts);
     let peer = host.drafts_box().expect("drafts").peer_id;
     host.handle_drafts_outcome(StoryDraftsOutcome::CreateNew, peer, 0);
+    server.answer();
+    host.take_answers();
     let composer = host.composer().expect("composer");
     assert_eq!(composer.peer_id, mock_peers::AURORA);
 
@@ -950,7 +965,93 @@ fn a_new_story_from_the_drafts_stays_with_the_channel() {
         );
     harness.run_steps(3);
     harness.get_by_label(&label);
-    harness.state_mut().open_composer();
+    open_box(harness.state_mut());
     harness.run_steps(3);
     assert!(harness.query_by_label(&label).is_none(), "the own account");
+}
+
+/// The box opens when the server has said that one more story is allowed.
+#[test]
+fn a_story_that_would_be_refused_has_no_box() {
+    use crate::stories::StoryDraftsOutcome;
+    let (mut host, server) = host();
+    let ctx = egui::Context::default();
+    server.with(|server| server.no_more_stories = Some("RPC error 400: STORIES_TOO_MUCH"));
+    host.open_composer();
+    host.open_composer();
+    draw(&mut host, &ctx);
+    assert!(host.composer().is_none(), "the server was only asked");
+    assert_eq!(server.with(|server| server.jobs.len()), 1, "once");
+    server.answer();
+    draw(&mut host, &ctx);
+    assert!(host.composer().is_none());
+    let told = host.active_toast().expect("why").to_owned();
+    assert!(told.contains("100"), "{told}");
+
+    // The same for a draft.
+    open_box(&mut host);
+    draw(&mut host, &ctx);
+    photo_box(&mut host, "later");
+    host.close_for_passcode_lock();
+    let draft = StoryDraftsOutcome::ResumeDraft(host.drafts()[0].id);
+    host.handle_drafts_outcome(draft, None, 0);
+    server.answer();
+    draw(&mut host, &ctx);
+    assert!(host.composer().is_none());
+    server.with(|server| server.no_more_stories = None);
+    host.handle_drafts_outcome(draft, None, 0);
+    server.answer();
+    draw(&mut host, &ctx);
+    assert_eq!(host.composer().expect("composer").caption_text, "later");
+}
+
+#[test]
+fn the_box_of_a_story_does_not_take_the_place_of_what_was_opened_since() {
+    let (mut host, server) = host();
+    let ctx = egui::Context::default();
+    host.open_composer();
+    assert!(host.open_composer_for_edit(mine(101)));
+    server.answer();
+    draw(&mut host, &ctx);
+    let composer = host.composer().expect("composer");
+    assert_eq!(composer.editing_story_id, Some(mine(101)));
+}
+
+/// Two changes of one text within seconds: the second waits for the answer to the first.
+#[test]
+fn a_newer_caption_never_overtakes_an_older_one() {
+    use crate::stories::SendStoryOutcome;
+    let (mut host, server) = host();
+    let ctx = egui::Context::default();
+    let save = |host: &mut AppStoriesHost, id, text: &str| {
+        assert!(host.open_composer_for_edit(mine(id)));
+        draw(host, &ctx);
+        text.clone_into(caption(host));
+        let edit = host.composer().expect("composer").build_edit_request();
+        press(host, SendStoryOutcome::SubmitEdit(edit.expect("edit")));
+        press(host, SendStoryOutcome::Close);
+    };
+    save(&mut host, 101, "one");
+    save(&mut host, 101, "two");
+    save(&mut host, 102, "another story");
+    save(&mut host, 101, "three");
+    let sent = || {
+        let texts = |server: &mut Server| {
+            let edits = server.edits.drain(..);
+            edits
+                .map(|edit| edit.caption.expect("caption").text)
+                .collect::<Vec<_>>()
+        };
+        server.with(texts)
+    };
+    let mut ways = Vec::new();
+    for _ in 0..4 {
+        server.answer();
+        ways.push(sent());
+        host.take_answers();
+    }
+    assert_eq!(ways[0], ["one", "another story"]);
+    assert_eq!(ways[1..], [vec!["two"], vec!["three"], vec![]]);
+    assert!(host.unsent_edits.is_empty(), "all of it is saved");
+    assert!(host.uploads.is_empty());
 }

@@ -1703,9 +1703,14 @@ fn the_story_composer_asks_again_whom_the_stories_are_hidden_from() {
     use tg_app_core::stories::backend::StoriesBackend as _;
     let mut env = LiveTestEnv::boot(9_421, 9_422, 9_423);
     let get = tl_fns::contacts::GetBlocked::CONSTRUCTOR_ID;
+    let can_send = tl_fns::stories::CanSendStory::CONSTRUCTOR_ID;
     let mut ask = |ids: &[i64]| -> Vec<u64> {
         env.fake.enqueue_ok(get, &hidden_people(ids));
+        env.fake
+            .enqueue_ok(can_send, &crate::send_wait::stories_left(3));
         env.workspace.stories_host_mut().open_composer();
+        crate::send_wait::wait_stories(env.workspace.live_session());
+        env.workspace.stories_host_mut().take_answers();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(list) = env.workspace.live_session().stories_blocklist() {

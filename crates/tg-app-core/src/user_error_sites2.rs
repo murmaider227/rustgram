@@ -235,6 +235,9 @@ pub fn prepared_message(raw: &str) -> UserFacingError {
 /// (`inline_bots/bot_attach_web_view.cpp:1271-1277`): the error type.
 #[must_use]
 pub fn open_mini_app(raw: &str) -> UserFacingError {
+    if raw.contains("BOT_NOT_IN_MENU") {
+        return toast(tr::lng_bot_menu_not_supported());
+    }
     error_type_toast("messages.requestWebView", raw)
 }
 

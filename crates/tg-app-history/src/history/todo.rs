@@ -14,7 +14,9 @@ use egui::{
 };
 use tg_text::TextWithEntities;
 
+use crate::history::bars::paint_button_label;
 use crate::history::theme::HistoryColors;
+use tg_app_core::button_text::button_width;
 use tg_app_core::stand_in::types::MsgId;
 
 pub use tg_app_core::core_types::dto::todo::*;
@@ -211,8 +213,10 @@ pub fn paint_todo_list_bubble(
     );
 
     let mut right_x = rect.right() - pad_x;
+    let font = FontId::proportional(11.5);
     if outgoing && !is_forwarded {
-        let edit_w = 38.0;
+        let label = tg_lang::tr::lng_proxy_menu_edit();
+        let edit_w = button_width(ui.painter(), &label, &font, 38.0, rect.width() / 3.0);
         let edit_rect =
             Rect::from_min_size(Pos2::new(right_x - edit_w, y), Vec2::new(edit_w, 22.0));
         let edit_resp = ui.interact(
@@ -226,20 +230,15 @@ pub fn paint_todo_list_bubble(
         if edit_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        ui.painter().text(
-            edit_rect.center(),
-            Align2::CENTER_CENTER,
-            tg_lang::tr::lng_proxy_menu_edit(),
-            FontId::proportional(11.5),
-            accent,
-        );
+        paint_button_label(ui.painter(), edit_rect, &label, font.clone(), accent);
         if edit_resp.clicked() {
             action = Some(TodoBubbleAction::OpenEdit(msg_id));
         }
         right_x -= edit_w + 6.0;
     }
     if can_append {
-        let add_w = 64.0;
+        let label = "+ Add task";
+        let add_w = button_width(ui.painter(), label, &font, 64.0, rect.width() / 3.0);
         let add_rect = Rect::from_min_size(Pos2::new(right_x - add_w, y), Vec2::new(add_w, 22.0));
         let add_resp = ui.interact(
             add_rect,
@@ -250,13 +249,7 @@ pub fn paint_todo_list_bubble(
         if add_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        ui.painter().text(
-            add_rect.center(),
-            Align2::CENTER_CENTER,
-            "+ Add task",
-            FontId::proportional(11.5),
-            accent,
-        );
+        paint_button_label(ui.painter(), add_rect, label, font, accent);
         if add_resp.clicked() {
             action = Some(TodoBubbleAction::OpenAddTasks(msg_id));
         }

@@ -31,6 +31,7 @@ use crate::convert::{
     ui_text_to_data_text,
 };
 use crate::kept_sends::KeptSends;
+use crate::paid_reactions::PaidReactions;
 use crate::session::LiveSession;
 use tg_app_core::history::pending_sends::{EditDraft, SendPlace};
 use tg_app_core::stand_in::types::PeerId;
@@ -217,6 +218,7 @@ impl LiveSession {
         let bridge = Arc::clone(self.bridge_state());
         let saver = self.article_saver();
         let kept_sends = self.kept_sends.clone();
+        let paid_reactions = self.paid_reactions.clone();
         let spawned = std::thread::Builder::new()
             .name("drafts-writer".to_owned())
             .spawn(move || {
@@ -226,6 +228,7 @@ impl LiveSession {
                     let articles = files.articles();
                     let restored = files.restore_into(&mut session)
                         | files.restore_kept(&kept_sends)
+                        | files.restore_paid_names(&paid_reactions)
                         | !articles.is_empty();
                     saver.restore(&mut session, articles);
                     if restored {
@@ -233,7 +236,7 @@ impl LiveSession {
                         bridge.notify_ui();
                     }
                 }
-                drop((session, bridge, saver, kept_sends));
+                drop((session, bridge, saver, kept_sends, paid_reactions));
                 files.run(&queue);
             });
         if let Err(err) = spawned {
@@ -380,6 +383,13 @@ impl DraftFiles {
             }
         }
         restored
+    }
+
+    /// Brings back as whom Stars are to be seen.
+    fn restore_paid_names(&self, paid: &PaidReactions) -> bool {
+        let mut drafts = self.drafts.values().flatten();
+        let names = drafts.find(|draft| draft.key == StoredKey::paid_names());
+        names.is_some_and(|names| paid.restore_names(&names.text))
     }
 
     /// Puts the drafts into the session where it has none yet (`History::setDraftsMap`).

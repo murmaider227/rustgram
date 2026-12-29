@@ -107,6 +107,11 @@ impl<T: Send + 'static> ListLoad<T> {
         answer.ok()
     }
 
+    /// Whether an answer is on its way.
+    pub(super) const fn is_waiting(&self) -> bool {
+        self.later.is_some()
+    }
+
     /// Whether the last try failed.
     pub(super) fn has_failed(&self) -> bool {
         self.refused.is_some() || self.fails.due_in(Self::KEY).is_some()
@@ -244,6 +249,10 @@ pub(super) enum GiftAct {
     TakeOff,
     Sell,
     Unlist,
+    /// The look of a chat (`SetThemeFromUniqueGift`).
+    Theme,
+    /// An offer for a gift of somebody else.
+    Offer,
     Delete,
     /// Opens the list of collections.
     Collections,
@@ -271,6 +280,10 @@ enum TabAct {
     AddGifts,
     Share,
     Rename,
+    /// The collections can be dragged from now on.
+    Reorder,
+    /// Not any more.
+    EndReorder,
     Delete,
 }
 
@@ -305,6 +318,43 @@ pub(super) struct PeerGifts {
     /// The frame the page was shown in last.
     last_frame: u64,
     to_top: bool,
+    /// The gift that is dragged.
+    drag: Option<Drag>,
+    /// The collections can be dragged (`SubTabs::reorderEnabled`).
+    reorders_tabs: bool,
+    /// The collection that is dragged.
+    tab_drag: Option<Drag>,
+}
+
+/// Something of a list that is dragged to another place in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Drag {
+    pub(super) from: usize,
+    pub(super) to: usize,
+    /// From the corner of the thing to the pointer.
+    pub(super) grip: Vec2,
+}
+
+impl Drag {
+    /// Where the thing `index` is drawn meanwhile.
+    pub(super) const fn place_of(self, index: usize) -> usize {
+        if index == self.from {
+            self.to
+        } else if self.from < index && index <= self.to {
+            index - 1
+        } else if self.to <= index && index < self.from {
+            index + 1
+        } else {
+            index
+        }
+    }
+}
+
+pub(super) fn move_to<T>(list: &mut Vec<T>, drag: Drag) {
+    if drag.from < list.len() {
+        let moved = list.remove(drag.from);
+        list.insert(drag.to.min(list.len()), moved);
+    }
 }
 
 impl std::fmt::Debug for PeerGifts {
@@ -534,6 +584,92 @@ impl PeerGifts {
         self.has_collections = false;
         self.boxes.clear();
         self.menu.close();
+        (self.drag, self.tab_drag) = (None, None);
+        self.reorders_tabs = false;
+    }
+
+    /// How many gifts from the first one on can be dragged (`canDrag`): the pinned ones, or all of
+    /// a collection that is shown in its own order.
+    fn draggable(&self) -> usize {
+        let list = &self.pager.gifts;
+        if !self.rights.manage || !self.pager.is_fresh {
+            return 0;
+        }
+        let count = if self.collection().is_some() {
+            let filter = self.pager.filter;
+            if filter.skips_something() || filter.sort_by_value {
+                0
+            } else {
+                list.len()
+            }
+        } else {
+            list.iter().take_while(|item| item.saved.pinned).count()
+        };
+        if count > 1 { count } else { 0 }
+    }
+
+    /// `InnerWidget::requestReorder`: a gift was dropped at its new place.
+    fn dropped(&mut self, drag: Drag, backend: &mut dyn InfoBackend) {
+        let count = self.draggable();
+        if drag.from == drag.to || drag.from.max(drag.to) >= count {
+            return;
+        }
+        move_to(&mut self.pager.gifts, drag);
+        let owner = self.owner();
+        let order = self.pager.gifts[..count].iter();
+        let order: Vec<SavedStarGift> = order.map(|item| item.saved.clone()).collect();
+        let collection = self.collection();
+        self.ask_order(
+            backend,
+            move |gifts| match collection {
+                Some(id) => gifts.reorder_collection_gifts(owner, id, &order).map(Some),
+                None => gifts.reorder_pinned_gifts(owner, &order).map(|()| None),
+            },
+            Self::reload,
+        );
+    }
+
+    /// `InnerWidget::reorderCollections`.
+    fn tab_dropped(&mut self, drag: Drag, backend: &mut dyn InfoBackend) {
+        if drag.from == drag.to {
+            return;
+        }
+        move_to(&mut self.collections, drag);
+        let owner = self.owner();
+        let order: Vec<i32> = self.collections.iter().map(|known| known.id).collect();
+        self.ask_order(
+            backend,
+            move |gifts| gifts.reorder_gift_collections(owner, &order).map(|()| None),
+            |page| page.has_collections = false,
+        );
+    }
+
+    /// Asks for a new order that is shown already; `refused` shows the one of the server again.
+    fn ask_order(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        work: impl FnOnce(&mut dyn ProfileGifts) -> Result<Option<GiftCollection>, String>
+        + Send
+        + 'static,
+        refused: impl FnOnce(&mut Self) + Send + 'static,
+    ) {
+        self.ask(
+            backend,
+            (None, false, false),
+            move |gifts| Ok(work(gifts)),
+            move |page, answer, _| match answer {
+                Ok(changed) => {
+                    if let Some(collection) = changed {
+                        page.collection_changed(collection);
+                    }
+                    Vec::new()
+                }
+                Err(raw) => {
+                    refused(page);
+                    vec![toast(user_error::gift_refused(&raw))]
+                }
+            },
+        );
     }
 
     /// Asks the server to change something. `gift`: nothing else is done with it meanwhile. With
@@ -713,6 +849,10 @@ impl PeerGifts {
                 add(GiftAct::Hide, tr::lng_gift_menu_hide(), icon);
             }
         }
+        if unique.is_some_and(|unique| unique.can_be_theme && !unique.slug.is_empty()) {
+            let icon = st::menu_icon_change_colors;
+            add(GiftAct::Theme, tr::lng_gift_transfer_set_theme(), icon);
+        }
         if let Some(unique) = unique {
             // One without an owner is held by an address: that is for the wallet.
             let has_owner = unique.owner_id.0 != 0 && gift.manage_id.is_some();
@@ -744,6 +884,10 @@ impl PeerGifts {
                 }
             }
         }
+        if self.can_offer(item) {
+            let icon = st::menu_icon_earn;
+            add(GiftAct::Offer, tr::lng_gift_offer_button(), icon);
+        }
         if boxed && self.can_delete(item) {
             let icon = st::menu_icon_delete;
             add(GiftAct::Delete, tr::lng_gift_menu_delete(), icon);
@@ -761,6 +905,22 @@ impl PeerGifts {
         items
             .map(|(act, item)| (act, if is_red(act) { item.attention() } else { item }))
             .collect()
+    }
+
+    /// Whether a unique gift of somebody else can be bought here, and for what (`canBuyResold`).
+    pub(super) fn buys(&self, item: &ReceivedGiftItem) -> bool {
+        let unique = unique_of(item);
+        !self.rights.is_self && unique.is_some_and(|u| u.is_for_resale() && !u.slug.is_empty())
+    }
+
+    /// `ShowOfferBuyButton`; one that is on sale is bought instead.
+    fn can_offer(&self, item: &ReceivedGiftItem) -> bool {
+        let rights = &self.rights;
+        let is_offered = |unique: &UniqueGift| {
+            let has_owner = unique.owner_id.0 != 0 && !unique.slug.is_empty();
+            has_owner && unique.stars_min_offer > 0 && !unique.is_for_resale() && !unique.burned
+        };
+        !rights.is_self && !rights.is_channel && unique_of(item).is_some_and(is_offered)
     }
 
     /// `CanDeleteSavedStarGift`.
@@ -827,6 +987,8 @@ impl PeerGifts {
                     events.push(toast(tr::lng_channel_public_link_copied()));
                 }
             }
+            // The box of the link asks for the price, the text and whether it is meant.
+            GiftAct::Offer => events.extend(open_deal(item)),
             GiftAct::Share => {
                 if let Some(unique) = unique {
                     events.push(share(gift_link(unique)));
@@ -844,11 +1006,12 @@ impl PeerGifts {
                     events.push(toast(user_error::gift_locked_for(true, wait)));
                 } else {
                     backend.request_contacts();
-                    self.open(GiftBoxKind::Recipient {
-                        item: item.clone(),
-                        query: String::new(),
-                    });
+                    self.open(GiftBoxKind::recipient(item, false));
                 }
+            }
+            GiftAct::Theme => {
+                backend.request_contacts();
+                self.open(GiftBoxKind::recipient(item, true));
             }
             GiftAct::Wear => self.open(GiftBoxKind::Wear(item.clone())),
             GiftAct::TakeOff => self.wear(item, false, false, backend),
@@ -1117,6 +1280,7 @@ impl PeerGifts {
             area
         };
         let mut clicked = None;
+        let (mut dropped, mut tab_dropped) = (None, None);
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             let mut scroll = ScrollArea::vertical()
                 .id_salt(("tg_peer_gifts", owner.0))
@@ -1126,8 +1290,11 @@ impl PeerGifts {
             }
             scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                self.show_tabs(ui, colors);
-                clicked = gift_grid(ui, owner, &self.pager.gifts, None, colors);
+                tab_dropped = self.show_tabs(ui, colors);
+                let count = self.draggable();
+                let drag = (count > 0).then_some((count, &mut self.drag));
+                let grid = draggable_grid(ui, owner, &self.pager.gifts, drag, colors);
+                (clicked, dropped) = grid;
                 self.show_about(ui, short_name, colors);
                 // A list that was started again does not wait until somebody scrolls.
                 let is_due = !self.pager.is_fresh || is_near_end(ui);
@@ -1160,6 +1327,12 @@ impl PeerGifts {
             });
         }
         ui.advance_cursor_after_rect(area);
+        if let Some(drag) = dropped {
+            self.dropped(drag, backend);
+        }
+        if let Some(drag) = tab_dropped {
+            self.tab_dropped(drag, backend);
+        }
 
         if let Some((key, is_menu)) = clicked
             && let Some(item) = self.pager.find(key).cloned()
@@ -1212,7 +1385,7 @@ impl PeerGifts {
             return;
         };
         if let MenuOf::Tab(id) = of {
-            let lines = tab_menu(username.is_some());
+            let lines = tab_menu(username.is_some(), self.reorders_tabs);
             let items: Vec<MenuItem> = lines.iter().map(|(_, item)| item.clone()).collect();
             let picked = self.pick(ctx, &items, colors);
             let act = lines
@@ -1228,6 +1401,9 @@ impl PeerGifts {
                     let title = self.collections.iter().find(|c| c.id == id);
                     let title = title.map(|c| c.title.clone()).unwrap_or_default();
                     self.open(GiftBoxKind::rename(id, title));
+                }
+                Some(act @ (TabAct::Reorder | TabAct::EndReorder)) => {
+                    self.reorders_tabs = act == TabAct::Reorder;
                 }
                 Some(TabAct::Delete) => {
                     self.open(GiftBoxKind::Ask(Question::DeleteCollection(id)));
@@ -1283,7 +1459,7 @@ impl PeerGifts {
     }
 
     /// `InnerWidget::refreshCollectionsTabs`: all gifts, the collections, and a new one.
-    fn show_tabs(&mut self, ui: &mut Ui, colors: &dyn Colors) {
+    fn show_tabs(&mut self, ui: &mut Ui, colors: &dyn Colors) -> Option<Drag> {
         // `giftBoxTabsMargin`, `giftBoxTabPadding`, `giftBoxTabSkip`.
         const MARGIN: Vec2 = Vec2::new(20.0, 11.0);
         const PADDING: Vec2 = Vec2::new(8.0, 2.0);
@@ -1291,7 +1467,7 @@ impl PeerGifts {
         const HEIGHT: f32 = 46.0;
         if self.collections.is_empty() {
             ui.add_space(GIFT_BOX_PADDING[3] / 2.0);
-            return;
+            return None;
         }
         // What the tab shows; what it says to a screen reader; the collection.
         let mut tabs = vec![(
@@ -1321,6 +1497,10 @@ impl PeerGifts {
         let sizes = galleys.iter().map(|g| g.size().x + 2.0 * PADDING.x + SKIP);
         let full = sizes.sum::<f32>() - SKIP;
         let mut clicked = None;
+        let mut dropped = None;
+        let count = self.collections.len();
+        let reorders = self.reorders_tabs && self.rights.manage && count > 1;
+        let mut tab_drag = self.tab_drag.take().filter(|_| reorders);
         let mut child = ui.new_child(UiBuilder::new().max_rect(bar));
         ScrollArea::horizontal()
             .id_salt("gift_collection_tabs")
@@ -1330,16 +1510,45 @@ impl PeerGifts {
                 let content = (full + 2.0 * MARGIN.x).max(width);
                 let size = Vec2::new(content, HEIGHT);
                 let (row, _) = ui.allocate_exact_size(size, Sense::hover());
-                let mut x = row.left() + (content - full) / 2.0;
-                for ((_, said, collection), galley) in tabs.iter().zip(galleys) {
-                    let size =
-                        Vec2::new(galley.size().x + 2.0 * PADDING.x, HEIGHT - 2.0 * MARGIN.y);
-                    let rect = Rect::from_min_size(Pos2::new(x, row.top() + MARGIN.y), size);
-                    x += size.x + SKIP;
+                let widths: Vec<f32> = galleys
+                    .iter()
+                    .map(|galley| galley.size().x + 2.0 * PADDING.x)
+                    .collect();
+                // The first tab, "All gifts", and the last one, "Add", stay.
+                let of_tab = |at: usize| at.checked_sub(1).filter(|at| *at < count);
+                let now = tab_drag;
+                let place = |at: usize| match (now, of_tab(at)) {
+                    (Some(drag), Some(collection)) => drag.place_of(collection) + 1,
+                    _ => at,
+                };
+                let first = row.left() + (content - full) / 2.0;
+                let left_of = |at: usize| {
+                    let before = (0..widths.len()).filter(|other| place(*other) < place(at));
+                    first + before.map(|other| widths[other] + SKIP).sum::<f32>()
+                };
+                for (at, ((_, said, collection), galley)) in tabs.iter().zip(galleys).enumerate() {
+                    let size = Vec2::new(widths[at], HEIGHT - 2.0 * MARGIN.y);
+                    let x = left_of(at);
+                    let mut rect = Rect::from_min_size(Pos2::new(x, row.top() + MARGIN.y), size);
                     let is_active = *collection == Some(self.collection());
                     let id = ui.make_persistent_id(("gift_collection_tab", collection));
+                    let dragged = of_tab(at).filter(|_| reorders);
+                    let is_dragged = |drag: &Drag| Some(drag.from) == dragged;
+                    if let Some(drag) = now.filter(is_dragged)
+                        && let Some(pointer) = ui.ctx().pointer_latest_pos()
+                    {
+                        rect = Rect::from_min_size(
+                            Pos2::new(pointer.x - drag.grip.x, rect.top()),
+                            size,
+                        );
+                    }
+                    let sense = if dragged.is_some() {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    };
                     let resp = ui
-                        .interact(rect, id, Sense::click())
+                        .interact(rect, id, sense)
                         .on_hover_cursor(CursorIcon::PointingHand);
                     resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, is_active, said));
                     let ink = if is_active || resp.hovered() {
@@ -1352,13 +1561,46 @@ impl PeerGifts {
                         ui.painter()
                             .rect_filled(rect, radius, colors.color("windowBgRipple"));
                     }
-                    let at = rect.center() - galley.size() / 2.0;
-                    ui.painter().galley(at, galley, ink);
+                    let galley_at = rect.center() - galley.size() / 2.0;
+                    ui.painter().galley(galley_at, galley, ink);
                     if resp.clicked() || resp.secondary_clicked() {
                         clicked = Some((*collection, resp.secondary_clicked()));
                     }
+                    let Some(from) = dragged else {
+                        continue;
+                    };
+                    if resp.drag_started()
+                        && let Some(pressed) = ui.input(|i| i.pointer.press_origin())
+                    {
+                        let grip = pressed - rect.min;
+                        tab_drag = Some(Drag {
+                            from,
+                            to: from,
+                            grip,
+                        });
+                    }
+                    if resp.dragged()
+                        && let Some(drag) = &mut tab_drag
+                        && let Some(pointer) = resp.interact_pointer_pos()
+                    {
+                        // Past the middle of another tab, in the order they had before.
+                        let middle = |other: usize| {
+                            let before = widths[..=other].iter().map(|w| w + SKIP).sum::<f32>();
+                            first + before + widths[other + 1] / 2.0
+                        };
+                        let moved = pointer.x - drag.grip.x + size.x / 2.0;
+                        let before =
+                            (0..count).filter(|other| *other < from && middle(*other) > moved);
+                        let after =
+                            (0..count).filter(|other| *other > from && middle(*other) < moved);
+                        drag.to = from - before.count() + after.count();
+                    }
+                    if resp.drag_stopped() {
+                        dropped = tab_drag.take();
+                    }
                 }
             });
+        self.tab_drag = tab_drag;
         match clicked {
             Some((Some(collection), false)) => self.show_collection(collection),
             Some((None, false)) => self.open(GiftBoxKind::new_collection(None)),
@@ -1367,6 +1609,7 @@ impl PeerGifts {
             }
             _ => {}
         }
+        dropped
     }
 
     /// `InnerWidget::refreshAbout`: what stands under the gifts, or in their place.
@@ -1449,11 +1692,15 @@ fn menu_id() -> Id {
 }
 
 /// `InnerWidget::showMenuForCollection`.
-fn tab_menu(has_link: bool) -> Vec<(TabAct, MenuItem)> {
+fn tab_menu(has_link: bool, reorders: bool) -> Vec<(TabAct, MenuItem)> {
     let line = |act: TabAct, text: String, icon| {
         let item = MenuItem::action(format!("{act:?}"), text).with_style_icon(icon);
         (act, item)
     };
+    if reorders {
+        let text = tr::lng_gift_collection_reorder_exit();
+        return vec![line(TabAct::EndReorder, text, st::menu_icon_reorder)];
+    }
     let add = tr::lng_gift_collection_add_button();
     let mut items = vec![line(TabAct::AddGifts, add, st::menu_icon_gift_premium)];
     if has_link {
@@ -1462,6 +1709,8 @@ fn tab_menu(has_link: bool) -> Vec<(TabAct, MenuItem)> {
     }
     let text = tr::lng_gift_collection_edit();
     items.push(line(TabAct::Rename, text, st::menu_icon_edit));
+    let text = tr::lng_gift_collection_reorder();
+    items.push(line(TabAct::Reorder, text, st::menu_icon_reorder));
     let text = tr::lng_gift_collection_delete();
     let (act, item) = line(TabAct::Delete, text, st::menu_icon_delete);
     items.push((act, item.attention()));
@@ -1483,6 +1732,29 @@ pub(crate) fn gift_grid(
     chosen: Option<&dyn Fn(&SavedStarGift) -> bool>,
     colors: &dyn Colors,
 ) -> Option<(u64, bool)> {
+    grid(ui, owner, gifts, chosen, None, colors).0
+}
+
+/// [`gift_grid`] without marks. So many gifts from the first one on can be dragged; one that was
+/// dropped is told too.
+fn draggable_grid(
+    ui: &mut Ui,
+    owner: PeerId,
+    gifts: &[ReceivedGiftItem],
+    drag: Option<(usize, &mut Option<Drag>)>,
+    colors: &dyn Colors,
+) -> (Option<(u64, bool)>, Option<Drag>) {
+    grid(ui, owner, gifts, None, drag, colors)
+}
+
+fn grid(
+    ui: &mut Ui,
+    owner: PeerId,
+    gifts: &[ReceivedGiftItem],
+    chosen: Option<&dyn Fn(&SavedStarGift) -> bool>,
+    drag: Option<(usize, &mut Option<Drag>)>,
+    colors: &dyn Colors,
+) -> (Option<(u64, bool)>, Option<Drag>) {
     let width = ui.available_width();
     let single = gift_box_card_size(true).x;
     let skip = GIFT_BOX_GIFT_SKIP;
@@ -1495,55 +1767,143 @@ pub(crate) fn gift_grid(
     let full = in_row * (card_width + skip.x) - skip.x;
     let card_bg = colors.color("windowBg");
     let mut clicked = None;
-    for row in gifts.chunks(in_row as usize) {
-        let height = GIFT_BOX_GIFT_SMALL + skip.y;
-        let (line, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let mut dropped = None;
+    let in_row = in_row as usize;
+    let height = GIFT_BOX_GIFT_SMALL + skip.y;
+    let rows = gifts.len().div_ceil(in_row);
+    let size = Vec2::new(width, rows as f32 * height);
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let left = area.left() + (width - full) / 2.0;
+    let size = Vec2::new(card_width, GIFT_BOX_GIFT_SMALL);
+    let slot = |place: usize| {
+        let (row, column) = (place / in_row, place % in_row);
+        let x = (left + column as f32 * (card_width + skip.x)).round();
+        Rect::from_min_size(Pos2::new(x, area.top() + row as f32 * height), size)
+    };
+    let (count, mut state) = match drag {
+        Some((count, state)) => (count, Some(state)),
+        None => (0, None),
+    };
+    let now = state.as_ref().and_then(|state| **state);
+    // The dragged one last: it lies over the others.
+    let others = (0..gifts.len()).filter(|index| now.is_none_or(|drag| drag.from != *index));
+    let order: Vec<usize> = others.chain(now.map(|drag| drag.from)).collect();
+    for index in order {
+        let Some(item) = gifts.get(index) else {
+            continue;
+        };
+        let is_dragged = now.is_some_and(|drag| drag.from == index);
+        let mut card = slot(now.map_or(index, |drag| drag.place_of(index)));
         // Lists of thousands are only laid out.
-        if !ui.is_rect_visible(line.expand2(Vec2::new(0.0, height))) {
+        if !is_dragged && !ui.is_rect_visible(card.expand2(Vec2::new(0.0, height))) {
             continue;
         }
-        let left = line.left() + (width - full) / 2.0;
-        for (column, item) in row.iter().enumerate() {
-            let x = (left + column as f32 * (card_width + skip.x)).round();
-            let size = Vec2::new(card_width, GIFT_BOX_GIFT_SMALL);
-            let card = Rect::from_min_size(Pos2::new(x, line.top()), size);
-            let key = item.saved.list_key();
-            let mut spec = profile_gift_card_spec(item);
-            if let Some(unique) = unique_of(item).filter(|unique| unique.is_for_resale()) {
-                // `GiftButton::setDescriptor` of a gift that is for sale.
-                spec.badge = Some(GiftBadge {
-                    text: tr::lng_gift_stars_on_sale(),
-                    bg: ink::BOX_TEXT_FG_GOOD,
-                    fg: Color32::WHITE,
-                });
-                spec.price = if unique.only_accept_ton {
-                    GiftPrice::Text(super::peer_gift_box::grams(unique.nano_ton_for_resale))
-                } else {
-                    GiftPrice::Stars(format_gift_price(unique.stars_for_resale))
-                };
-            }
-            let id = ui.make_persistent_id(("peer_gift_card", owner.0, key));
-            let resp = gift_card(ui, card, id, &spec, card_bg);
-            if let Some(chosen) = chosen {
-                let on = chosen(&item.saved);
-                let name = spec.label.clone();
-                resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, &name));
-                paint_mark(ui, card, on, colors);
-            } else if item.saved.pinned {
-                let place = Rect::from_min_size(card.min + Vec2::splat(4.0), Vec2::splat(20.0));
-                let resolver = tg_ui::tg_style::DefaultPaletteResolver;
-                let icon = st::menu_icon_pin;
-                let white = Some(Color32::WHITE);
-                tg_ui::icons::paint_style_icon(ui.painter(), place, icon, &resolver, white);
-            }
-            if resp.clicked() {
-                clicked = Some((key, false));
-            } else if resp.secondary_clicked() && chosen.is_none() {
-                clicked = Some((key, true));
-            }
+        let key = item.saved.list_key();
+        let id = ui.make_persistent_id(("peer_gift_card", owner.0, key));
+        if index < count {
+            // `_shiftAnimations`.
+            let time = if now.is_some() { 0.15 } else { 0.0 };
+            let at = card.min - area.min;
+            let slide = |axis: &str, to: f32| {
+                let id = id.with(axis);
+                ui.ctx().animate_value_with_time(id, to, time)
+            };
+            let at = Vec2::new(slide("x", at.x), slide("y", at.y));
+            card = Rect::from_min_size(area.min + at, size);
+        }
+        if is_dragged
+            && let Some(drag) = now
+            && let Some(pointer) = ui.ctx().pointer_latest_pos()
+        {
+            card = Rect::from_min_size(pointer - drag.grip, size);
+        }
+        let resp = profile_card(ui, card, id, item, card_bg);
+        if let Some(chosen) = chosen {
+            let on = chosen(&item.saved);
+            let name = profile_gift_card_spec(item).label;
+            resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, &name));
+            paint_mark(ui, card, on, colors);
+        } else if item.saved.pinned {
+            let place = Rect::from_min_size(card.min + Vec2::splat(4.0), Vec2::splat(20.0));
+            let resolver = tg_ui::tg_style::DefaultPaletteResolver;
+            let icon = st::menu_icon_pin;
+            let white = Some(Color32::WHITE);
+            tg_ui::icons::paint_style_icon(ui.painter(), place, icon, &resolver, white);
+        }
+        if resp.clicked() {
+            clicked = Some((key, false));
+        } else if resp.secondary_clicked() && chosen.is_none() {
+            clicked = Some((key, true));
+        }
+        let Some(state) = state.as_mut().filter(|_| index < count) else {
+            continue;
+        };
+        let resp = resp.interact(Sense::drag());
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pressed) = ui.input(|i| i.pointer.press_origin())
+        {
+            let grip = pressed - card.min;
+            **state = Some(Drag {
+                from: index,
+                to: index,
+                grip,
+            });
+        }
+        if let Some(drag) = state.as_mut().filter(|_| resp.dragged())
+            && let Some(pointer) = resp.interact_pointer_pos()
+        {
+            // The place under the pointer.
+            let over = (0..count).find(|place| slot(*place).expand2(skip / 2.0).contains(pointer));
+            let is_below = pointer.y > slot(count - 1).bottom();
+            drag.to = over.or(is_below.then_some(count - 1)).unwrap_or(drag.to);
+            scroll_at_edge(ui, pointer);
+        }
+        if resp.drag_stopped() {
+            dropped = state.take();
         }
     }
-    clicked
+    (clicked, dropped)
+}
+
+/// `checkForScrollAnimation`: the list moves while something is held at its edge.
+pub(super) fn scroll_at_edge(ui: &Ui, pointer: Pos2) {
+    const EDGE: f32 = 40.0;
+    const STEP: f32 = 12.0;
+    let seen = ui.clip_rect();
+    let step = if pointer.y < seen.top() + EDGE {
+        STEP
+    } else if pointer.y > seen.bottom() - EDGE {
+        -STEP
+    } else {
+        return;
+    };
+    ui.scroll_with_delta(Vec2::new(0.0, step));
+    ui.ctx().request_repaint();
+}
+
+/// The card of a gift in a profile (`GiftButtonMode::Minimal`).
+fn profile_card(
+    ui: &mut Ui,
+    card: Rect,
+    id: Id,
+    item: &ReceivedGiftItem,
+    card_bg: Color32,
+) -> egui::Response {
+    let mut spec = profile_gift_card_spec(item);
+    if let Some(unique) = unique_of(item).filter(|unique| unique.is_for_resale()) {
+        // `GiftButton::setDescriptor` of a gift that is for sale.
+        spec.badge = Some(GiftBadge {
+            text: tr::lng_gift_stars_on_sale(),
+            bg: ink::BOX_TEXT_FG_GOOD,
+            fg: Color32::WHITE,
+        });
+        spec.price = if unique.only_accept_ton {
+            GiftPrice::Text(super::peer_gift_box::grams(unique.nano_ton_for_resale))
+        } else {
+            GiftPrice::Stars(format_gift_price(unique.stars_for_resale))
+        };
+    }
+    gift_card(ui, card, id, &spec, card_bg)
 }
 
 /// The mark of a gift that is chosen (`GiftSelectionMode::Check`).
@@ -1569,6 +1929,11 @@ fn paint_mark(ui: &Ui, card: Rect, on: bool, colors: &dyn Colors) {
 /// `UniqueGift` on the web (`createInternalLinkFull("nft/…")`).
 fn gift_link(gift: &UniqueGift) -> String {
     format!("https://t.me/nft/{}", gift.slug)
+}
+
+/// The box where a gift of somebody else is bought or an offer is made for it: that of its link.
+pub(super) fn open_deal(item: &ReceivedGiftItem) -> Option<InfoWrapEvent> {
+    Some(InfoWrapEvent::OpenLink(gift_link(unique_of(item)?)))
 }
 
 /// `FastShareLink`.

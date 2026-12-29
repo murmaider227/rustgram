@@ -9,6 +9,7 @@ pub mod menu;
 pub mod rich_input;
 pub mod scroll_area;
 pub mod sliders;
+pub mod star_slider;
 pub mod tooltip;
 
 pub use buttons::{FlatButton, IconButton, IconKind, LinkButton, RoundButton, paint_icon};

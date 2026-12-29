@@ -11,7 +11,7 @@ use egui::{
 };
 use tg_app_core::payments::backend::{
     CatalogGiftItem, GiftBoxFacts, GiftOrder, GiftRecipient, GiftRecipientKind, PaymentsBackend,
-    ask_payments,
+    PremiumGift, ask_payments,
 };
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::PeerId;
@@ -29,6 +29,7 @@ use tg_ui::widgets::rich_input::{RichEditState, RichInputPalette, show_rich_text
 use crate::payments::asking::{asking_button, show_turning};
 use crate::payments::gift_auction::{AuctionPage, BidPage, ChangePage};
 use crate::payments::gift_card::{format_gift_price, paint_gift_sticker};
+use crate::payments::gift_premium::PremiumPage;
 use crate::payments::gift_resale::{OfferPage, ResalePage, UniquePage};
 use crate::payments::gift_transfer::TransferPage;
 use crate::payments::ui_helpers::format_unix_date;
@@ -51,6 +52,8 @@ pub(super) enum Page {
     Recipients(RecipientsPage),
     /// The text of a gift, and the button that pays.
     Send(Box<SendPage>),
+    /// The same for a subscription.
+    Premium(Box<PremiumPage>),
     /// A gift nobody can buy any more (`SoldOutBox`).
     SoldOut(Box<CatalogGiftItem>),
     /// A title and a text.
@@ -101,6 +104,10 @@ pub enum FlowEnd {
     Sent(PeerId, String),
     /// This needs Premium (`ShowPremiumGiftPremium`).
     Premium,
+    /// The form for this invoice opens: nothing is paid yet.
+    Invoice(String),
+    /// Where Stars are bought.
+    Stars,
 }
 
 /// Where the chosen recipient is needed.
@@ -123,6 +130,27 @@ pub(super) struct SendPage {
     text: RichEditState,
     hide_name: bool,
     upgraded: bool,
+}
+
+/// The text of a gift that is to be sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct GiftText {
+    pub text: String,
+    pub entities: Vec<tg_text::EntityInText>,
+}
+
+impl GiftText {
+    /// What was written; nothing for somebody who takes no text.
+    pub(super) fn of(text: &RichEditState, facts: &GiftBoxFacts) -> Self {
+        if !facts.takes_text {
+            return Self::default();
+        }
+        let text = text.to_send_text_with_entities();
+        Self {
+            text: text.text,
+            entities: text.entities,
+        }
+    }
 }
 
 /// The steps over the gift box, and what they ask the server.
@@ -401,14 +429,41 @@ impl GiftFlow {
 
     /// Puts an emoji of the panel into the field.
     pub fn insert_emoji(&mut self, emoji: &str) {
-        let limit = self.to.facts.text_limit;
-        let Some((_, Page::Send(page))) = self.pages.last_mut() else {
-            return;
-        };
-        if page.text.text.chars().count() + emoji.chars().count() <= limit {
-            let emoji = tg_text::TextWithEntities::simple(emoji);
-            page.text.paste_rich(&emoji, None);
+        if let Some(text) = self.text_with_room_for(emoji) {
+            text.paste_rich(&tg_text::TextWithEntities::simple(emoji), None);
         }
+    }
+
+    /// Puts a custom emoji of the panel into the field (`Data::InsertCustomEmoji`). Everybody can
+    /// use them here, also without Premium (`setAllowEmojiWithoutPremium`).
+    pub fn insert_custom_emoji(&mut self, emoji: &str, document_id: u64) {
+        let emoji = if emoji.is_empty() { "⭐" } else { emoji };
+        if let Some(text) = self.text_with_room_for(emoji) {
+            text.insert_custom_emoji(emoji, document_id, None);
+        }
+    }
+
+    /// The field on screen, when `more` still fits in.
+    fn text_with_room_for(&mut self, more: &str) -> Option<&mut RichEditState> {
+        let (text, limit) = match self.pages.last_mut() {
+            Some((_, Page::Send(page))) => (&mut page.text, self.to.facts.text_limit),
+            Some((_, Page::Premium(page))) => (&mut page.text, self.to.facts.text_limit),
+            Some((_, Page::Unique(page))) => page.text_mut()?,
+            _ => return None,
+        };
+        let length = text.text.chars().count() + more.chars().count();
+        (length <= limit).then_some(text)
+    }
+
+    /// The field that a page shows now has its emoji button at `button`.
+    pub(super) fn has_emoji_button(&mut self, (button, pressed): (Option<Rect>, bool)) {
+        self.emoji_button = button;
+        self.emoji_pressed |= pressed;
+    }
+
+    /// A subscription for the recipient was clicked.
+    pub fn open_premium(&mut self, gift: PremiumGift) {
+        self.open(Page::Premium(Box::new(PremiumPage::new(gift))));
     }
 
     /// Draws the page on top, over the whole of `ui`; returns a note.
@@ -434,6 +489,7 @@ impl GiftFlow {
         match &mut page {
             Page::Recipients(page) => self.show_recipients(ui, &mut frame, page, backend),
             Page::Send(page) => self.show_send(ui, &mut frame, page),
+            Page::Premium(page) => page.show(ui, &mut frame, self),
             Page::SoldOut(item) => show_sold_out(ui, &mut frame, item),
             Page::Inform(title, text) => show_inform(ui, &mut frame, title, text),
             Page::Resale(page) => page.show(ui, &mut frame, self, backend),
@@ -554,8 +610,7 @@ impl GiftFlow {
         } else {
             tr::lng_gift_send_button(&stars_text(price))
         };
-        let mut emoji = None;
-        let mut emoji_pressed = false;
+        let mut emoji = (None, false);
         let button = Button {
             key: "send",
             label,
@@ -569,7 +624,7 @@ impl GiftFlow {
                 show_preview(ui, &to, page, palette);
                 if to.facts.takes_text {
                     let limit = to.facts.text_limit;
-                    (emoji, emoji_pressed) = text_field(ui, &mut page.text, limit, palette);
+                    emoji = text_field(ui, &mut page.text, limit, palette);
                 }
                 divider(ui, palette);
                 let offers_upgrade = gift.stars_to_upgrade > 0
@@ -588,35 +643,17 @@ impl GiftFlow {
                     };
                     about_text(ui, &about, palette);
                 }
-                let label = tr::lng_gift_send_anonymous();
-                toggle_row(ui, "anonymous", &label, &mut page.hide_name, palette);
-                let short = &to.facts.short_name;
-                let about = if to.is_self {
-                    tr::lng_gift_send_anonymous_self()
-                } else if to.facts.is_channel {
-                    tr::lng_gift_send_anonymous_about_channel()
-                } else if to.facts.takes_text {
-                    tr::lng_gift_send_anonymous_about(short, short)
-                } else {
-                    tr::lng_gift_send_anonymous_about_paid(short, short)
-                };
-                about_text(ui, &about, palette);
+                anonymous_row(ui, &to, &mut page.hide_name, palette);
                 if gift.limited_count > gift.limited_left && gift.limited_left > 0 {
                     left_slider(ui, gift.limited_left, gift.limited_count, palette);
                 }
             },
         );
-        self.emoji_button = emoji;
-        self.emoji_pressed |= emoji_pressed;
+        self.has_emoji_button(emoji);
         if !clicked {
             return;
         }
-        let text = page.text.to_send_text_with_entities();
-        let (text, entities) = if to.facts.takes_text {
-            (text.text, text.entities)
-        } else {
-            (String::new(), Vec::new())
-        };
+        let GiftText { text, entities } = GiftText::of(&page.text, &to.facts);
         let (hide_name, number) = (page.hide_name, frame.number);
         if is_auction {
             frame.click = Some(Box::new(move |flow, _| {
@@ -943,7 +980,7 @@ pub(super) fn about_text(ui: &mut Ui, text: &str, palette: &Palette) {
 }
 
 /// A row with a switch (`settingsButtonNoIcon`).
-fn toggle_row(ui: &mut Ui, id: &str, label: &str, on: &mut bool, palette: &Palette) {
+pub(super) fn toggle_row(ui: &mut Ui, id: &str, label: &str, on: &mut bool, palette: &Palette) {
     let size = Vec2::new(ui.available_width(), 44.0);
     let (rect, row) = ui.allocate_exact_size(size, Sense::click());
     let row = row.on_hover_cursor(CursorIcon::PointingHand);
@@ -976,6 +1013,23 @@ fn toggle_row(ui: &mut Ui, id: &str, label: &str, on: &mut bool, palette: &Palet
     tg_ui::widgets::checkbox::paint_toggle_view(painter, at, &style, f64::from(progress), 1.0);
 }
 
+/// "Hide my name", and what that means for `to`.
+pub(super) fn anonymous_row(ui: &mut Ui, to: &GiftFor, on: &mut bool, palette: &Palette) {
+    let label = tr::lng_gift_send_anonymous();
+    toggle_row(ui, "anonymous", &label, on, palette);
+    let short = &to.facts.short_name;
+    let about = if to.is_self {
+        tr::lng_gift_send_anonymous_self()
+    } else if to.facts.is_channel {
+        tr::lng_gift_send_anonymous_about_channel()
+    } else if to.facts.takes_text {
+        tr::lng_gift_send_anonymous_about(short, short)
+    } else {
+        tr::lng_gift_send_anonymous_about_paid(short, short)
+    };
+    about_text(ui, &about, palette);
+}
+
 /// The colors of a switch.
 struct Switch<'a>(&'a Palette);
 
@@ -991,7 +1045,7 @@ impl tg_ui::stand_in::Colors for Switch<'_> {
 
 /// The field with its emoji button and what is left of the limit (`AddStarGiftMessageField`).
 /// Returns where the button is and whether it was pressed.
-fn text_field(
+pub(super) fn text_field(
     ui: &mut Ui,
     text: &mut RichEditState,
     limit: usize,
@@ -1086,62 +1140,92 @@ fn show_preview(ui: &mut Ui, to: &GiftFor, page: &SendPage, palette: &Palette) {
     } else {
         tr::lng_action_gift_got_stars_text(converted)
     };
-    let mut text = page.text.to_text_with_entities();
-    if text.text.trim().is_empty() || !to.facts.takes_text {
-        text = tg_text::TextWithEntities::simple(about.replace("**", ""));
-    }
-    egui::Frame::NONE
-        .fill(PREVIEW_BACK)
-        .inner_margin(egui::Margin::symmetric(12, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.vertical_centered(|ui| {
-                egui::Frame::NONE
-                    .fill(PREVIEW_CARD)
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(10, 3))
-                    .show(ui, |ui| {
-                        let head = RichText::new(head.replace("**", ""));
-                        let font = FontId::new(13.0, family_semibold());
-                        ui.label(head.font(font).color(Color32::WHITE));
-                    });
-                egui::Frame::NONE
-                    .fill(PREVIEW_CARD)
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(egui::Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
-                        ui.set_width(200.0);
-                        let size = Vec2::splat(PREVIEW_STICKER);
-                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                        let sticker = gift.sticker_document_id.0;
-                        paint_gift_sticker(ui, &ui.painter().clone(), rect, sticker);
-                        let title = RichText::new(title.replace("**", ""));
-                        let font = FontId::new(14.0, family_semibold());
-                        ui.label(title.font(font).color(Color32::WHITE));
-                        let options = RichTextOptions::new(Color32::WHITE, 200.0);
-                        let style = tg_ui::style::TextStyle::default_style();
-                        let colors = Switch(palette);
-                        let palette = tg_ui::style::TextPalette::default_palette(&colors);
-                        let id = Id::unique("tg_gift_preview");
-                        let _ =
-                            render_text_with_entities(ui, id, &text, &style, &palette, &options);
-                        let view = if page.upgraded {
-                            tr::lng_gift_view_unpack()
-                        } else {
-                            tr::lng_sticker_premium_view()
-                        };
-                        egui::Frame::NONE
-                            .fill(PREVIEW_CARD)
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(egui::Margin::symmetric(16, 5))
-                            .show(ui, |ui| {
-                                let font = FontId::new(13.0, family_semibold());
-                                ui.label(RichText::new(view).font(font).color(Color32::WHITE));
-                            });
-                    });
+    let view = if page.upgraded {
+        tr::lng_gift_view_unpack()
+    } else {
+        tr::lng_sticker_premium_view()
+    };
+    let preview = Preview {
+        head,
+        sticker: gift.sticker_document_id.0,
+        title,
+        about,
+        view,
+    };
+    let text = to.facts.takes_text.then_some(&page.text);
+    preview.show(ui, text, palette);
+}
+
+/// The message with a gift as it will be shown.
+pub(super) struct Preview {
+    /// The line over the card.
+    pub head: String,
+    /// Its sticker.
+    pub sticker: u64,
+    /// The bold line.
+    pub title: String,
+    /// What stands there without a text.
+    pub about: String,
+    /// The button.
+    pub view: String,
+}
+
+impl Preview {
+    pub(super) fn show(self, ui: &mut Ui, text: Option<&RichEditState>, palette: &Palette) {
+        let written = text.map(RichEditState::to_text_with_entities);
+        let text = written
+            .filter(|text| !text.text.trim().is_empty())
+            .unwrap_or_else(|| tg_text::TextWithEntities::simple(self.about.replace("**", "")));
+        egui::Frame::NONE
+            .fill(PREVIEW_BACK)
+            .inner_margin(egui::Margin::symmetric(12, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.vertical_centered(|ui| {
+                    egui::Frame::NONE
+                        .fill(PREVIEW_CARD)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            let head = RichText::new(self.head.replace("**", ""));
+                            let font = FontId::new(13.0, family_semibold());
+                            ui.label(head.font(font).color(Color32::WHITE));
+                        });
+                    egui::Frame::NONE
+                        .fill(PREVIEW_CARD)
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(200.0);
+                            let size = Vec2::splat(PREVIEW_STICKER);
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            paint_gift_sticker(ui, &ui.painter().clone(), rect, self.sticker);
+                            let title = RichText::new(self.title.replace("**", ""));
+                            let font = FontId::new(14.0, family_semibold());
+                            ui.label(title.font(font).color(Color32::WHITE));
+                            let options = RichTextOptions::new(Color32::WHITE, 200.0);
+                            let style = tg_ui::style::TextStyle::default_style();
+                            let colors = Switch(palette);
+                            let palette = tg_ui::style::TextPalette::default_palette(&colors);
+                            let id = Id::unique("tg_gift_preview");
+                            let _ = render_text_with_entities(
+                                ui, id, &text, &style, &palette, &options,
+                            );
+                            egui::Frame::NONE
+                                .fill(PREVIEW_CARD)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(egui::Margin::symmetric(16, 5))
+                                .show(ui, |ui| {
+                                    let font = FontId::new(13.0, family_semibold());
+                                    ui.label(
+                                        RichText::new(self.view).font(font).color(Color32::WHITE),
+                                    );
+                                });
+                        });
+                });
             });
-        });
+    }
 }
 
 /// `AddSoldLeftSlider`.

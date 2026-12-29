@@ -27,6 +27,7 @@ use crate::info::backend::{InfoBackend, PeerProfile, PeerUsername};
 use crate::info::values::{
     MAX_USERNAME_LENGTH, UsernameAvailability, format_username_link, normalize_username,
 };
+use tg_app_core::button_text::{button_width, paint_button_label};
 use tg_app_core::stand_in::types::PeerId;
 
 /// Interactive actions emitted by the Collectible Usernames list inside [`UsernameBoxState`].
@@ -393,10 +394,7 @@ impl UsernameBoxState {
                     } else {
                         &tg_lang::tr::lng_gift_menu_show()
                     };
-                    let tog_rect = Rect::from_center_size(
-                        Pos2::new(rx - 24.0, row_rect.center().y),
-                        Vec2::new(46.0, 24.0),
-                    );
+                    let tog_rect = pill_place(ui, tog_lbl, rx, 46.0, row_rect);
                     if small_pill_btn(
                         ui,
                         ("uname_tog", &item.username),
@@ -411,15 +409,13 @@ impl UsernameBoxState {
                     rx = tog_rect.left() - 6.0;
                 }
 
-                let copy_rect = Rect::from_center_size(
-                    Pos2::new(rx - 24.0, row_rect.center().y),
-                    Vec2::new(44.0, 24.0),
-                );
+                let copy = tg_lang::tr::lng_mac_menu_copy();
+                let copy_rect = pill_place(ui, &copy, rx, 44.0, row_rect);
                 if small_pill_btn(
                     ui,
                     ("uname_copy", &item.username),
                     copy_rect,
-                    &tg_lang::tr::lng_mac_menu_copy(),
+                    &copy,
                     format!("Copy link for @{}", item.username),
                     true,
                     colors,
@@ -456,6 +452,16 @@ impl UsernameBoxState {
 
         action
     }
+}
+
+const PILL_FONT: f32 = 11.0;
+
+/// A button in a row that ends one step before `right`, as wide as its words.
+fn pill_place(ui: &Ui, label: &str, right: f32, min: f32, row: Rect) -> Rect {
+    let font = FontId::new(PILL_FONT, family_semibold());
+    let width = button_width(ui.painter(), label, &font, min, row.width() / 4.0);
+    let corner = Pos2::new(right - 1.0 - width, row.center().y - 12.0);
+    Rect::from_min_size(corner, Vec2::new(width, 24.0))
 }
 
 fn small_pill_btn(
@@ -509,13 +515,8 @@ fn small_pill_btn(
             fg,
         ),
         _ => {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::new(11.0, family_semibold()),
-                fg,
-            );
+            let font = FontId::new(PILL_FONT, family_semibold());
+            paint_button_label(ui.painter(), rect, label, font, fg);
         }
     }
     enabled && resp.clicked()

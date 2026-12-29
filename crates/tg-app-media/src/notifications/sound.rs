@@ -148,8 +148,8 @@ impl NotificationSoundPlayer {
     /// Plays the notification chime for `sound_id` (`0` = default) at `volume_pct` (`0..=100`).
     ///
     /// Mirrors `System::showNext` sound playback in `notifications_manager.cpp:879-884`:
-    /// mixes the [`SoundTrack`] into [`MixerCore`], applies `suppress_all(track.length_ms())`
-    /// ducking for ongoing music/voice playback, and lazily opens the hardware audio stream.
+    /// mixes the [`SoundTrack`] into [`MixerCore`], turns ongoing music and voice playback down for
+    /// `track.length_ms()` (`suppressAll`), and lazily opens the hardware audio stream.
     pub fn play(&mut self, sound_id: u64, volume_pct: u8) -> Option<SoundPlayRecord> {
         let clamped_vol = volume_pct.min(100);
         if clamped_vol == 0 {
@@ -162,9 +162,10 @@ impl NotificationSoundPlayer {
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.set_notifications_volume_pct(clamped_vol);
             mixer.play_sound_track(track, false, volume_override);
-            if duration_ms > 0 {
-                mixer.suppress_all(duration_ms);
-            }
+        }
+        if duration_ms > 0 {
+            // The players of music, voice messages and videos have mixers of their own.
+            tg_audio::lower_music(duration_ms);
         }
 
         if self.attach_hardware

@@ -7,7 +7,9 @@
 
 use egui::{CornerRadius, CursorIcon, FontId, Id, Rect, Sense, Ui, Vec2, WidgetInfo};
 use tg_app_core::payments::backend::{CatalogGiftItem, PaymentsBackend, ask_payments};
-use tg_app_core::payments::marketplace_backend::{GiftOffer, UniqueGiftDetailBundle};
+use tg_app_core::payments::marketplace_backend::{
+    GiftOffer, UniqueGiftDetailBundle, UniqueGiftOrder,
+};
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::view_work::{Asks, may_come_later};
@@ -18,14 +20,15 @@ use tg_payments::star_gifts::{
     ResaleGiftsSort, StarGift, UniqueGift,
 };
 use tg_ui::fonts::family_semibold;
+use tg_ui::widgets::rich_input::RichEditState;
 
 use crate::payments::gift_card::{
     BOX_WIDE_WIDTH, GiftBackdrop, GiftBadge, GiftCardSpec, GiftPrice, format_gift_price, gift_card,
     gift_grid_height, gift_grid_rects,
 };
 use crate::payments::gift_flow::{
-    Button, FlowEnd, Frame, GiftFlow, GiftFor, Page, ROW_PADDING, big_sticker, centered,
-    show_loading, stars_text, table_row, toast_error,
+    Button, FlowEnd, Frame, GiftFlow, GiftFor, GiftText, Page, Preview, ROW_PADDING, anonymous_row,
+    big_sticker, centered, divider, show_loading, stars_text, table_row, text_field, toast_error,
 };
 use crate::payments::ui_helpers::rgb_to_color32;
 
@@ -546,6 +549,7 @@ pub(super) fn unique_card(gift: &StarGift, unique: &UniqueGift) -> GiftCardSpec 
         }),
         premium_border: false,
         small: false,
+        lifted: false,
         userpic: None,
         hidden: false,
         label: unique.display_name(),
@@ -560,8 +564,21 @@ pub(super) struct UniquePage {
     owner_fee: i64,
     /// Whom it is bought for: who the box was open for when it was clicked, never a later one.
     to: GiftFor,
-    /// The person is asked whether they mean it.
-    asks: bool,
+    step: Step,
+    /// The text that goes with it.
+    text: RichEditState,
+    hide_name: bool,
+}
+
+/// How far a purchase is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The gift is shown.
+    Gift,
+    /// Its text is written (`ShowResaleGiftComposer`).
+    Text,
+    /// The person is asked whether they mean it (`ShowBuyResaleGiftConfirm`).
+    Question,
 }
 
 impl UniquePage {
@@ -571,8 +588,10 @@ impl UniquePage {
             slug,
             owner: String::new(),
             owner_fee: 0,
+            hide_name: to.is_self,
             to,
-            asks: false,
+            step: Step::Gift,
+            text: RichEditState::new(),
         }
     }
 
@@ -587,8 +606,14 @@ impl UniquePage {
             gift: detail.gift,
             owner: detail.owner_name,
             owner_fee: detail.owner_fee,
-            to: GiftFor::default(),
-            asks: false,
+            // It is for oneself.
+            to: GiftFor {
+                is_self: true,
+                ..GiftFor::default()
+            },
+            step: Step::Gift,
+            text: RichEditState::new(),
+            hide_name: true,
         }
     }
 
@@ -601,9 +626,14 @@ impl UniquePage {
         let name = unique.display_name();
         let price = price_of(&unique);
         let owner = PeerId(unique.owner_id.0);
+        if let Some(price) = price.filter(|_| self.step == Step::Text) {
+            self.show_text(ui, frame, flow, &name, price);
+            return;
+        }
+        let asks = self.step == Step::Question;
         let to = &self.to.clone();
         let button = if let Some(price) = price {
-            let label = if self.asks {
+            let label = if asks {
                 tr::lng_payments_pay_amount(&price_text(price))
             } else {
                 tr::lng_gift_buy_resale_button(&price_text(price))
@@ -632,7 +662,7 @@ impl UniquePage {
                     ui.set_min_width(ui.available_width());
                     big_sticker(ui, self.gift.sticker_document_id.0);
                 });
-            if let Some(price) = price.filter(|_| self.asks) {
+            if let Some(price) = price.filter(|_| asks) {
                 let cost = price_text(price);
                 let text = if to.is_self || !to.is_known() {
                     tr::lng_gift_buy_resale_confirm_self(&name, &cost)
@@ -666,6 +696,10 @@ impl UniquePage {
                 table_row(ui, &label, &value, palette);
             }
         });
+        if frame.closes {
+            frame.closes = !self.go_back();
+            return;
+        }
         if !clicked {
             return;
         }
@@ -687,23 +721,94 @@ impl UniquePage {
             }));
             return;
         };
-        if !self.asks {
-            self.asks = true;
+        if !asks {
+            self.step = Step::Text;
             return;
         }
-        let (slug, number, to) = (self.slug.clone(), frame.number, self.to.clone());
+        let GiftText { text, entities } = GiftText::of(&self.text, &self.to.facts);
+        let order = UniqueGiftOrder {
+            slug: self.slug.clone(),
+            recipient: self.to.peer,
+            price,
+            message: text,
+            entities,
+            hide_name: self.hide_name,
+        };
+        let (number, to) = (frame.number, self.to.clone());
         frame.click = Some(Box::new(move |flow, backend| {
-            flow.buy(number, slug, (name, to), price, backend)
+            flow.buy(number, order, (name, to), backend)
         }));
     }
 
-    /// Escape and the cross lead from the question back to the gift.
-    pub(super) fn go_back(&mut self) -> bool {
-        std::mem::take(&mut self.asks)
+    /// `ShowResaleGiftComposer`: the text, and whose name is shown.
+    fn show_text(
+        &mut self,
+        ui: &mut Ui,
+        frame: &mut Frame<'_>,
+        flow: &mut GiftFlow,
+        name: &str,
+        price: CreditsAmount,
+    ) {
+        let palette = frame.palette;
+        let to = self.to.clone();
+        let button = Button {
+            key: "buy",
+            label: tr::lng_gift_buy_resale_button(&price_text(price)),
+            enabled: true,
+        };
+        let title = tr::lng_gift_send_title();
+        let mut emoji = (None, false);
+        let clicked = frame.show(ui, &title, Some((&flow.work, button)), |ui, _| {
+            let cost = price_text(price);
+            // `ResaleGiftServiceText`.
+            let head = if to.is_self {
+                tr::lng_action_gift_self_bought(&cost)
+            } else if to.facts.is_channel {
+                tr::lng_action_gift_sent_self_channel(&to.name, &cost)
+            } else {
+                tr::lng_action_gift_sent(&cost)
+            };
+            let preview = Preview {
+                head,
+                sticker: self.gift.sticker_document_id.0,
+                title: name.to_owned(),
+                about: String::new(),
+                view: tr::lng_sticker_premium_view(),
+            };
+            let text = to.facts.takes_text.then_some(&self.text);
+            preview.show(ui, text, palette);
+            if to.facts.takes_text {
+                emoji = text_field(ui, &mut self.text, to.facts.text_limit, palette);
+            }
+            divider(ui, palette);
+            anonymous_row(ui, &to, &mut self.hide_name, palette);
+        });
+        flow.has_emoji_button(emoji);
+        if frame.closes {
+            frame.closes = !self.go_back();
+        } else if clicked {
+            self.step = Step::Question;
+        }
     }
 
-    pub(super) const fn is_asked(&self) -> bool {
-        self.asks
+    /// The field with the text, while it is on screen, and how long it can be.
+    pub(super) fn text_mut(&mut self) -> Option<(&mut RichEditState, usize)> {
+        let is_shown = self.step == Step::Text && self.to.facts.takes_text;
+        is_shown.then_some((&mut self.text, self.to.facts.text_limit))
+    }
+
+    /// Escape and the cross lead from the question to the text and from there to the gift.
+    pub(super) fn go_back(&mut self) -> bool {
+        self.step = match self.step {
+            Step::Gift => return false,
+            Step::Text => Step::Gift,
+            Step::Question => Step::Text,
+        };
+        true
+    }
+
+    pub(super) fn is_asked(&self) -> bool {
+        self.step != Step::Gift
     }
 }
 
@@ -711,9 +816,8 @@ impl GiftFlow {
     fn buy(
         &mut self,
         number: u64,
-        slug: String,
+        mut order: UniqueGiftOrder,
         (name, buyer): (String, GiftFor),
-        price: CreditsAmount,
         backend: &mut dyn PaymentsBackend,
     ) -> Option<String> {
         // A gift that was opened by its link is for oneself.
@@ -727,7 +831,8 @@ impl GiftFlow {
             let done = tr::lng_gift_sent_resale_done(&buyer.facts.short_name);
             format!("{} {done}", tr::lng_gift_sent_title())
         };
-        let bought = slug.clone();
+        order.recipient = to;
+        let bought = order.slug.clone();
         ask_payments(
             self,
             backend,
@@ -737,7 +842,7 @@ impl GiftFlow {
                 let shop = backend.as_marketplace_backend();
                 shop.map_or_else(
                     || Err("Gifts are not sold here.".to_owned()),
-                    |shop| shop.buy_unique_gift(&slug, to, price),
+                    |shop| shop.buy_unique_gift(&order),
                 )
             },
             move |flow, answer| match answer {
@@ -755,8 +860,9 @@ impl GiftFlow {
                     None
                 }
                 Err(raw) => {
+                    // What was written stays.
                     if let Some(Page::Unique(page)) = flow.page_mut(number) {
-                        page.asks = false;
+                        page.step = Step::Text;
                     }
                     toast_error(&raw)
                 }

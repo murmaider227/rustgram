@@ -3,6 +3,7 @@
 //! Port of `Telegram/SourceFiles/calls/calls_box_controller.cpp`.
 
 use egui::{Align2, CornerRadius, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2};
+use tg_app_core::button_text::{button_width, paint_button_label};
 use tg_lang::tr;
 
 use crate::calls::backend::{CallPeerInfo, CallsBackend, RecentCallDirection, RecentCallEntry};
@@ -270,18 +271,15 @@ fn show_active_group_row(ui: &mut Ui, group: &CallPeerInfo, palette: &CallPalett
         FontId::proportional(11.5),
         palette.group_active_fg,
     );
+    let join = tr::lng_group_call_join();
+    let font = FontId::proportional(12.0);
+    let join_w = button_width(painter, &join, &font, 54.0, rect.width() / 3.0);
     let join_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 62.0, rect.center().y - 13.0),
-        Vec2::new(54.0, 26.0),
+        Pos2::new(rect.right() - 8.0 - join_w, rect.center().y - 13.0),
+        Vec2::new(join_w, 26.0),
     );
     painter.rect_filled(join_rect, CornerRadius::same(13), palette.group_muted_1);
-    painter.text(
-        join_rect.center(),
-        Align2::CENTER_CENTER,
-        tr::lng_group_call_join(),
-        FontId::proportional(12.0),
-        egui::Color32::WHITE,
-    );
+    paint_button_label(painter, join_rect, &join, font, egui::Color32::WHITE);
     resp.clicked()
 }
 

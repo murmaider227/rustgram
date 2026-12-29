@@ -118,6 +118,9 @@ pub struct AppStoriesHost {
     waiting_link: Option<WaitingLink>,
     /// Changes of stories that were not saved, until the story is edited again.
     unsent_edits: HashMap<FullStoryId, UnsentEdit>,
+    /// Changes that wait for an older one of the same story: two requests at a time may arrive in
+    /// the other order, and the older text would stay.
+    waiting_edits: Vec<WaitingEdit>,
     /// What the uploads that are on their way or failed are for, by their numbers.
     uploads: HashMap<u64, UploadOf>,
     /// The upload the question is about.
@@ -142,6 +145,15 @@ enum UploadOf {
     Story { draft: Option<u64> },
     /// Changes of a story, and what was sent.
     Edit(FullStoryId, Option<Box<StoryDraft>>),
+}
+
+/// A change of a story that goes out when the one before it has its answer.
+struct WaitingEdit {
+    story: FullStoryId,
+    upload: u64,
+    /// The composer it is from.
+    composer: u64,
+    request: EditStoryRequest,
 }
 
 fn upload_key(upload: u64) -> String {
@@ -183,6 +195,7 @@ impl AppStoriesHost {
             composer_number: 0,
             waiting_link: None,
             unsent_edits: HashMap::new(),
+            waiting_edits: Vec::new(),
             uploads: HashMap::new(),
             stop_question: None,
             wants_premium: false,
@@ -214,6 +227,7 @@ impl AppStoriesHost {
             composer_number: 0,
             waiting_link: None,
             unsent_edits: HashMap::new(),
+            waiting_edits: Vec::new(),
             uploads: HashMap::new(),
             stop_question: None,
             wants_premium: false,
@@ -315,6 +329,9 @@ impl AppStoriesHost {
         {
             self.drafts = folder.load();
             self.last_audience = folder.load_audience();
+            for (story, edit) in folder.load_edits(self.backend.server_now()) {
+                self.unsent_edits.entry(story).or_insert(edit);
+            }
         }
         self.drafts_loaded = true;
         self.remove_expired_drafts(folder.as_ref());
@@ -365,9 +382,7 @@ impl AppStoriesHost {
         if let Some(index) = existing {
             draft.created_at = self.drafts[index].created_at;
         } else {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.map_or(0, |now| now.as_millis().min(u128::from(u64::MAX)) as u64);
-            draft.id = now.max(self.next_draft_id);
+            draft.id = self.new_draft_id();
         }
         let id = draft.id;
         self.next_draft_id = self.next_draft_id.max(id.saturating_add(1));
@@ -422,8 +437,11 @@ impl AppStoriesHost {
     /// Deletes every draft of the account that logs out.
     pub fn clear_drafts(&mut self) {
         self.load_drafts();
+        // Nothing is kept again when the box closes.
+        self.composer = None;
         self.drafts.clear();
         self.unsent_edits.clear();
+        self.waiting_edits.clear();
         self.uploads.clear();
         if let Some(folder) = self.drafts_folder() {
             folder.remove();
@@ -436,7 +454,7 @@ impl AppStoriesHost {
             return;
         };
         let upload = self.upload_of(id);
-        if upload.is_some_and(|upload| self.work.is_running(&upload_key(upload))) {
+        if upload.is_some_and(|upload| self.is_uploading(upload)) {
             // It is being posted: it would go out twice.
             return;
         }
@@ -474,7 +492,7 @@ impl AppStoriesHost {
     fn free_drafts(&self) -> std::borrow::Cow<'_, [StoryDraft]> {
         let is_posted = |draft: &StoryDraft| {
             let upload = self.upload_of(draft.id);
-            upload.is_some_and(|upload| self.work.is_running(&upload_key(upload)))
+            upload.is_some_and(|upload| self.is_uploading(upload))
         };
         if self.drafts.iter().any(is_posted) {
             self.drafts
@@ -487,10 +505,62 @@ impl AppStoriesHost {
         }
     }
 
+    /// Whether the upload has no answer yet; one that waits for its turn has none either.
+    fn is_uploading(&self, upload: u64) -> bool {
+        self.work.is_running(&upload_key(upload))
+            || self.waiting_edits.iter().any(|edit| edit.upload == upload)
+    }
+
+    /// Sends the changes, or lets them wait for older ones of the same story.
+    fn post_edit(&mut self, edit: WaitingEdit, now_secs: TimeId) {
+        let is_waited_for = self.waiting_edits.iter().any(|e| e.story == edit.story);
+        if is_waited_for || self.is_editing(edit.story) {
+            self.waiting_edits.push(edit);
+            return;
+        }
+        let WaitingEdit {
+            upload,
+            composer,
+            request,
+            ..
+        } = edit;
+        self.ask(
+            &upload_key(upload),
+            move |backend| backend.post_edit(upload, request, now_secs),
+            move |host, answer| host.posted(composer, upload, None, answer),
+        );
+    }
+
+    /// Whether changes of `story` are on their way that a newer one has to wait for. One with a new
+    /// photo or video takes long, and the backend stops it for the newer one.
+    fn is_editing(&self, story: FullStoryId) -> bool {
+        self.uploads.iter().any(|(upload, of)| {
+            matches!(of, UploadOf::Edit(of, sent)
+                if *of == story && sent.as_ref().is_none_or(|sent| sent.media.is_none()))
+                && self.work.is_running(&upload_key(*upload))
+        })
+    }
+
+    /// Sends the changes whose turn it is.
+    fn post_waiting_edits(&mut self) {
+        while let Some(next) =
+            (0..self.waiting_edits.len()).find(|&at| !self.is_editing(self.waiting_edits[at].story))
+        {
+            let edit = self.waiting_edits.remove(next);
+            let later: Vec<WaitingEdit> = self
+                .waiting_edits
+                .extract_if(.., |later| later.story == edit.story)
+                .collect();
+            let now_secs = self.backend.server_now();
+            self.post_edit(edit, now_secs);
+            self.waiting_edits.extend(later);
+        }
+    }
+
     /// The number for the next try of `composer`: that of the last one, whose mark goes with it.
     fn begin_upload(&mut self, composer: &mut SendStoryBox) -> u64 {
         let before = composer.upload;
-        let before = before.filter(|upload| !self.work.is_running(&upload_key(*upload)));
+        let before = before.filter(|upload| !self.is_uploading(*upload));
         let upload = before.unwrap_or_else(backend::next_upload_id);
         composer.upload = Some(upload);
         composer.sent = Some(Box::new(composer.to_draft(0, 0)));
@@ -602,7 +672,7 @@ impl AppStoriesHost {
                 // Something typed since is not saved yet.
                 let kept = self.unsent_edits.get(&story);
                 if kept.is_some_and(|kept| kept.upload == Some(upload)) {
-                    self.unsent_edits.remove(&story);
+                    self.set_unsent_edit(story, None);
                 }
                 // The story was opened again meanwhile, with the changes as if they were not saved.
                 if let Some(composer) = &mut self.composer
@@ -644,6 +714,7 @@ impl AppStoriesHost {
     fn remove_upload(&mut self, upload: u64) {
         self.backend.remove_upload(upload);
         self.uploads.remove(&upload);
+        self.waiting_edits.retain(|edit| edit.upload != upload);
     }
 
     /// The person saved the draft `id` from `composer`. An upload with something else in it does
@@ -693,11 +764,73 @@ impl AppStoriesHost {
         let Some(story) = composer.editing_story_id else {
             return;
         };
-        if let Some(edit) = composer.unsent_edit() {
-            self.unsent_edits.insert(story, edit);
-        } else {
-            self.unsent_edits.remove(&story);
+        self.set_unsent_edit(story, composer.unsent_edit());
+    }
+
+    /// Keeps the changes of `story`, also over a restart, or forgets them.
+    fn set_unsent_edit(&mut self, story: FullStoryId, edit: Option<UnsentEdit>) {
+        self.load_drafts();
+        let old = self.unsent_edits.remove(&story);
+        if old.is_none() && edit.is_none() {
+            return;
         }
+        let folder = self.drafts_folder();
+        if let Some(mut edit) = edit {
+            edit.now.id = match &old {
+                Some(old) => old.now.id,
+                None => self.new_draft_id(),
+            };
+            edit.now.created_at = self.backend.server_now();
+            if let Some(folder) = &folder
+                && let Err(err) = folder.save_media(&edit.now)
+            {
+                tracing::warn!(%err, "the new picture of a story is not kept");
+            }
+            self.unsent_edits.insert(story, edit);
+        }
+        let Some(folder) = folder else {
+            return;
+        };
+        if let Some(old) = &old {
+            match self.unsent_edits.get(&story) {
+                Some(new) => folder.remove_replaced(&old.now, &new.now),
+                None => folder.remove_files(&old.now),
+            }
+        }
+        if let Err(err) = folder.write_edits(&self.unsent_edits) {
+            tracing::warn!(%err, "the changes of a story are not kept");
+        }
+    }
+
+    /// The changes of `story` that wait, with their photo or video.
+    fn unsent_edit(&mut self, story: FullStoryId) -> Option<UnsentEdit> {
+        let mut edit = self.unsent_edits.get(&story)?.clone();
+        let is_on_disk = match &edit.now.media {
+            Some(StoryUploadMedia::Photo { bytes, .. } | StoryUploadMedia::Video { bytes, .. }) => {
+                bytes.is_empty()
+            }
+            None => false,
+        };
+        if is_on_disk && let Some(folder) = self.drafts_folder() {
+            match folder.media(&edit.now) {
+                Ok(media) => edit.now.media = media,
+                Err(err) => {
+                    tracing::warn!(%err, "the new picture of a story is gone");
+                    edit.now.media = None;
+                    self.show_toast(tr::lng_story_draft_lost(), self.elapsed_ms());
+                }
+            }
+        }
+        Some(edit)
+    }
+
+    /// A number no draft had before.
+    fn new_draft_id(&mut self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_millis().min(u128::from(u64::MAX)) as u64);
+        let id = now.max(self.next_draft_id);
+        self.next_draft_id = id.saturating_add(1);
+        id
     }
 
     /// Saves a list of the account in the background; the list stays open until the answer.
@@ -770,6 +903,7 @@ impl AppStoriesHost {
                 .execute_actions(&mut self.store, Vec::new(), now_secs);
         }
         let mut notes = self.settle();
+        self.post_waiting_edits();
         let refused = self.backend.take_notes();
         if !refused.is_empty() {
             self.viewer.refused();
@@ -800,6 +934,12 @@ impl AppStoriesHost {
     /// Opens the composer for a story of `peer` where the server lets the account post one
     /// (`Api::Stories::checkCanSend`, `ShowCanSendStoryError`).
     fn open_composer_as(&mut self, peer: PeerId) {
+        self.when_allowed(peer, move |host| host.open_new_composer(peer));
+    }
+
+    /// Goes on with `open` when the server says that `peer` can post one more story. What was opened
+    /// meanwhile counts more than this click.
+    fn when_allowed(&mut self, peer: PeerId, open: impl FnOnce(&mut Self) + Send + 'static) {
         let is_own = peer == self.backend.self_peer_id();
         match self.backend.stories_posting() {
             StoriesPosting::Disabled => {
@@ -812,6 +952,36 @@ impl AppStoriesHost {
             }
             StoriesPosting::Premium | StoriesPosting::Enabled => {}
         }
+        if !self.backend.answers_later() {
+            match self.backend.can_send_story(peer) {
+                Ok(()) => open(self),
+                Err(raw) => {
+                    let text = self.story_refused(peer, &raw);
+                    self.show_toast(text, self.elapsed_ms());
+                }
+            }
+            return;
+        }
+        let before = (self.viewer.times_opened(), self.composer_number);
+        self.ask(
+            "can send",
+            move |backend| backend.can_send_story(peer),
+            move |host, answer| {
+                if let Err(raw) = answer {
+                    let text = host.story_refused(peer, &raw);
+                    // The page of Telegram Premium says it.
+                    return (!host.wants_premium).then_some(text);
+                }
+                if before == (host.viewer.times_opened(), host.composer_number) {
+                    open(host);
+                }
+                None
+            },
+        );
+    }
+
+    fn open_new_composer(&mut self, peer: PeerId) {
+        let is_own = peer == self.backend.self_peer_id();
         self.load_drafts();
         self.backend.forget_stories_blocklist();
         let close_friends = self.backend.close_friends();
@@ -835,7 +1005,7 @@ impl AppStoriesHost {
         self.close_composer();
         self.drafts_box = None;
         let mut composer = SendStoryBox::for_edit(&story, &close_friends);
-        if let Some(edit) = self.unsent_edits.remove(&story_id) {
+        if let Some(edit) = self.unsent_edit(story_id) {
             composer.resume_edit(&edit, &close_friends);
         }
         self.show_composer(composer);
@@ -852,6 +1022,11 @@ impl AppStoriesHost {
         self.close_composer();
         self.drafts_box = None;
         self.stop_question = None;
+    }
+
+    /// The program closes: what is open in the composer is kept as if it was closed.
+    pub fn on_exit(&mut self) {
+        self.close_composer();
     }
 
     /// Returns `true` when the viewer, composer or drafts box is showing.
@@ -1227,7 +1402,7 @@ impl AppStoriesHost {
                 let Some(story) = composer.editing_story_id else {
                     return true;
                 };
-                self.unsent_edits.remove(&story);
+                self.set_unsent_edit(story, None);
                 if let Some(upload) = composer.upload {
                     self.remove_upload(upload);
                 }
@@ -1294,11 +1469,15 @@ impl AppStoriesHost {
                 let upload = self.begin_upload(composer);
                 self.uploads
                     .insert(upload, UploadOf::Edit(story, composer.sent.clone()));
-                self.ask(
-                    &upload_key(upload),
-                    move |backend| backend.post_edit(upload, req, now_secs),
-                    move |host, answer| host.posted(number, upload, None, answer),
-                );
+                // It may end before the answer.
+                self.keep_edit(composer);
+                let edit = WaitingEdit {
+                    story,
+                    upload,
+                    composer: number,
+                    request: req,
+                };
+                self.post_edit(edit, now_secs);
                 true
             }
             SendStoryOutcome::UpdateCloseFriends(peers) => {
@@ -1385,7 +1564,11 @@ impl AppStoriesHost {
                 false
             }
             StoryDraftsOutcome::ResumeDraft(id) => {
-                self.resume_draft(id, now_ms);
+                // `PostStoryDraft`.
+                if let Some(draft) = self.drafts.iter().find(|draft| draft.id == id) {
+                    let peer = draft.peer_id;
+                    self.when_allowed(peer, move |host| host.resume_draft(id, now_ms));
+                }
                 false
             }
             StoryDraftsOutcome::DeleteDraft(id) => {

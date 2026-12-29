@@ -19,10 +19,12 @@ use tg_ui::userpic::EmptyUserpic;
 use crate::info::backend::{InfoPeerKind, PeerProfile, ProfileBalanceInfo};
 use crate::info::balance_pill::{BalancePillClick, ProfileBalancePill};
 use crate::info::birthday_effect::ProfileBirthdayEffect;
+use crate::info::cover_extras::show_gifts;
 use crate::info::cover_look::{
     CoverInk, is_night, paint_background, paint_pattern, paint_rating, paint_ring, rating_width,
 };
 use crate::info::strings;
+use crate::payments::backend::ReceivedGiftItem;
 use tg_app_core::core_types::video_userpic::{DialogVideoUserpic, paint_dialog_userpic};
 use tg_app_core::info::own_profile::CoverLook;
 
@@ -43,6 +45,10 @@ pub enum CoverAction {
     SuggestContactPhoto,
     /// Requested viewing sticker/mask sets attached to the profile photo (`messages.getAttachedStickers`).
     ViewAttachedStickers,
+    /// Clicked the level of the rating.
+    Rating,
+    /// Clicked one of the gifts around the photo.
+    Gift(usize),
     /// Clicked one of the rounded action buttons under the status line.
     Button(CoverButton),
     /// Right-clicked the Mute button: open the mute menu (`MuteMenu::SetupMuteMenu`) with its
@@ -87,6 +93,8 @@ pub(super) struct CoverFace<'a> {
     pub look: &'a CoverLook,
     /// The photo, when it is a video.
     pub video: Option<&'a mut DialogVideoUserpic>,
+    /// The gifts around the photo.
+    pub gifts: &'a [ReceivedGiftItem],
 }
 
 impl CoverButton {
@@ -277,8 +285,8 @@ impl ProfileCover {
             ink.edge.unwrap_or_else(|| colors.color("boxDividerBg")),
         );
         let night = is_night(colors);
-        if let Some(set) = look.and_then(|look| look.colors(night)) {
-            paint_background(ui.painter(), rect, set);
+        if let Some(look) = look {
+            paint_background(ui.painter(), rect, look, night);
         }
 
         // Avatar (`infoProfileTopBarPhotoSize` at `infoProfileTopBarPhotoTop`, centered).
@@ -308,9 +316,15 @@ impl ProfileCover {
         if av_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if let Some(emoji_id) = look.and_then(|look| look.pattern_emoji_id) {
+        if let Some(look) = look
+            && let Some(emoji_id) = look.pattern_emoji_id
+        {
             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-            paint_pattern(&painter, av_rect, emoji_id, ink.edge.is_some(), night);
+            paint_pattern(&painter, av_rect, emoji_id, look, night);
+        }
+        let gifts = face.as_ref().map_or(&[][..], |face| face.gifts);
+        if let Some(index) = show_gifts(ui, rect, av_rect, gifts) {
+            action = Some(CoverAction::Gift(index));
         }
         if is_bookmark {
             EmptyUserpic::paint_saved_messages(ui.painter(), av_rect, colors);
@@ -527,9 +541,12 @@ impl ProfileCover {
             let shape = paint_rating(ui.painter(), at, level, ink.edge, colors);
             let id = ui.make_persistent_id(("info_cover_rating", peer.id.0));
             let name = tr::lng_boost_level(i64::from(level));
-            let resp = ui.interact(shape, id, Sense::hover());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
-            resp.on_hover_text(&name);
+            let resp = ui.interact(shape, id, Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.on_hover_text(&name).clicked() {
+                action = Some(CoverAction::Rating);
+            }
         }
 
         // Action buttons (`infoProfileTopBarActionButtonsPadding`, `...ButtonsSpace`).

@@ -19,6 +19,7 @@ use crate::payments::gift_card::{
     format_gift_price, gift_card, gift_grid_height, gift_grid_rects,
 };
 use crate::payments::gift_flow::GiftFor;
+use crate::payments::gift_premium::premium_card;
 use crate::payments::gift_resale::unique_card;
 
 /// `defaultVerticalListSkip`.
@@ -78,6 +79,10 @@ pub struct GiftBoxOutcome {
     pub clicked: Option<GiftBoxEntry>,
     /// Clicked card of the own unique gifts.
     pub clicked_mine: Option<usize>,
+    /// Clicked subscription.
+    pub clicked_premium: Option<usize>,
+    /// "See Features" pressed.
+    pub wants_features: bool,
     /// "Back" pressed.
     pub back: bool,
 }
@@ -242,6 +247,7 @@ pub fn gift_box_card_spec(item: &CatalogGiftItem, resale: bool, now_unix: i64) -
         backdrop: None,
         premium_border: !resale && (gift.require_premium || gift.is_auction()),
         small: false,
+        lifted: false,
         userpic: None,
         hidden: false,
         label: gift_label(item),
@@ -297,6 +303,52 @@ fn marked_galley(
     job.wrap.max_width = width;
     job.halign = egui::Align::Center;
     ui.ctx().fonts_mut(|f| f.layout_job(job))
+}
+
+/// The bold line and the text over a block (`giftBoxSubtitle`, `giftBoxAbout`), from the top of
+/// `row` on. Returns their height, and whether the words of `link` were clicked.
+fn block_head(
+    ui: &Ui,
+    row: Rect,
+    subtitle: &str,
+    about: &str,
+    link: Option<&str>,
+    palette: &Palette,
+) -> (f32, bool) {
+    let subtitle = ui.ctx().fonts_mut(|f| {
+        f.layout(
+            subtitle.to_owned(),
+            FontId::new(16.0, family_semibold()),
+            palette.window_bold_fg,
+            row.width() - 2.0 * SUBTITLE_MARGIN_H,
+        )
+    });
+    let mut y = row.top() + BLOCK_MARGIN_V;
+    let height = subtitle.size().y;
+    ui.painter().galley(
+        Pos2::new(row.center().x - subtitle.size().x / 2.0, y),
+        subtitle,
+        palette.window_bold_fg,
+    );
+    y += height + 2.0 * BLOCK_MARGIN_V;
+    let about = marked_galley(
+        ui,
+        about,
+        13.0,
+        palette.window_fg,
+        row.width() - 2.0 * ABOUT_MARGIN_H,
+    );
+    let size = about.size();
+    ui.painter()
+        .galley(Pos2::new(row.center().x, y), about, palette.window_fg);
+    let clicked = link.is_some_and(|link| {
+        // The link is the end of the text.
+        let area = Rect::from_center_size(Pos2::new(row.center().x, y + size.y / 2.0), size);
+        let text = ui.interact(area, Id::unique("tg_gift_box_link"), Sense::click());
+        text.widget_info(|| WidgetInfo::labeled(egui::Role::Link, true, link));
+        text.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    });
+    (y + size.y + BLOCK_MARGIN_V - row.top(), clicked)
 }
 
 /// Renders the gift box body into the current `ui` (full width) and returns the outcome.
@@ -358,8 +410,31 @@ pub fn show_gift_box(
             }
             y += USERPIC_SIZE + LIST_SKIP * 4.0;
 
-            // Block subtitle (`giftBoxSubtitle`, `boxTitleFont`).
-            y += BLOCK_MARGIN_V;
+            let short = if facts.short_name.is_empty() {
+                recipient_name
+            } else {
+                &facts.short_name
+            };
+            let row = Rect::from_min_size(Pos2::new(left, y), Vec2::new(width, 0.0));
+            let grid_left = left + (width - BOX_WIDE_WIDTH).max(0.0) / 2.0;
+            let grid_w = width.min(BOX_WIDE_WIDTH);
+            if !for_self && !facts.premium.is_empty() {
+                let features = tr::lng_gift_premium_features();
+                let about = tr::lng_gift_premium_about(&format!("**{short}**"), &features);
+                let link = Some(features.as_str());
+                let subtitle = tr::lng_gift_premium_subtitle();
+                let head = block_head(ui, row, &subtitle, &about, link, palette);
+                outcome.wants_features = head.1;
+                y += head.0 + GIFT_BOX_PADDING[1];
+                let count = facts.premium.len();
+                let rects = gift_grid_rects(grid_left, y, grid_w, count, false);
+                for (at, (gift, rect)) in facts.premium.iter().zip(rects).enumerate() {
+                    if premium_card(ui, rect, gift, palette) {
+                        outcome.clicked_premium = Some(at);
+                    }
+                }
+                y += gift_grid_height(count, false) + GIFT_BOX_PADDING[3];
+            }
             let subtitle = if for_self {
                 tr::lng_gift_self_title()
             } else if facts.is_channel {
@@ -367,23 +442,6 @@ pub fn show_gift_box(
             } else {
                 tr::lng_gift_stars_subtitle()
             };
-            let subtitle_galley = ui.ctx().fonts_mut(|f| {
-                f.layout(
-                    subtitle,
-                    FontId::new(16.0, family_semibold()),
-                    palette.window_bold_fg,
-                    width - 2.0 * SUBTITLE_MARGIN_H,
-                )
-            });
-            ui.painter().galley(
-                Pos2::new(left + (width - subtitle_galley.size().x) / 2.0, y),
-                subtitle_galley.clone(),
-                palette.window_bold_fg,
-            );
-            y += subtitle_galley.size().y + BLOCK_MARGIN_V;
-
-            // About (`giftBoxAbout`).
-            y += BLOCK_MARGIN_V;
             let about = if for_self {
                 tr::lng_gift_self_about()
             } else if facts.is_channel {
@@ -391,26 +449,10 @@ pub fn show_gift_box(
             } else if state.tab == GiftBoxTab::Collectibles {
                 tr::lng_gift_stars_about_collectibles(&tr::lng_gift_stars_link())
             } else {
-                let short = if facts.short_name.is_empty() {
-                    recipient_name
-                } else {
-                    &facts.short_name
-                };
                 tr::lng_gift_stars_about(&format!("**{short}**"), &tr::lng_gift_stars_link())
             };
-            let about_galley = marked_galley(
-                ui,
-                &about,
-                13.0,
-                palette.window_fg,
-                width - 2.0 * ABOUT_MARGIN_H,
-            );
-            ui.painter().galley(
-                Pos2::new(left + width / 2.0, y),
-                about_galley.clone(),
-                palette.window_fg,
-            );
-            y += about_galley.size().y + BLOCK_MARGIN_V;
+            let row = Rect::from_min_size(Pos2::new(left, y), Vec2::new(width, 0.0));
+            y += block_head(ui, row, &subtitle, &about, None, palette).0;
 
             // Tabs (`MakeGiftsPriceTabs`).
             y += BLOCK_MARGIN_V;
@@ -479,8 +521,6 @@ pub fn show_gift_box(
 
             // Gift grid (`MakeGiftsList`, `giftBoxPadding`).
             y += GIFT_BOX_PADDING[1];
-            let grid_left = left + (width - BOX_WIDE_WIDTH).max(0.0) / 2.0;
-            let grid_w = width.min(BOX_WIDE_WIDTH);
             let rects = gift_grid_rects(grid_left, y, grid_w, entries.len(), false);
             for (entry, rect) in entries.iter().zip(rects) {
                 let Some(item) = catalog.get(entry.catalog_index) else {

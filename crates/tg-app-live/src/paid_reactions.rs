@@ -14,9 +14,11 @@ use tg_app_core::history::paid_reactions::{
     WaitingStars,
 };
 use tg_app_core::history::pending_sends::{BackgroundFailure, ChatAction};
-use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_core::user_error::{payment_unknown_text, stars_not_sent_text};
 use tg_data::{FullMsgId, Message, PeerId as DataPeerId, Session};
+use tg_storage::DraftKey as StoredKey;
+use tg_storage::account::StoredDraft;
 use tg_tl::{enums as tl_enums, functions as tl_fns};
 use tokio::sync::Notify;
 use tracing::debug;
@@ -46,6 +48,42 @@ struct Choice {
     shown: PaidReactionPrivacy,
     /// It was chosen for Stars, not only for those that are on the post already.
     with_stars: bool,
+}
+
+/// [`Choice`] in the file of the account.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptChoice {
+    peer: i64,
+    msg: i32,
+    shown: KeptName,
+    with_stars: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum KeptName {
+    Own,
+    Anonymous,
+    Peer(i64),
+}
+
+impl From<PaidReactionPrivacy> for KeptName {
+    fn from(shown: PaidReactionPrivacy) -> Self {
+        match shown {
+            PaidReactionPrivacy::Default => Self::Own,
+            PaidReactionPrivacy::Anonymous => Self::Anonymous,
+            PaidReactionPrivacy::Peer(peer) => Self::Peer(peer.0),
+        }
+    }
+}
+
+impl From<KeptName> for PaidReactionPrivacy {
+    fn from(kept: KeptName) -> Self {
+        match kept {
+            KeptName::Own => Self::Default,
+            KeptName::Anonymous => Self::Anonymous,
+            KeptName::Peer(peer) => Self::Peer(PeerId(peer)),
+        }
+    }
 }
 
 /// How far the program is with closing.
@@ -89,6 +127,25 @@ pub(crate) struct PaidReactions {
 impl PaidReactions {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Brings back the choices the last run could not tell the server; one made since then wins.
+    /// Returns whether there were some.
+    pub(crate) fn restore_names(&self, text: &str) -> bool {
+        let Ok(kept) = serde_json::from_str::<Vec<KeptChoice>>(text) else {
+            return false;
+        };
+        let is_some = !kept.is_empty();
+        let mut state = self.lock();
+        let any_new = state.choices.values().any(|choice| choice.with_stars);
+        for choice in kept {
+            let post = (PeerId(choice.peer), MsgId(choice.msg));
+            state.choices.entry(post).or_insert_with(|| Choice {
+                shown: choice.shown.into(),
+                with_stars: choice.with_stars && !any_new,
+            });
+        }
+        is_some
     }
 
     #[cfg(test)]
@@ -143,8 +200,44 @@ impl LiveSession {
     }
 
     fn choose(&self, post: Post, shown: PaidReactionPrivacy, with_stars: bool) {
-        let choice = Choice { shown, with_stars };
-        self.paid_reactions.lock().choices.insert(post, choice);
+        let own = self.paid_names_peer();
+        let mut state = self.paid_reactions.lock();
+        if with_stars {
+            // Only the last choice for Stars says how the next ones on another post are seen.
+            for other in state.choices.values_mut() {
+                other.with_stars = false;
+            }
+        }
+        state.choices.insert(post, Choice { shown, with_stars });
+        self.keep_paid_names(own, &state);
+    }
+
+    /// The session is never locked after the state here: the reader of the drafts file does it the
+    /// other way round.
+    fn paid_names_peer(&self) -> DataPeerId {
+        self.read_session(Session::self_peer_id)
+    }
+
+    /// Notes for the next start what the server has not taken yet: Stars of an account that wanted
+    /// to be hidden would have its name then. Called with the lock, so that the last state wins.
+    fn keep_paid_names(&self, own: DataPeerId, state: &State) {
+        let kept = state
+            .choices
+            .iter()
+            .map(|((peer, msg), choice)| KeptChoice {
+                peer: peer.0,
+                msg: msg.0,
+                shown: choice.shown.into(),
+                with_stars: choice.with_stars,
+            });
+        let kept: Vec<KeptChoice> = kept.collect();
+        let text = serde_json::to_string(&kept).unwrap_or_default();
+        let stored = (!kept.is_empty()).then(|| StoredDraft {
+            text,
+            ..StoredDraft::default()
+        });
+        self.local_drafts
+            .set_stored(own, StoredKey::paid_names(), stored);
     }
 
     /// While Stars for `post` are on their way under the old name, the new one follows them: it
@@ -160,9 +253,11 @@ impl LiveSession {
     /// The server has taken `shown` for the own Stars on `post`.
     pub(crate) fn paid_name_taken(&self, post: Post, shown: PaidReactionPrivacy) {
         {
+            let own = self.paid_names_peer();
             let mut state = self.paid_reactions.lock();
             if state.choices.get(&post).is_some_and(|c| c.shown == shown) {
                 state.choices.remove(&post);
+                self.keep_paid_names(own, &state);
             }
         }
         self.set_message_paid_reaction_privacy(post, Some(shown));

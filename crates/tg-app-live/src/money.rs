@@ -63,6 +63,12 @@ pub(crate) enum Trace {
     Link { slug: String, stars: Option<Spent> },
     /// A new entry in the transactions: the gift for this person.
     Gift { gift_id: u64, to: i64, spent: Spent },
+    /// A new entry in the transactions: so many months of Premium for this person.
+    Premium { months: i32, to: i64, spent: Spent },
+    /// A new entry in the transactions: the upgrade of a gift of this person or channel.
+    UpgradeForSomebody { to: i64, spent: Spent },
+    /// Something for a card that shows nowhere.
+    Card,
     /// The gift belongs to somebody else than before.
     Resale { slug: String, to: i64 },
     /// A new entry in the transactions: the offer to the owner of a unique gift.
@@ -635,6 +641,17 @@ fn became(live: &LiveSession, trace: &Trace) -> Became {
                 entry.peer_type == CreditsHistoryPeerType::Peer && entry.peer_id.0 != *to;
             entry.stargift && !is_other && entry.gift_id == *gift_id
         }),
+        Trace::Premium { months, to, spent } => spent.is_paid(live, |entry| {
+            let is_other =
+                entry.peer_type == CreditsHistoryPeerType::Peer && entry.peer_id.0 != *to;
+            !is_other && entry.premium_months_for_stars == *months
+        }),
+        Trace::UpgradeForSomebody { to, spent } => spent.is_paid(live, |entry| {
+            let is_other =
+                entry.peer_type == CreditsHistoryPeerType::Peer && entry.peer_id.0 != *to;
+            entry.gift_prepaid_upgrade && !is_other
+        }),
+        Trace::Card => Err(CARD_DOES_NOT_TELL.to_owned()),
         Trace::Offer { slug, owner, spent } => spent.is_paid(live, |entry| {
             let gift = entry.unique_gift.as_ref();
             let is_other =

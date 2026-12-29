@@ -2316,7 +2316,8 @@ pub trait HistoryBackend: Send {
         first
     }
 
-    /// Updates the schedule timestamp (or "send when online") of a scheduled message.
+    /// Updates the schedule timestamp (or "send when online") of a scheduled message, and of its
+    /// whole album.
     fn reschedule_message(
         &mut self,
         _peer_id: PeerId,

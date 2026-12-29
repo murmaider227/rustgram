@@ -313,21 +313,6 @@ impl ScheduledSectionWidget {
     }
 }
 
-/// Moves all parts of an album to the new time (`Api::RescheduleMessage` for each id); one
-/// message is an album of one.
-fn reschedule_album(
-    backend: &mut dyn HistoryBackend,
-    peer_id: PeerId,
-    ids: &[MsgId],
-    target: ScheduleTarget,
-) -> Result<HistoryMessage, String> {
-    let mut answer = Err("Scheduled message not found.".to_owned());
-    for &id in ids {
-        answer = Ok(backend.reschedule_message(peer_id, id, target)?);
-    }
-    answer
-}
-
 /// Gives `ids` the new time, each album once and everything after the first a second later than
 /// the one before, so that they keep their order (`AddRescheduleAction`).
 fn reschedule_all(
@@ -348,7 +333,7 @@ fn reschedule_all(
             continue;
         }
         let album = list.inner().with_album(id);
-        answer = Ok(reschedule_album(backend, peer_id, &album, target)?);
+        answer = Ok(backend.reschedule_message(peer_id, id, target)?);
         done.extend(album);
         if let ScheduleTarget::Timestamp(at) = &mut target {
             *at += 1;

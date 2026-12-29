@@ -19,6 +19,7 @@ use tg_ui::widgets::input_field::InputField;
 use crate::boxes::waits::Asked;
 use crate::boxes::{BoxEvent, waits};
 use crate::info::backend::{InfoBackend, InviteImporterInfo};
+use tg_app_core::button_text::{button_widths, paint_button_label};
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
@@ -407,10 +408,15 @@ fn render_request_card(
     }
 
     let btn_y = rect.max.y - 34.0;
-    let acc_rect = Rect::from_min_size(Pos2::new(text_x, btn_y), Vec2::new(112.0, 26.0));
+    let font = FontId::new(11.5, family_semibold());
+    let dismiss = tg_lang::tr::lng_group_requests_dismiss();
+    let labels = [accept_label, dismiss.as_str()];
+    let room = rect.max.x - text_x;
+    let widths = button_widths(ui.painter(), &labels, &font, 76.0, 8.0, room);
+    let acc_rect = Rect::from_min_size(Pos2::new(text_x, btn_y), Vec2::new(widths[0], 26.0));
     let rej_rect = Rect::from_min_size(
         Pos2::new(acc_rect.max.x + 8.0, btn_y),
-        Vec2::new(76.0, 26.0),
+        Vec2::new(widths[1], 26.0),
     );
 
     let acc_resp = ui.interact(
@@ -433,13 +439,8 @@ fn render_request_card(
             colors.color("activeButtonBg")
         },
     );
-    ui.painter().text(
-        acc_rect.center(),
-        Align2::CENTER_CENTER,
-        accept_label,
-        FontId::new(11.5, family_semibold()),
-        Color32::WHITE,
-    );
+    let white = Color32::WHITE;
+    paint_button_label(ui.painter(), acc_rect, accept_label, font.clone(), white);
     if acc_resp.clicked() {
         result = Some(true);
     }
@@ -459,13 +460,8 @@ fn render_request_card(
         CornerRadius::same(13),
         colors.color("windowBgOver"),
     );
-    ui.painter().text(
-        rej_rect.center(),
-        Align2::CENTER_CENTER,
-        tg_lang::tr::lng_group_requests_dismiss(),
-        FontId::new(11.5, family_semibold()),
-        colors.color("attentionButtonFg"),
-    );
+    let ink = colors.color("attentionButtonFg");
+    paint_button_label(ui.painter(), rej_rect, &dismiss, font, ink);
     if rej_resp.clicked() {
         result = Some(false);
     }
@@ -500,4 +496,60 @@ fn bulk_pill(ui: &mut Ui, _id_salt: &str, label: &str, bg: Color32, fg: Color32)
         fg,
     );
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Add to Channel" and "Dismiss" are much longer in other languages.
+    #[test]
+    fn long_words_of_the_buttons_are_whole_and_side_by_side() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        tg_ui::fonts::register_tdesktop_fonts(&ctx);
+        let colors =
+            crate::info::colors::InfoColors::for_mode(tg_app_core::stand_in::theme::ThemeMode::Day);
+        let request = InviteImporterInfo {
+            user_id: PeerId(7),
+            name: "Robin Moss".to_owned(),
+            username: None,
+            about: None,
+            date: 0,
+            requested: true,
+            via_chatlist: false,
+            approved_by: None,
+            color_index: 0,
+        };
+        let accept = "Zum Kanal hinzufügen und begrüßen";
+        let dismiss = tg_lang::tr::lng_group_requests_dismiss();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 200.0))),
+            ..egui::RawInput::default()
+        };
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input(), |ui| {
+                let _ = render_request_card(ui, &request, accept, &colors);
+            });
+            output.textures_delta.clear();
+            words = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(shown) => Some((
+                        shown.galley.text().to_owned(),
+                        shown.galley.rect.translate(shown.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+        let place = |label: &str| {
+            let found = words.iter().find(|(text, _)| text == label);
+            found.unwrap_or_else(|| panic!("{label}: {words:?}")).1
+        };
+        assert!(place(accept).right() + 8.0 <= place(&dismiss).left());
+        assert!(place(&dismiss).right() <= 420.0);
+    }
 }

@@ -8,8 +8,10 @@
 
 use egui::{Align2, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::history::bars::paint_button_label;
 use crate::history::theme::HistoryColors;
 
+use tg_app_core::button_text::button_width;
 pub use tg_app_core::core_types::dto::sponsored::*;
 use tg_app_core::user_error::UserFacingError;
 
@@ -59,18 +61,37 @@ pub fn compute_sponsored_header_layout(
     recommended: bool,
     can_report: bool,
 ) -> SponsoredHeaderLayout {
+    let compact = rect.shrink2(Vec2::new(10.0, 4.0)).width() < 460.0;
+    let widths = HeaderWidths {
+        hide: if compact { 38.0 } else { 70.0 },
+        report: 42.0,
+        about: if compact { 20.0 } else { 68.0 },
+        badge: if recommended { 84.0 } else { 64.0 },
+    };
+    header_layout(rect, can_report, widths)
+}
+
+/// How wide the parts of the header are.
+#[derive(Debug, Clone, Copy)]
+struct HeaderWidths {
+    hide: f32,
+    report: f32,
+    about: f32,
+    badge: f32,
+}
+
+fn header_layout(rect: Rect, can_report: bool, widths: HeaderWidths) -> SponsoredHeaderLayout {
     let card_rect = rect.shrink2(Vec2::new(10.0, 4.0));
-    let compact = card_rect.width() < 460.0;
     let left = card_rect.left() + 12.0;
     let top = card_rect.top() + 8.0;
 
     let mut rx = card_rect.right() - 10.0;
-    let hide_w = if compact { 38.0 } else { 70.0 };
+    let hide_w = widths.hide;
     let hide_rect = Rect::from_min_size(Pos2::new(rx - hide_w, top - 1.0), Vec2::new(hide_w, 19.0));
     rx -= hide_w + 6.0;
 
     let report_rect = if can_report {
-        let rep_w = 42.0;
+        let rep_w = widths.report;
         let r = Rect::from_min_size(Pos2::new(rx - rep_w, top - 1.0), Vec2::new(rep_w, 19.0));
         rx -= rep_w + 6.0;
         Some(r)
@@ -78,12 +99,12 @@ pub fn compute_sponsored_header_layout(
         None
     };
 
-    let about_w = if compact { 20.0 } else { 68.0 };
+    let about_w = widths.about;
     let about_rect =
         Rect::from_min_size(Pos2::new(rx - about_w, top - 1.0), Vec2::new(about_w, 19.0));
     let header_right = (about_rect.left() - 8.0).max(left + 72.0);
 
-    let badge_w = if recommended { 84.0 } else { 64.0 };
+    let badge_w = widths.badge;
     let max_title_w = (header_right - left - badge_w - 6.0).max(24.0);
     let title_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(max_title_w, 18.0));
     let badge_rect = Rect::from_min_size(
@@ -130,7 +151,38 @@ pub fn paint_sponsored_banner(
 
     let left = card_rect.left() + 12.0;
     let top = card_rect.top() + 8.0;
-    let hdr = compute_sponsored_header_layout(rect, item.recommended, item.can_report);
+    // Top-right small controls: "What's this?" (compact "?" at narrow), "Report", "Hide/Remove Ads"
+    let full_hide_label = if is_premium { "Hide Ads" } else { "Remove Ads" };
+    let visible_hide_label = if compact {
+        &tg_lang::tr::lng_translate_menu_hide()
+    } else {
+        full_hide_label
+    };
+    let report_label = tg_lang::tr::lng_report_button();
+    let about_label = if compact { "?" } else { "What's this?" };
+    let small = FontId::proportional(11.0);
+    let hdr = {
+        let width = |label: &str, font: &FontId, min: f32| {
+            button_width(ui.painter(), label, font, min, card_rect.width() / 5.0)
+        };
+        let badge_font = FontId::proportional(10.5);
+        let badge_min = if item.recommended { 84.0 } else { 64.0 };
+        let widths = HeaderWidths {
+            hide: width(
+                visible_hide_label,
+                &small,
+                if compact { 38.0 } else { 70.0 },
+            ),
+            report: width(&report_label, &small, 42.0),
+            about: if compact {
+                20.0
+            } else {
+                width(about_label, &small, 68.0)
+            },
+            badge: width(item.badge_label(), &badge_font, badge_min),
+        };
+        header_layout(rect, item.can_report, widths)
+    };
 
     // Header: ellipsized Title + "Sponsored" / "Recommended" pill cleanly bounded left of actions
     let title_font = FontId::proportional(13.0);
@@ -165,21 +217,16 @@ pub fn paint_sponsored_banner(
         Rect::from_min_size(Pos2::new(badge_x.max(left), top), Vec2::new(badge_w, 17.0));
     ui.painter()
         .rect_filled(badge_rect, CornerRadius::same(5), colors.reaction_in_bg);
-    ui.painter().with_clip_rect(badge_rect).text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
+    let badge_font = FontId::proportional(10.5);
+    let ink = colors.active_text_fg;
+    paint_button_label(
+        ui.painter(),
+        badge_rect,
         item.badge_label(),
-        FontId::proportional(10.5),
-        colors.active_text_fg,
+        badge_font,
+        ink,
     );
 
-    // Top-right small controls: "What's this?" (compact "?" at narrow), "Report", "Hide/Remove Ads"
-    let full_hide_label = if is_premium { "Hide Ads" } else { "Remove Ads" };
-    let visible_hide_label = if compact {
-        &tg_lang::tr::lng_translate_menu_hide()
-    } else {
-        full_hide_label
-    };
     let hide_rect = hdr.hide_rect;
     let hide_resp = ui.interact(
         hide_rect,
@@ -192,12 +239,13 @@ pub fn paint_sponsored_banner(
         ui.painter()
             .rect_filled(hide_rect, CornerRadius::same(4), colors.bar_bg_over);
     }
-    ui.painter().text(
-        hide_rect.center(),
-        Align2::CENTER_CENTER,
+    let ink = colors.sub_text_fg;
+    paint_button_label(
+        ui.painter(),
+        hide_rect,
         visible_hide_label,
-        FontId::proportional(11.0),
-        colors.sub_text_fg,
+        small.clone(),
+        ink,
     );
     if hide_resp.on_hover_text(full_hide_label).clicked() {
         action = Some(SponsoredBannerAction::HideAds);
@@ -221,13 +269,7 @@ pub fn paint_sponsored_banner(
             ui.painter()
                 .rect_filled(rep_rect, CornerRadius::same(4), colors.bar_bg_over);
         }
-        ui.painter().text(
-            rep_rect.center(),
-            Align2::CENTER_CENTER,
-            tg_lang::tr::lng_report_button(),
-            FontId::proportional(11.0),
-            colors.sub_text_fg,
-        );
+        paint_button_label(ui.painter(), rep_rect, &report_label, small, ink);
         if rep_resp
             .on_hover_text(tg_lang::tr::lng_sponsored_menu_revenued_report())
             .clicked()
@@ -263,7 +305,7 @@ pub fn paint_sponsored_banner(
     ui.painter().text(
         about_rect.center(),
         Align2::CENTER_CENTER,
-        if compact { "?" } else { "What's this?" },
+        about_label,
         FontId::proportional(11.0),
         colors.active_text_fg,
     );
@@ -272,7 +314,19 @@ pub fn paint_sponsored_banner(
     }
 
     // Body snippet + CTA button
-    let cta_w = if compact { 92.0 } else { 112.0 };
+    let cta_label = if item.button_text.is_empty() {
+        &tg_lang::tr::lng_community_view()
+    } else {
+        item.button_text.as_str()
+    };
+    let cta_font = FontId::proportional(12.0);
+    let cta_w = button_width(
+        ui.painter(),
+        cta_label,
+        &cta_font,
+        if compact { 92.0 } else { 112.0 },
+        card_rect.width() / 2.0,
+    );
     let body_w = (card_rect.width() - cta_w - 30.0).max(80.0);
     let body_rect = Rect::from_min_size(Pos2::new(left, top + 22.0), Vec2::new(body_w, 34.0));
     let body_galley = ui.painter().layout(
@@ -313,24 +367,14 @@ pub fn paint_sponsored_banner(
         Id::unique(("tg_sponsored_cta", &item.random_id)),
         Sense::click(),
     );
-    let cta_label = if item.button_text.is_empty() {
-        &tg_lang::tr::lng_community_view()
-    } else {
-        item.button_text.as_str()
-    };
     cta_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, cta_label));
     if cta_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     ui.painter()
         .rect_filled(cta_rect, CornerRadius::same(7), colors.accent);
-    ui.painter().text(
-        cta_rect.center(),
-        Align2::CENTER_CENTER,
-        cta_label,
-        FontId::proportional(12.0),
-        egui::Color32::WHITE,
-    );
+    let white = egui::Color32::WHITE;
+    paint_button_label(ui.painter(), cta_rect, cta_label, cta_font, white);
     if cta_resp.clicked() {
         action = Some(SponsoredBannerAction::Click {
             random_id: item.random_id.clone(),
@@ -610,6 +654,42 @@ mod tests {
             max_display_duration_ms: 0,
             is_link_internal: true,
             viewed: false,
+        }
+    }
+
+    /// The words of the button come from the advertiser, in any language.
+    #[test]
+    fn a_long_button_of_an_ad_is_whole_and_leaves_the_text_alone() {
+        let ctx = egui::Context::default();
+        let colors = HistoryColors::from_palette(&tg_app_core::stand_in::theme::Palette::day());
+        let mut ad = sample_ad(b"long");
+        ad.button_text = "Jetzt kostenlos registrieren".to_owned();
+        for width in [320.0, 700.0] {
+            let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 72.0));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = paint_sponsored_banner(ui, bar, &ad, false, &colors);
+            });
+            output.textures_delta.clear();
+            let mut button = None;
+            let mut text = None;
+            for shape in &output.shapes {
+                if let egui::Shape::Text(shown) = &shape.shape {
+                    let rect = shown.galley.rect.translate(shown.pos.to_vec2());
+                    let is_button = |text: &str| {
+                        let whole = text == ad.button_text;
+                        // Half of a narrow card is all it can have.
+                        whole || (width < 400.0 && text.starts_with("Jetzt"))
+                    };
+                    if is_button(shown.galley.text()) {
+                        button = Some(rect);
+                    } else if shown.galley.text() == ad.text.text {
+                        text = Some(rect);
+                    }
+                }
+            }
+            let (button, text) = (button.expect("whole"), text.expect("the text"));
+            assert!(bar.contains_rect(button), "{width}");
+            assert!(text.right() <= button.left(), "{width}");
         }
     }
 

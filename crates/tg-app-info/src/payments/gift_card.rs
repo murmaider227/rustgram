@@ -46,6 +46,8 @@ const STICKER_SMALL_TOP: f32 = 16.0;
 const BUTTON_BOTTOM: f32 = 12.0;
 /// `giftBoxButtonBottomSmall`.
 const BUTTON_BOTTOM_SMALL: f32 = 4.0;
+/// `giftBoxButtonBottomByStars`.
+const BUTTON_BOTTOM_BY_STARS: f32 = 18.0;
 /// `giftBoxButtonPadding` (horizontal, vertical).
 const BUTTON_PADDING: Vec2 = Vec2::new(8.0, 4.0);
 /// Gifts per row in the gift box grid (`kGiftsPerRow`).
@@ -106,6 +108,7 @@ pub fn profile_gift_card_spec(item: &ReceivedGiftItem) -> GiftCardSpec {
         }),
         premium_border: false,
         small: true,
+        lifted: false,
         userpic,
         hidden: item.saved.hidden,
         label: if item.title.trim().is_empty() {
@@ -254,6 +257,8 @@ pub struct GiftCardSpec {
     pub premium_border: bool,
     /// Small card (`giftBoxGiftSmall`, profile list).
     pub small: bool,
+    /// The sticker and the price stand higher: there is more text (`_byStars`).
+    pub lifted: bool,
     /// Sender userpic in the top-left corner (`giftBoxUserpicSize`), profile list only.
     pub userpic: Option<GiftUserpic>,
     /// Hidden from the profile (`StickerPremiumMark` hidden mark over the sticker).
@@ -329,6 +334,8 @@ pub fn gift_card(
     // Sticker.
     let sticker_top = if spec.small {
         STICKER_SMALL_TOP
+    } else if spec.lifted {
+        0.0
     } else if spec.backdrop.is_some() {
         STICKER_UNIQUE_TOP
     } else {
@@ -458,6 +465,8 @@ fn paint_price_pill(ui: &Ui, painter: &egui::Painter, card: Rect, spec: &GiftCar
             card.bottom()
                 - if spec.small {
                     BUTTON_BOTTOM_SMALL
+                } else if spec.lifted {
+                    BUTTON_BOTTOM_BY_STARS
                 } else {
                     BUTTON_BOTTOM
                 }

@@ -7,6 +7,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui,
     Vec2,
 };
+use tg_app_core::button_text::paint_button_label;
 use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 use tg_calls::{GroupCallState, InstanceState, MuteState};
@@ -843,7 +844,7 @@ impl GroupCallPanelState {
                 ui,
                 painter,
                 cam_pos,
-                21.0,
+                (21.0, spacing),
                 cam_bg,
                 &cam_lbl,
                 palette,
@@ -870,7 +871,7 @@ impl GroupCallPanelState {
                 ui,
                 painter,
                 scr_pos,
-                21.0,
+                (21.0, spacing),
                 scr_bg,
                 &scr_lbl,
                 palette,
@@ -962,7 +963,7 @@ impl GroupCallPanelState {
             ui,
             painter,
             mute_pos,
-            24.0,
+            (24.0, spacing),
             mute_bg,
             &mute_label,
             palette,
@@ -998,7 +999,7 @@ impl GroupCallPanelState {
             ui,
             painter,
             set_pos,
-            21.0,
+            (21.0, spacing),
             palette.call_icon_bg,
             &settings_lbl,
             palette,
@@ -1014,7 +1015,7 @@ impl GroupCallPanelState {
             ui,
             painter,
             leave_pos,
-            21.0,
+            (21.0, spacing),
             palette.group_leave_bg,
             &leave_lbl,
             palette,
@@ -1267,7 +1268,8 @@ fn paint_dock_button(
     ui: &mut Ui,
     painter: &Painter,
     center: Pos2,
-    radius: f32,
+    // Of the circle, and from one button to the next.
+    (radius, step): (f32, f32),
     bg: Color32,
     label: &str,
     palette: &CallPalette,
@@ -1282,13 +1284,11 @@ fn paint_dock_button(
     };
     painter.circle_filled(center, radius, fill);
     paint_icon(painter, center);
-    painter.text(
-        Pos2::new(center.x, center.y + radius + 13.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        palette.group_members_fg,
-    );
+    // Up to the words of the next button.
+    let at = Pos2::new(center.x, center.y + radius + 13.0);
+    let words = Rect::from_center_size(at, Vec2::new(step + 6.0, 14.0));
+    let font = FontId::proportional(11.0);
+    paint_button_label(painter, words, label, font, palette.group_members_fg);
     resp.clicked()
 }
 

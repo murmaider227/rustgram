@@ -68,7 +68,11 @@ impl MiniAppOpenConfirmBoxState {
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
             .add_button(BoxButton::default_btn(
                 "launch",
-                tr::lng_view_button_bot_app(),
+                if self.origin.adds_to_menu {
+                    tr::lng_box_ok()
+                } else {
+                    tr::lng_view_button_bot_app()
+                },
             ))
     }
 
@@ -80,6 +84,17 @@ impl MiniAppOpenConfirmBoxState {
     ) -> Option<MiniAppConfirmBodyAction> {
         paint_bot_header(ui, colors, &self.bot_name);
         ui.add_space(12.0);
+        if self.origin.adds_to_menu {
+            // `AttachWebView::confirmAddToMenu`.
+            let text = tr::lng_bot_add_to_menu(&self.bot_name).replace("**", "");
+            let font = egui::FontId::new(14.0, family_regular());
+            ui.label(
+                egui::RichText::new(text)
+                    .font(font)
+                    .color(colors.color("windowFg")),
+            );
+            return None;
+        }
         let phrase = tr::lng_profile_open_app_about(LINK_MARKER);
         let (before, after) = phrase
             .split_once(LINK_MARKER)

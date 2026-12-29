@@ -15,7 +15,7 @@ use tg_app_core::business::model::{
 };
 use tg_app_core::history::backend::ListState;
 use tg_app_core::info::own_profile::{
-    CoverColors, CoverLook, OwnHours, OwnProfile, SavedChatRow, SavedChats,
+    CoverColors, CoverLook, OwnHours, OwnProfile, Rating, RatingDetails, SavedChatRow, SavedChats,
 };
 
 use std::collections::HashMap;
@@ -47,6 +47,10 @@ pub struct ProfileExtrasMockStore {
     pinned_stories: HashMap<PeerId, Vec<ProfileStoryItem>>,
     archived_stories: HashMap<PeerId, Vec<ProfileStoryItem>>,
     story_albums: HashMap<PeerId, Vec<ProfileStoryAlbum>>,
+    /// What was asked about stories, in order.
+    pub story_log: Vec<String>,
+    /// The error of everything that is asked about stories.
+    pub story_refusal: Option<String>,
     pub(super) peer_gifts: HashMap<PeerId, Vec<ReceivedGiftItem>>,
     pub(super) gift_collections: HashMap<PeerId, Vec<GiftCollection>>,
     /// How the server treats gifts.
@@ -111,6 +115,7 @@ impl ProfileExtrasMockStore {
                 date: MOCK_NOW - 86_400 * 2,
                 caption: "Alpine trail sunrise".to_owned(),
                 pinned: true,
+                in_profile: true,
                 is_video: false,
                 duration_secs: 0,
                 views_count: 142,
@@ -123,6 +128,7 @@ impl ProfileExtrasMockStore {
                 date: MOCK_NOW - 86_400 * 5,
                 caption: "Rust egui shader test".to_owned(),
                 pinned: true,
+                in_profile: true,
                 is_video: true,
                 duration_secs: 18,
                 views_count: 289,
@@ -135,6 +141,7 @@ impl ProfileExtrasMockStore {
                 date: MOCK_NOW - 86_400 * 11,
                 caption: "Harbor evening timelapse".to_owned(),
                 pinned: true,
+                in_profile: true,
                 is_video: true,
                 duration_secs: 24,
                 views_count: 194,
@@ -162,6 +169,7 @@ impl ProfileExtrasMockStore {
                     date: MOCK_NOW - 3_600 * 6,
                     caption: "Layer 233 build milestone".to_owned(),
                     pinned: true,
+                    in_profile: true,
                     is_video: false,
                     duration_secs: 0,
                     views_count: 1_840,
@@ -174,6 +182,7 @@ impl ProfileExtrasMockStore {
                     date: MOCK_NOW - 86_400 * 3,
                     caption: "Audio engine demo clip".to_owned(),
                     pinned: true,
+                    in_profile: true,
                     is_video: true,
                     duration_secs: 32,
                     views_count: 2_310,
@@ -190,6 +199,7 @@ impl ProfileExtrasMockStore {
                 date: MOCK_NOW - 86_400 * 30,
                 caption: "Draft prototype notes".to_owned(),
                 pinned: false,
+                in_profile: true,
                 is_video: false,
                 duration_secs: 0,
                 views_count: 64,
@@ -202,6 +212,7 @@ impl ProfileExtrasMockStore {
                 date: MOCK_NOW - 86_400 * 45,
                 caption: "Old sprint retrospective".to_owned(),
                 pinned: false,
+                in_profile: true,
                 is_video: true,
                 duration_secs: 12,
                 views_count: 51,
@@ -218,6 +229,7 @@ impl ProfileExtrasMockStore {
                 date: MOCK_NOW - 86_400 * 21,
                 caption: "Archived sketch".to_owned(),
                 pinned: false,
+                in_profile: true,
                 is_video: false,
                 duration_secs: 0,
                 views_count: 78,
@@ -409,6 +421,8 @@ impl ProfileExtrasMockStore {
             pinned_stories,
             archived_stories,
             story_albums,
+            story_log: Vec::new(),
+            story_refusal: None,
             peer_gifts,
             gift_collections,
             gift_server: crate::info::peer_gifts_mock::GiftServer::of(self_id, primary_channel),
@@ -506,6 +520,88 @@ impl ProfileExtrasMockStore {
         Ok(())
     }
 
+    /// One more post, the last one of the profile.
+    #[cfg(test)]
+    pub(crate) fn add_post(&mut self, peer_id: PeerId, id: i32) {
+        let posts = self.pinned_stories.entry(peer_id).or_default();
+        if let Some(first) = posts.first() {
+            let post = ProfileStoryItem {
+                id,
+                pinned: false,
+                ..first.clone()
+            };
+            posts.push(post);
+        }
+    }
+
+    fn ask_stories(&mut self, what: String) -> Result<(), String> {
+        self.story_log.push(what);
+        self.story_refusal.clone().map_or(Ok(()), Err)
+    }
+
+    /// Puts the albums in this order.
+    pub fn reorder_story_albums(&mut self, peer_id: PeerId, order: &[i32]) -> Result<(), String> {
+        self.ask_stories(format!("order albums {order:?}"))?;
+        let albums = self.story_albums.entry(peer_id).or_default();
+        albums.sort_by_key(|album| order.iter().position(|id| *id == album.album_id));
+        Ok(())
+    }
+
+    /// Puts the stories of an album in this order.
+    pub fn reorder_album_stories(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        self.ask_stories(format!("order stories of {album_id} {order:?}"))?;
+        let place = |id: i32| order.iter().position(|known| *known == id);
+        let stories = self.pinned_stories.entry(peer_id).or_default();
+        stories.sort_by_key(|story| place(story.id).unwrap_or(order.len()));
+        Ok(())
+    }
+
+    /// Puts posts on top or takes them away from there.
+    pub fn pin_stories(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        on_top: bool,
+    ) -> Result<(), String> {
+        self.ask_stories(format!("pin {on_top} {stories:?}"))?;
+        for story in self.pinned_stories.entry(peer_id).or_default() {
+            if stories.contains(&story.id) {
+                story.pinned = on_top;
+            }
+        }
+        Ok(())
+    }
+
+    /// Posts stories or hides them.
+    pub fn set_stories_in_profile(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        in_profile: bool,
+    ) -> Result<(), String> {
+        self.ask_stories(format!("in profile {in_profile} {stories:?}"))?;
+        if !in_profile {
+            let posts = self.pinned_stories.entry(peer_id).or_default();
+            posts.retain(|story| !stories.contains(&story.id));
+        }
+        Ok(())
+    }
+
+    /// Deletes stories.
+    pub fn delete_stories(&mut self, peer_id: PeerId, stories: &[i32]) -> Result<(), String> {
+        self.ask_stories(format!("delete {stories:?}"))?;
+        for list in [&mut self.pinned_stories, &mut self.archived_stories] {
+            let list = list.entry(peer_id).or_default();
+            list.retain(|story| !stories.contains(&story.id));
+        }
+        Ok(())
+    }
+
     /// Deletes an album.
     pub fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
         let albums = self.story_albums.entry(peer_id).or_default();
@@ -549,6 +645,16 @@ impl ProfileExtrasMockStore {
                 night: colors([0x2B_4F_7C, 0x3F_6F_A8]),
                 pattern_emoji_id: None,
                 rating_level: Some(12),
+                rating: Some(RatingDetails {
+                    now: Rating {
+                        level: 12,
+                        stars: 2_150,
+                        this_level_stars: 1_800,
+                        next_level_stars: 2_600,
+                    },
+                    pending: None,
+                }),
+                worn: None,
                 story_ring: active_stories.iter().map(|_| false).collect(),
                 video_photo_id: None,
             },

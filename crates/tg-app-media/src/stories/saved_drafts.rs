@@ -4,18 +4,19 @@
 //! videos next to it in `tdata/story_drafts/<user id>/`. The keys are those of Telegram Desktop;
 //! what only this composer has (audience, exceptions, areas) is under keys of its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use tg_data::{PeerId, TimeId};
+use tg_data::{FullStoryId, PeerId, TimeId};
 use tg_stories::StoryPrivacy;
 use tg_text::{TextTag, TextWithEntities};
 use tg_tl::enums as tl_enums;
 use tg_tl::types as tl_types;
 use tg_tl::{Deserializable, Serializable};
 
+use super::compose::UnsentEdit;
 use crate::stories::backend::{
     StoryDraft, StoryMediaAreasInput, StoryPrivacyInput, StoryUploadMedia,
 };
@@ -28,6 +29,8 @@ const MAX_DRAFTS: usize = 50;
 const MAX_INDEX_SIZE: u64 = 16 * 1024 * 1024;
 
 const AUDIENCE_FILE: &str = "audience.json";
+/// Changes of stories that were not saved. Telegram Desktop does not know this file.
+const EDITS_FILE: &str = "edits.json";
 
 /// The folder with the story drafts of one account.
 #[derive(Debug, Clone)]
@@ -98,6 +101,50 @@ impl DraftsFolder {
         let drafts: Vec<Value> = drafts.iter().map(serialize).collect();
         let index = json!({ "drafts": drafts }).to_string();
         replace(&self.0.join("index.json"), index.as_bytes())
+    }
+
+    /// The changes of stories that were not saved, by story.
+    pub(super) fn load_edits(&self, now: TimeId) -> HashMap<FullStoryId, UnsentEdit> {
+        let path = self.0.join(EDITS_FILE);
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= MAX_INDEX_SIZE) {
+            return HashMap::new();
+        }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let list: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let list = list["edits"].as_array().into_iter().flatten();
+        let edits = list.filter_map(|edit| {
+            let story = i32::try_from(edit["story"].as_i64()?).ok()?;
+            let (was, now) = (self.parse(&edit["was"])?, self.parse(&edit["now"])?);
+            let story = FullStoryId::new(now.peer_id, story);
+            let upload = None;
+            Some((story, UnsentEdit { was, now, upload }))
+        });
+        let mut edits: HashMap<_, _> = edits.collect();
+        for (_, edit) in edits.extract_if(|_, edit| is_old(&edit.now, now)) {
+            self.remove_files(&edit.now);
+        }
+        edits
+    }
+
+    /// Writes the changes that wait.
+    pub(super) fn write_edits(&self, edits: &HashMap<FullStoryId, UnsentEdit>) -> io::Result<()> {
+        let path = self.0.join(EDITS_FILE);
+        if edits.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+                _ => Ok(()),
+            };
+        }
+        std::fs::create_dir_all(&self.0)?;
+        let list = edits.iter().map(|(story, edit)| {
+            let was = StoryDraft {
+                id: edit.now.id,
+                ..edit.was.clone()
+            };
+            json!({ "story": story.story, "was": serialize(&was), "now": serialize(&edit.now) })
+        });
+        let text = json!({ "edits": list.collect::<Vec<_>>() }).to_string();
+        replace(&path, text.as_bytes())
     }
 
     /// The audience of the last story (`RestoreStoryPrivacy`).
@@ -207,13 +254,14 @@ impl DraftsFolder {
     }
 }
 
+fn is_old(draft: &StoryDraft, now: TimeId) -> bool {
+    draft.created_at != 0 && draft.created_at.saturating_add(LIFE_SECS) < now
+}
+
 /// Leaves out the drafts that are too old or too many (`removeExpired`); returns them.
 pub(super) fn take_expired(drafts: &mut Vec<StoryDraft>, now: TimeId) -> Vec<StoryDraft> {
-    let old = |draft: &StoryDraft| {
-        draft.created_at != 0 && draft.created_at.saturating_add(LIFE_SECS) < now
-    };
     let mut gone = drafts.split_off(drafts.len().min(MAX_DRAFTS));
-    gone.extend(drafts.extract_if(.., |draft| old(draft)));
+    gone.extend(drafts.extract_if(.., |draft| is_old(draft, now)));
     gone
 }
 

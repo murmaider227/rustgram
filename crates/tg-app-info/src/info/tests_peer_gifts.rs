@@ -5,6 +5,7 @@
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use tg_app_core::info::backend::InfoBackend as _;
 use tg_app_core::info::peer_gifts::{GiftCost, GiftLimits, GiftRights};
 use tg_app_core::payments::backend::ReceivedGiftItem;
 use tg_app_core::stand_in::theme::ThemeMode;
@@ -856,4 +857,197 @@ fn a_held_enter_pays_for_nothing() {
     page.event(enter(true));
     page.run_steps(3);
     assert_eq!(times(&page, "upgrade for"), 1);
+}
+
+/// Drags with real pointer events, in small steps.
+fn drag(page: &mut Page, from: Pos2, to: Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    page.event(egui::Event::PointerMoved(from));
+    page.event(button(from, true));
+    page.step();
+    for step in 1..=8 {
+        let at = from + (to - from) * (step as f32 / 8.0);
+        page.event(egui::Event::PointerMoved(at));
+        page.step();
+    }
+    page.event(button(to, false));
+    page.run_steps(6);
+}
+
+fn center(page: &Page, label: &str) -> Pos2 {
+    page.get_by_label(label).rect().center()
+}
+
+#[test]
+fn pins_are_dragged_and_only_among_the_pins() {
+    let mut list: Vec<_> = (1..=5).map(unique).collect();
+    for item in &mut list[..3] {
+        item.saved.pinned = true;
+    }
+    let keys: Vec<u64> = list.iter().map(|item| item.saved.copy_key()).collect();
+    let mut page = own_page(list);
+    let names = |page: &Page| -> Vec<String> {
+        let gifts = page.state().wrap.gifts.pager.gifts.iter();
+        gifts.map(|item| item.title.clone()).collect()
+    };
+    // The last card is no pin: the first one goes to the end of the pins.
+    let (first, last) = (center(&page, "Star #1"), center(&page, "Star #5"));
+    drag(&mut page, first, last);
+    let order = ["Star #2", "Star #3", "Star #1", "Star #4", "Star #5"];
+    assert_eq!(names(&page), order);
+    let wanted = format!("order pins {:?}", [keys[1], keys[2], keys[0]]);
+    assert_eq!(times(&page, &wanted), 1, "{:?}", asked(&page));
+    assert!(page.state().wrap.gifts.boxes.is_empty(), "it was no click");
+    // One without a pin stays where it is.
+    let (other, first) = (center(&page, "Star #4"), center(&page, "Star #2"));
+    drag(&mut page, other, first);
+    assert_eq!(times(&page, "order pins"), 1);
+    // A refusal shows the order of the server again.
+    let before = times(&page, "gifts from");
+    refuse(&mut page, Some("RPC error 400: STARGIFT_INVALID"));
+    let (first, second) = (center(&page, "Star #2"), center(&page, "Star #3"));
+    drag(&mut page, first, second);
+    assert_eq!(times(&page, "gifts from"), before + 1);
+    assert_eq!(told(&mut page).len(), 1);
+}
+
+#[test]
+fn collections_are_dragged_after_the_menu_said_so() {
+    let mut page = own_page(gifts(2));
+    let owner = OWN;
+    let ids = {
+        let server = &mut page.state_mut().backend.profile_extras;
+        server.gift_collections.insert(owner, Vec::new());
+        use tg_app_core::info::peer_gifts::ProfileGifts as _;
+        ["Red", "Green", "Blue"].map(|title| {
+            let made = server.create_gift_collection(owner, title, &[]);
+            made.expect("a collection").id
+        })
+    };
+    page.state_mut().wrap.gifts.of = None;
+    page.run_steps(8);
+    let titles = |page: &Page| -> Vec<String> {
+        let known = page.state().wrap.gifts.collections.iter();
+        known.map(|collection| collection.title.clone()).collect()
+    };
+    let (red, blue) = (center(&page, "Red (0)"), center(&page, "Blue (0)"));
+    drag(&mut page, red, blue + Vec2::new(12.0, 0.0));
+    assert_eq!(titles(&page), ["Red", "Green", "Blue"], "not yet");
+    menu(&mut page, "Red (0)");
+    click(&mut page, &tr::lng_gift_collection_reorder());
+    page.run_steps(20);
+    drag(&mut page, red, blue + Vec2::new(12.0, 0.0));
+    assert_eq!(titles(&page), ["Green", "Blue", "Red"]);
+    let wanted = format!("order collections {:?}", [ids[1], ids[2], ids[0]]);
+    assert_eq!(times(&page, &wanted), 1, "{:?}", asked(&page));
+}
+
+#[test]
+fn a_gift_can_go_to_somebody_who_is_no_contact() {
+    let mut page = own_page(vec![unique(1)]);
+    let stranger = {
+        let mut person = page.state().backend.contacts()[0].clone();
+        person.id = PeerId(9_009);
+        person.title = "Robin Moss".to_owned();
+        person
+    };
+    let server = &mut page.state_mut().backend.profile_extras.gift_server;
+    server.strangers = vec![stranger];
+    menu(&mut page, "Star #1");
+    click(&mut page, &tr::lng_gift_transfer_button());
+    page.event(egui::Event::Text("Rob".to_owned()));
+    page.run_steps(2);
+    assert_eq!(times(&page, "find"), 0, "somebody still types");
+    let steps = (2.0 / page.input().predicted_dt).ceil() as usize;
+    page.run_steps(steps);
+    assert_eq!(times(&page, "find rob"), 1);
+    click(&mut page, "Robin Moss");
+    assert_eq!(times(&page, "transfer cost 9009"), 1);
+    assert_eq!(times(&page, "transfer 9009"), 0, "asked first");
+}
+
+#[test]
+fn a_gift_of_somebody_else_is_bought_or_asked_for_in_the_box_of_its_link() {
+    let mut on_sale = unique(1);
+    let gift = on_sale.saved.info.unique.as_mut().expect("unique");
+    gift.stars_for_resale = 700;
+    let mut other = unique(2);
+    let gift = other.saved.info.unique.as_mut().expect("unique");
+    gift.stars_min_offer = 50;
+    let list = vec![on_sale, other];
+    let mut page = page_of(MIRA, |backend| backend.profile_extras.set_gifts(MIRA, list));
+    let links = |page: &mut Page| -> Vec<String> {
+        let events = std::mem::take(&mut page.state_mut().events);
+        let links = events.into_iter().filter_map(|event| match event {
+            InfoWrapEvent::OpenLink(link) => Some(link),
+            _ => None,
+        });
+        links.collect()
+    };
+    click(&mut page, "Star #1");
+    click(&mut page, &tr::lng_gift_buy_resale_button("⭐ 700"));
+    assert_eq!(links(&mut page), ["https://t.me/nft/Star-1"]);
+    menu(&mut page, "Star #2");
+    click(&mut page, &tr::lng_gift_offer_button());
+    assert_eq!(links(&mut page), ["https://t.me/nft/Star-2"]);
+    menu(&mut page, "Star #1");
+    assert!(!has(&page, &tr::lng_gift_offer_button()), "it is on sale");
+    let asked = asked(&page).iter();
+    let paid = asked.filter(|a| a.starts_with("price") || a.starts_with("transfer"));
+    assert_eq!(paid.count(), 0);
+}
+
+#[test]
+fn an_upgrade_is_paid_for_somebody_else_once_the_price_was_shown() {
+    let mut gift = gifts(1).remove(0);
+    gift.saved.gift_prepay_upgrade_hash = "hash".to_owned();
+    let mut page = page_of(MIRA, |backend| {
+        backend.profile_extras.set_gifts(MIRA, vec![gift.clone()]);
+    });
+    let gift_it = tr::lng_gift_unique_gift_upgrade();
+    click(&mut page, "Gift 1");
+    click(&mut page, &gift_it);
+    page.run_steps(4);
+    assert_eq!(times(&page, "terms of a gifted upgrade"), 1);
+    assert_eq!(times(&page, "gift an upgrade"), 0, "asked first");
+    click(&mut page, &tr::lng_gift_upgrade_button("⭐ 1,000"));
+    page.run_steps(4);
+    let paid = format!("gift an upgrade to {} for 1000", MIRA.0);
+    assert_eq!(times(&page, &paid), 1);
+    assert_eq!(times(&page, "upgrade for"), 0);
+    let told = told(&mut page);
+    assert!(told[0].contains(&tr::lng_gift_upgrade_gifted_title()));
+    // It is paid: nobody is offered to pay it again.
+    click(&mut page, "Gift 1");
+    assert!(!has(&page, &gift_it));
+    // The own gifts have no such button.
+    let own = own_page(vec![gift]);
+    let mut own = own;
+    click(&mut own, "Gift 1");
+    assert!(!has(&own, &gift_it));
+}
+
+#[test]
+fn a_gift_becomes_the_look_of_a_chat() {
+    let mut gift = unique(1);
+    let of_gift = gift.saved.info.unique.as_mut().expect("unique");
+    of_gift.can_be_theme = false;
+    let theme = tr::lng_gift_transfer_set_theme();
+    let mut page = own_page(vec![gift.clone()]);
+    menu(&mut page, "Star #1");
+    assert!(!has(&page, &theme), "this one cannot");
+    let unique = gift.saved.info.unique.as_mut().expect("unique");
+    unique.can_be_theme = true;
+    let mut page = own_page(vec![gift]);
+    menu(&mut page, "Star #1");
+    click(&mut page, &theme);
+    click(&mut page, "Mira Vance");
+    assert_eq!(times(&page, &format!("theme Star-1 for {}", MIRA.0)), 1);
+    assert_eq!(times(&page, "transfer"), 0, "it stays where it is");
+    assert_eq!(shown(&page), 1);
 }

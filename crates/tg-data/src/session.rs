@@ -177,12 +177,13 @@ fn message_media_keys(message: &Message) -> Vec<u64> {
         .collect()
 }
 
-/// Whether a loaded message counts as unread once past the read mark: a regular incoming one
+/// Whether a loaded message counts as unread once past the read mark: a regular one that is
+/// incoming or was sent by the server at its time
 /// (`History::countStillUnreadLocal`, `history/history.cpp:2210-2213, 2242-2246`).
 fn is_unread_candidate(messages: &FxHashMap<FullMsgId, Message>, id: FullMsgId) -> bool {
     messages
         .get(&id)
-        .is_some_and(|m| m.is_regular() && !m.is_outgoing())
+        .is_some_and(|m| m.is_regular() && (!m.is_outgoing() || m.is_from_scheduled()))
 }
 
 impl Session {
@@ -977,8 +978,7 @@ impl Session {
         let msg_id = message.id;
         let date = message.date;
         let is_regular = message.is_regular();
-        let is_outgoing = message.is_outgoing();
-        let is_post = message.is_post();
+        let counts_as_unread = message.counts_as_unread();
         let mentions_me = message.has_unread_mention();
         let has_unread_reaction = message.has_unread_reaction();
 
@@ -1026,7 +1026,7 @@ impl Session {
             && is_new
             && !counted_by_server
             && is_regular
-            && (!is_outgoing || is_post)
+            && counts_as_unread
             && msg_id > history.inbox_read_till_id()
         {
             if let Some(count) = history.unread_count.as_mut() {
@@ -1803,8 +1803,9 @@ impl Session {
                         self.changes
                             .history_updated(peer_id, HistoryUpdateFlags::UNREAD_REACTIONS);
                     }
-                    if (!msg.is_outgoing() || msg.is_post())
-                        && history.is_server_side_unread(msg)
+                    if msg.counts_as_unread()
+                        && msg.is_regular()
+                        && msg.id > history.inbox_read_till_id()
                         && let Some(count) = history.unread_count.as_mut()
                         && *count > 0
                     {
@@ -1877,7 +1878,7 @@ impl Session {
             }
             let mentions_me = message.has_unread_mention();
             let has_unread_reaction = message.has_unread_reaction();
-            let counts_as_unread = !message.is_outgoing() || message.is_post();
+            let counts_as_unread = message.counts_as_unread();
             self.insert_existing_message(message);
             self.count_in_topic(full_id, 1);
             self.count_in_direct(full_id, 1);

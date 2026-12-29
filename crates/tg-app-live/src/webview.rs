@@ -58,6 +58,8 @@ use tg_app_core::webview::backend::{
     WebViewBackendError, WebViewJob, WebViewLaunchInfo, WebViewRequest,
 };
 
+/// The window that waits for the page tells it (`user_error::open_mini_app`).
+const NOT_IN_MENU: &str = "The bot is not in the attachment menu.";
 const WEBVIEW_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ============================================================================
@@ -1258,6 +1260,15 @@ impl LiveSession {
         request: WebViewRequest,
     ) -> Result<WebViewLaunchInfo, WebViewBackendError> {
         let WebViewRequest { bot_id, origin, .. } = request;
+        if origin.adds_to_menu {
+            // The server opens no page in another chat for a bot that is not in the menu.
+            tg_app_core::bots::backend::BotsBackend::toggle_attach_menu_bot(
+                &mut self.clone(),
+                BotUserId(bot_id),
+                tg_bots::mini_app::AttachMenuToggleState::Added,
+            )
+            .map_err(|_| WebViewBackendError::new("BOT_NOT_IN_MENU", NOT_IN_MENU))?;
+        }
         let url = request.url_override.filter(|url| !url.is_empty());
         let chat = origin.chat.unwrap_or_else(|| PeerId::from_user(bot_id));
         let source = match origin.source {
@@ -1632,17 +1643,16 @@ impl LiveSession {
             let guard = state.lock().ok()?;
             (guard.tdata_dir.clone()?, guard.account_key.clone())
         };
-        let key = match explicit_key {
-            Some(key) => key,
+        let dir = match explicit_key {
+            Some(key) => account_bot_storage_dir(&tdata, &key),
             None => {
-                let uid = self.wv_read_session(|s| s.self_user_id().0);
-                if uid == 0 {
+                let uid = self.wv_read_session(|s| s.self_user_id());
+                if uid.0 == 0 {
                     return None;
                 }
-                format!("user_{uid}")
+                tg_session::account::bot_data_dir(&tdata, uid)
             }
         };
-        let dir = account_bot_storage_dir(&tdata, &key);
         // The bot storage files are encrypted with the account storage key (SEC3-B2).
         self.media_cache().register_account_dir(&dir);
         Some(dir)

@@ -18,6 +18,8 @@ use tg_ui::theme::ColorsResolver;
 
 use crate::info::backend::{InfoBackend, ProfileStoryAlbum, ProfileStoryItem, STILL_LOADING};
 use crate::info::media::shared_media_thumb_texture;
+use crate::info::peer_gifts::{Drag, scroll_at_edge};
+use crate::info::story_acts::StoryAct;
 use crate::info::values::format_duration;
 
 /// The room a list note takes.
@@ -50,7 +52,7 @@ pub(super) fn centered_note(ui: &mut Ui, text: &str, colors: &dyn Colors) {
 }
 
 /// What was clicked in the tabs over the stories.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum AlbumTabsAction {
     /// Show this album, or all stories.
     Select(Option<i32>),
@@ -62,16 +64,34 @@ pub(super) enum AlbumTabsAction {
     Delete(i32),
     /// "Add Stories" to an album.
     AddStories(i32),
+    /// "Share Album".
+    Share(i32),
+    /// The albums can be dragged from now on, or not any more.
+    Reorder(bool),
+    /// An album was dropped at another place.
+    Dropped(Drag),
+}
+
+/// What can be done with the albums.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AlbumRights {
+    pub edit: bool,
+    /// There are stories for an album.
+    pub add: bool,
+    /// The profile has a link.
+    pub share: bool,
+    /// They are dragged now.
+    pub reorder: bool,
 }
 
 /// The tabs `All Stories`, the albums and `+Add Album` on their divider (`refreshAlbumsTabs`). They
-/// scroll sideways when there is no room. `can_add`: there are stories for an album.
+/// scroll sideways when there is no room.
 pub(super) fn album_tabs(
     ui: &mut Ui,
     albums: &[ProfileStoryAlbum],
     selected: Option<i32>,
-    can_edit: bool,
-    can_add: bool,
+    can: AlbumRights,
+    drag: &mut Option<Drag>,
     colors: &dyn Colors,
 ) -> Option<AlbumTabsAction> {
     // `giftBoxTabsMargin`, `giftBoxTabPadding`, `giftBoxTabSkip`.
@@ -89,7 +109,7 @@ pub(super) fn album_tabs(
         let album = |album: &ProfileStoryAlbum| (Tab::Album(album.album_id), album.title.clone());
         tabs.extend(albums.iter().map(album));
     }
-    if can_add {
+    if can.add {
         tabs.push((Tab::Add, format!("+{}", tr::lng_stories_album_add())));
     }
     let width = ui.available_width();
@@ -119,21 +139,71 @@ pub(super) fn album_tabs(
         .show(&mut child, |ui| {
             let content = (full + 2.0 * MARGIN.x).max(width);
             let (area, _) = ui.allocate_exact_size(Vec2::new(content, height), Sense::hover());
-            let mut x = area.left() + (content - full) / 2.0;
-            for ((tab, text), galley) in tabs.iter().zip(galleys) {
-                let size = Vec2::new(tab_width(&galley), height - 2.0 * MARGIN.y);
+            let widths: Vec<f32> = galleys.iter().map(tab_width).collect();
+            let first = area.left() + (content - full) / 2.0;
+            // "All Stories" stays the first one.
+            let of_tab = |at: usize| at.checked_sub(1).filter(|at| *at < albums.len());
+            let now = drag.filter(|_| can.reorder);
+            let place = |at: usize| match (now, of_tab(at)) {
+                (Some(drag), Some(album)) => drag.place_of(album) + 1,
+                _ => at,
+            };
+            for (at, ((tab, text), galley)) in tabs.iter().zip(galleys).enumerate() {
+                let size = Vec2::new(widths[at], height - 2.0 * MARGIN.y);
+                let before = (0..widths.len()).filter(|other| place(*other) < place(at));
+                let mut x = first + before.map(|other| widths[other] + SKIP).sum::<f32>();
+                let dragged = of_tab(at).filter(|_| can.reorder);
+                if let Some(drag) = now.filter(|drag| Some(drag.from) == dragged)
+                    && let Some(pointer) = ui.ctx().pointer_latest_pos()
+                {
+                    x = pointer.x - drag.grip.x;
+                }
                 let rect = Rect::from_min_size(Pos2::new(x, area.top() + MARGIN.y), size);
-                x += size.x + SKIP;
                 let is_active = match tab {
                     Tab::All => selected.is_none(),
                     Tab::Album(id) => selected == Some(*id),
                     Tab::Add => false,
                 };
                 let id = ui.make_persistent_id(("own_album_tab", text));
+                let sense = if dragged.is_some() {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                };
                 let resp = ui
-                    .interact(rect, id, Sense::click())
+                    .interact(rect, id, sense)
                     .on_hover_cursor(CursorIcon::PointingHand);
                 resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, is_active, text));
+                if let Some(from) = dragged {
+                    if resp.drag_started()
+                        && let Some(pressed) = ui.input(|i| i.pointer.press_origin())
+                    {
+                        let grip = pressed - rect.min;
+                        *drag = Some(Drag {
+                            from,
+                            to: from,
+                            grip,
+                        });
+                    }
+                    if resp.dragged()
+                        && let Some(drag) = drag.as_mut()
+                        && let Some(pointer) = resp.interact_pointer_pos()
+                    {
+                        // Past the middle of another tab, in the order they had before.
+                        let middle = |other: usize| {
+                            let left = widths[..=other].iter().map(|w| w + SKIP).sum::<f32>();
+                            first + left + widths[other + 1] / 2.0
+                        };
+                        let moved = pointer.x - drag.grip.x + size.x / 2.0;
+                        let all = 0..albums.len();
+                        let before = all.clone().filter(|o| *o < from && middle(*o) > moved);
+                        let after = all.filter(|o| *o > from && middle(*o) < moved);
+                        drag.to = from - before.count() + after.count();
+                    }
+                    if resp.drag_stopped() {
+                        action = drag.take().map(AlbumTabsAction::Dropped);
+                    }
+                }
                 let ink = if is_active || resp.hovered() {
                     colors.color("windowBoldFg")
                 } else {
@@ -154,7 +224,7 @@ pub(super) fn album_tabs(
                     });
                 }
                 if let Tab::Album(id) = tab
-                    && can_edit
+                    && (can.edit || can.share)
                 {
                     resp.context_menu(|ui| {
                         let mut item = |text: String, what: AlbumTabsAction| {
@@ -163,15 +233,56 @@ pub(super) fn album_tabs(
                                 ui.close();
                             }
                         };
-                        let add = AlbumTabsAction::AddStories(*id);
-                        item(tr::lng_stories_album_add_button(), add);
-                        item(tr::lng_stories_album_edit(), AlbumTabsAction::Rename(*id));
-                        item(tr::lng_stories_album_delete(), AlbumTabsAction::Delete(*id));
+                        if can.reorder {
+                            let end = AlbumTabsAction::Reorder(false);
+                            item(tr::lng_gift_collection_reorder_exit(), end);
+                            return;
+                        }
+                        if can.edit {
+                            let add = AlbumTabsAction::AddStories(*id);
+                            item(tr::lng_stories_album_add_button(), add);
+                        }
+                        if can.share {
+                            item(tr::lng_stories_album_share(), AlbumTabsAction::Share(*id));
+                        }
+                        if can.edit {
+                            item(tr::lng_stories_album_edit(), AlbumTabsAction::Rename(*id));
+                            if albums.len() > 1 {
+                                let begin = AlbumTabsAction::Reorder(true);
+                                item(tr::lng_gift_collection_reorder(), begin);
+                            }
+                            item(tr::lng_stories_album_delete(), AlbumTabsAction::Delete(*id));
+                        }
                     });
                 }
             }
         });
     action
+}
+
+/// The lines of the menu of a story.
+type StoryMenu<'a> = dyn Fn(&ProfileStoryItem) -> Vec<(StoryAct, String)> + 'a;
+
+/// What else than a click there is in a grid of stories.
+#[derive(Default)]
+pub(super) struct GridWith<'a> {
+    /// The marked ones; each has a mark then.
+    pub chosen: Option<&'a BTreeSet<i32>>,
+    /// The lines of the menu of a story.
+    pub menu: Option<&'a StoryMenu<'a>>,
+    /// Stories can be dragged.
+    pub drag: Option<&'a mut Option<Drag>>,
+}
+
+/// What happened in the grid.
+#[derive(Default)]
+pub(super) struct GridOut {
+    /// The clicked story.
+    pub clicked: Option<i32>,
+    /// A line of the menu of a story.
+    pub act: Option<(StoryAct, i32)>,
+    /// A story was dropped at another place.
+    pub dropped: Option<Drag>,
 }
 
 /// The grid of stories. With `chosen` a click marks a story, else it opens it: the clicked one is
@@ -184,48 +295,121 @@ pub(super) fn story_grid(
     backend: &dyn InfoBackend,
     colors: &dyn Colors,
 ) -> Option<i32> {
+    let with = GridWith {
+        chosen,
+        ..GridWith::default()
+    };
+    story_grid_with(ui, peer_id, stories, with, backend, colors).clicked
+}
+
+pub(super) fn story_grid_with(
+    ui: &mut Ui,
+    peer_id: PeerId,
+    stories: &[ProfileStoryItem],
+    with: GridWith<'_>,
+    backend: &dyn InfoBackend,
+    colors: &dyn Colors,
+) -> GridOut {
     // `infoMediaSkip`, `infoMediaMinGridSize` of the grid of photos; a story is higher than wide.
     const SKIP: f32 = 2.0;
     const COLUMNS: usize = 3;
+    let GridWith {
+        chosen,
+        menu,
+        mut drag,
+    } = with;
+    let mut out = GridOut::default();
     let width = ui.available_width();
     let cell = ((width - SKIP * (COLUMNS as f32 + 1.0)) / COLUMNS as f32).max(40.0);
     let size = Vec2::new(cell, (cell * 1.42).round());
-    let mut clicked = None;
-    for row in stories.chunks(COLUMNS) {
-        let (line, _) = ui.allocate_exact_size(Vec2::new(width, size.y + SKIP), Sense::hover());
-        if !ui.is_rect_visible(line) {
+    let step = size + Vec2::splat(SKIP);
+    let rows = stories.len().div_ceil(COLUMNS);
+    let (area, _) = ui.allocate_exact_size(Vec2::new(width, rows as f32 * step.y), Sense::hover());
+    let slot = |place: usize| {
+        let (row, column) = ((place / COLUMNS) as f32, (place % COLUMNS) as f32);
+        let corner = area.min + Vec2::new(SKIP + column * step.x, row * step.y);
+        Rect::from_min_size(corner, size)
+    };
+    let now = drag.as_ref().and_then(|drag| **drag);
+    // The dragged one last: it lies over the others.
+    let others = (0..stories.len()).filter(|index| now.is_none_or(|drag| drag.from != *index));
+    let order: Vec<usize> = others.chain(now.map(|drag| drag.from)).collect();
+    for index in order {
+        let Some(story) = stories.get(index) else {
+            continue;
+        };
+        let mut tile = slot(now.map_or(index, |drag| drag.place_of(index)));
+        if let Some(drag) = now.filter(|drag| drag.from == index) {
+            if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                tile = Rect::from_min_size(pointer - drag.grip, size);
+            }
+        } else if !ui.is_rect_visible(tile) {
             continue;
         }
-        for (column, story) in row.iter().enumerate() {
-            let left = line.left() + SKIP + column as f32 * (cell + SKIP);
-            let tile = Rect::from_min_size(Pos2::new(left, line.top()), size);
-            let id = ui.make_persistent_id(("profile_story_tile", peer_id.0, story.id));
-            let resp = ui
-                .interact(tile, id, Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let name = if story.caption.is_empty() {
-                format!("Story #{}", story.id)
-            } else {
-                format!("Story #{}: {}", story.id, story.caption)
-            };
-            let is_chosen = chosen.map(|chosen| chosen.contains(&story.id));
-            resp.widget_info(|| match is_chosen {
-                Some(on) => WidgetInfo::selected(Role::CheckBox, true, on, &name),
-                None => WidgetInfo::labeled(Role::Button, true, &name),
+        let id = ui.make_persistent_id(("profile_story_tile", peer_id.0, story.id));
+        let sense = if drag.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let resp = ui
+            .interact(tile, id, sense)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let name = if story.caption.is_empty() {
+            format!("Story #{}", story.id)
+        } else {
+            format!("Story #{}: {}", story.id, story.caption)
+        };
+        let is_chosen = chosen.map(|chosen| chosen.contains(&story.id));
+        resp.widget_info(|| match is_chosen {
+            Some(on) => WidgetInfo::selected(Role::CheckBox, true, on, &name),
+            None => WidgetInfo::labeled(Role::Button, true, &name),
+        });
+        paint_story(ui, tile, peer_id, story, backend, colors);
+        if let Some(on) = is_chosen {
+            paint_mark(ui, tile, on, colors);
+        } else if resp.hovered() {
+            let over = Color32::from_white_alpha(16);
+            ui.painter().rect_filled(tile, CornerRadius::ZERO, over);
+        }
+        if resp.clicked() {
+            out.clicked = Some(story.id);
+        }
+        if let Some(menu) = menu {
+            resp.context_menu(|ui| {
+                for (act, text) in menu(story) {
+                    if ui.button(text).clicked() {
+                        out.act = Some((act, story.id));
+                        ui.close();
+                    }
+                }
             });
-            paint_story(ui, tile, peer_id, story, backend, colors);
-            if let Some(on) = is_chosen {
-                paint_mark(ui, tile, on, colors);
-            } else if resp.hovered() {
-                let over = Color32::from_white_alpha(16);
-                ui.painter().rect_filled(tile, CornerRadius::ZERO, over);
-            }
-            if resp.clicked() {
-                clicked = Some(story.id);
-            }
+        }
+        let Some(state) = drag.as_deref_mut() else {
+            continue;
+        };
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pressed) = ui.input(|i| i.pointer.press_origin())
+        {
+            let grip = pressed - tile.min;
+            *state = Some(Drag {
+                from: index,
+                to: index,
+                grip,
+            });
+        }
+        if let Some(drag) = state.as_mut().filter(|_| resp.dragged())
+            && let Some(pointer) = resp.interact_pointer_pos()
+        {
+            let over = (0..stories.len()).find(|place| slot(*place).expand(SKIP).contains(pointer));
+            drag.to = over.unwrap_or(drag.to);
+            scroll_at_edge(ui, pointer);
+        }
+        if resp.drag_stopped() {
+            out.dropped = state.take();
         }
     }
-    clicked
+    out
 }
 
 fn paint_story(

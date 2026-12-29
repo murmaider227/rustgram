@@ -8665,6 +8665,65 @@ impl InfoBackend for SharedSessionHandle {
         st.search_tags.iter().map(tag).collect()
     }
 
+    fn cover_own_phone(&mut self, covered: bool) {
+        SettingsBackend::set_phone_hidden(self, covered);
+    }
+
+    fn reorder_story_albums(&mut self, peer_id: PeerId, order: &[i32]) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .reorder_story_albums(peer_id, order)
+    }
+
+    fn reorder_album_stories(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .reorder_album_stories(peer_id, album_id, order)
+    }
+
+    fn pin_stories(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        on_top: bool,
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .pin_stories(peer_id, stories, on_top)
+    }
+
+    fn set_stories_in_profile(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        in_profile: bool,
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .set_stories_in_profile(peer_id, stories, in_profile)
+    }
+
+    fn delete_stories(&mut self, peer_id: PeerId, stories: &[i32]) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .delete_stories(peer_id, stories)
+    }
+
     fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
         self.state
             .lock()
@@ -9983,6 +10042,46 @@ impl InfoBackend for MockSession {
 
     fn saved_tags(&self, _peer_id: PeerId) -> Vec<tg_app_core::info::own_profile::SavedTag> {
         InfoBackend::saved_tags(&self.handle, _peer_id)
+    }
+
+    fn cover_own_phone(&mut self, covered: bool) {
+        self.handle.cover_own_phone(covered);
+    }
+
+    fn reorder_story_albums(&mut self, peer_id: PeerId, order: &[i32]) -> Result<(), String> {
+        self.handle.reorder_story_albums(peer_id, order)
+    }
+
+    fn reorder_album_stories(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        self.handle.reorder_album_stories(peer_id, album_id, order)
+    }
+
+    fn pin_stories(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        on_top: bool,
+    ) -> Result<(), String> {
+        self.handle.pin_stories(peer_id, stories, on_top)
+    }
+
+    fn set_stories_in_profile(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        in_profile: bool,
+    ) -> Result<(), String> {
+        self.handle
+            .set_stories_in_profile(peer_id, stories, in_profile)
+    }
+
+    fn delete_stories(&mut self, peer_id: PeerId, stories: &[i32]) -> Result<(), String> {
+        self.handle.delete_stories(peer_id, stories)
     }
 
     fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
@@ -11581,6 +11680,7 @@ impl MediaBackend for SharedSessionHandle {
             st.pending_chat_opens.push(PendingChatOpen {
                 peer_id: PeerId(peer_id),
                 topic_root_id: MsgId(0),
+                person: None,
                 msg_id: MsgId(msg_id),
                 draft: None,
             });
@@ -11969,6 +12069,7 @@ impl NotifyBackend for SharedSessionHandle {
             st.pending_chat_opens.push(PendingChatOpen {
                 peer_id,
                 topic_root_id,
+                person: None,
                 msg_id,
                 draft,
             });

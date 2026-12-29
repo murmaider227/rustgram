@@ -23,6 +23,7 @@ use egui::{
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui,
     Vec2, WidgetInfo,
 };
+use tg_app_core::button_text::{button_width, button_widths, paint_button_label};
 use tg_app_core::core_types::dto::dictionaries::{HunspellEngine, save_custom_word};
 use tg_app_core::core_types::platform_call::{
     PLATFORM_CALL_REPAINT_INTERVAL, PlatformCall, PlatformCallState,
@@ -614,49 +615,42 @@ pub fn paint_voice_recording_bar(
             .rect_filled(bar_rect, CornerRadius::same(1), colors.accent);
     }
 
+    let button_font = FontId::proportional(12.0);
+    let button = |label: &str, right: f32, min: f32| {
+        let room = field_rect.width() / 3.0;
+        let width = button_width(ui.painter(), label, &button_font, min, room);
+        let corner = Pos2::new(right - width, field_rect.center().y - 12.0);
+        Rect::from_min_size(corner, Vec2::new(width, 24.0))
+    };
     if controller.is_locked() {
-        let pause_rect = Rect::from_min_size(
-            Pos2::new(field_rect.right() - 124.0, field_rect.center().y - 12.0),
-            Vec2::new(56.0, 24.0),
-        );
+        let discard = tg_lang::tr::lng_record_lock_discard();
+        let cancel_rect = button(&discard, field_rect.right() - 4.0, 58.0);
+        let pause = if controller.is_paused() {
+            "Resume"
+        } else {
+            "Pause"
+        };
+        let pause_rect = button(pause, cancel_rect.left() - 4.0, 56.0);
         let pause_resp = ui.interact(pause_rect, Id::unique("tg_voice_pause"), Sense::click());
         if pause_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
                 .rect_filled(pause_rect, CornerRadius::same(6), colors.bar_bg_over);
         }
-        ui.painter().text(
-            pause_rect.center(),
-            Align2::CENTER_CENTER,
-            if controller.is_paused() {
-                "Resume"
-            } else {
-                "Pause"
-            },
-            FontId::proportional(12.0),
-            colors.active_text_fg,
-        );
+        let ink = colors.active_text_fg;
+        paint_button_label(ui.painter(), pause_rect, pause, button_font.clone(), ink);
         if pause_resp.clicked() {
             action = Some(VoiceBarAction::TogglePause);
         }
 
-        let cancel_rect = Rect::from_min_size(
-            Pos2::new(field_rect.right() - 62.0, field_rect.center().y - 12.0),
-            Vec2::new(58.0, 24.0),
-        );
         let cancel_resp = ui.interact(cancel_rect, Id::unique("tg_voice_cancel"), Sense::click());
         if cancel_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
                 .rect_filled(cancel_rect, CornerRadius::same(6), colors.bar_bg_over);
         }
-        ui.painter().text(
-            cancel_rect.center(),
-            Align2::CENTER_CENTER,
-            tg_lang::tr::lng_record_lock_discard(),
-            FontId::proportional(12.0),
-            colors.attention_fg,
-        );
+        let ink = colors.attention_fg;
+        paint_button_label(ui.painter(), cancel_rect, &discard, button_font, ink);
         if cancel_resp.clicked() {
             action = Some(VoiceBarAction::Cancel);
         }
@@ -998,24 +992,23 @@ impl RoundVideoRecorderState {
 
                 // Cancel / Send buttons
                 let btn_y = r.bottom() - 20.0;
-                let cancel_r = Rect::from_center_size(
-                    Pos2::new(r.center().x - 48.0, btn_y),
-                    Vec2::new(72.0, 26.0),
-                );
-                let send_r = Rect::from_center_size(
-                    Pos2::new(r.center().x + 48.0, btn_y),
-                    Vec2::new(72.0, 26.0),
-                );
+                let font = FontId::proportional(12.0);
+                let (cancel, send) = (tg_lang::tr::lng_cancel(), tg_lang::tr::lng_send_button());
+                let labels = [cancel.as_str(), send.as_str()];
+                let gap = 24.0;
+                let widths =
+                    button_widths(ui.painter(), &labels, &font, 72.0, gap, r.width() - 16.0);
+                let left = r.center().x - (widths[0] + gap + widths[1]) / 2.0;
+                let place = |left: f32, width: f32| {
+                    Rect::from_min_size(Pos2::new(left, btn_y - 13.0), Vec2::new(width, 26.0))
+                };
+                let cancel_r = place(left, widths[0]);
+                let send_r = place(cancel_r.right() + gap, widths[1]);
                 let c_resp = ui.interact(cancel_r, Id::unique("tg_rv_cancel"), Sense::click());
                 ui.painter()
                     .rect_filled(cancel_r, CornerRadius::same(6), colors.bar_bg_over);
-                ui.painter().text(
-                    cancel_r.center(),
-                    Align2::CENTER_CENTER,
-                    tg_lang::tr::lng_cancel(),
-                    FontId::proportional(12.0),
-                    colors.attention_fg,
-                );
+                let ink = colors.attention_fg;
+                paint_button_label(ui.painter(), cancel_r, &cancel, font.clone(), ink);
                 if c_resp.clicked() {
                     outcome = Some(false);
                 }
@@ -1023,13 +1016,7 @@ impl RoundVideoRecorderState {
                 let s_resp = ui.interact(send_r, Id::unique("tg_rv_send"), Sense::click());
                 ui.painter()
                     .rect_filled(send_r, CornerRadius::same(6), colors.accent);
-                ui.painter().text(
-                    send_r.center(),
-                    Align2::CENTER_CENTER,
-                    tg_lang::tr::lng_send_button(),
-                    FontId::proportional(12.0),
-                    Color32::WHITE,
-                );
+                paint_button_label(ui.painter(), send_r, &send, font, Color32::WHITE);
                 if s_resp.clicked() {
                     outcome = Some(true);
                 }

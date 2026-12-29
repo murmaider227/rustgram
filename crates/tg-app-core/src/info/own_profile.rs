@@ -19,6 +19,42 @@ pub struct CoverColors {
     pub story: Vec<u32>,
 }
 
+/// The points somebody has for Stars that were spent (`Data::StarsRating`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rating {
+    /// The level; negative ones exist.
+    pub level: i32,
+    /// The points.
+    pub stars: i32,
+    /// Where this level begins.
+    pub this_level_stars: i32,
+    /// Where the next one begins; `0` when there is none.
+    pub next_level_stars: i32,
+}
+
+/// What the box about the rating tells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RatingDetails {
+    /// The rating that others see.
+    pub now: Rating,
+    /// What it will be, and when (`Data::StarsRatingPending`).
+    pub pending: Option<(Rating, i32)>,
+}
+
+/// The colours of a collectible that is worn as emoji status (`Data::EmojiStatusCollectible`),
+/// `0xRRGGBB`. They take the place of [`CoverColors`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WornColors {
+    /// Behind the photo.
+    pub center: u32,
+    /// Outside.
+    pub edge: u32,
+    /// The emoji around the photo.
+    pub pattern: u32,
+    /// Name and status.
+    pub text: u32,
+}
+
 /// How the cover of a profile looks (`Info::Profile::TopBar`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoverLook {
@@ -30,6 +66,10 @@ pub struct CoverLook {
     pub pattern_emoji_id: Option<u64>,
     /// The level of the rating; negative ones exist, `None` shows nothing.
     pub rating_level: Option<i32>,
+    /// More about it, for a click.
+    pub rating: Option<RatingDetails>,
+    /// A collectible is worn.
+    pub worn: Option<WornColors>,
     /// The active stories, one part of the ring each; `true` was not seen yet.
     pub story_ring: Vec<bool>,
     /// The photo, when it is a video.

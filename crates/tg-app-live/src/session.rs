@@ -6698,6 +6698,49 @@ impl InfoBackend for LiveSession {
         crate::profile_extras::delete_story_album(self, peer_id, album_id)
     }
 
+    fn cover_own_phone(&mut self, covered: bool) {
+        SettingsBackend::set_phone_hidden(self, covered);
+    }
+
+    fn reorder_story_albums(&mut self, peer_id: PeerId, order: &[i32]) -> Result<(), String> {
+        crate::profile_extras::reorder_story_albums(self, peer_id, order)
+    }
+
+    fn reorder_album_stories(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        crate::profile_extras::reorder_album_stories(self, peer_id, album_id, order)
+    }
+
+    fn pin_stories(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        on_top: bool,
+    ) -> Result<(), String> {
+        crate::profile_extras::pin_stories(self, peer_id, stories, on_top)
+    }
+
+    fn pinned_stories_limit(&self) -> usize {
+        self.config_number("stories_pinned_to_top_count_max", 3.0) as usize
+    }
+
+    fn set_stories_in_profile(
+        &mut self,
+        peer_id: PeerId,
+        stories: &[i32],
+        in_profile: bool,
+    ) -> Result<(), String> {
+        crate::profile_extras::set_stories_in_profile(self, peer_id, stories, in_profile)
+    }
+
+    fn delete_stories(&mut self, peer_id: PeerId, stories: &[i32]) -> Result<(), String> {
+        crate::profile_extras::delete_stories(self, peer_id, stories)
+    }
+
     fn peer_story_albums(
         &self,
         peer_id: PeerId,
@@ -8891,6 +8934,7 @@ impl MediaBackend for LiveSession {
             c.pending_chat_opens.push_back(PendingChatOpen {
                 peer_id: PeerId(peer_id),
                 topic_root_id: MsgId(0),
+                person: None,
                 msg_id: MsgId(msg_id),
                 draft: None,
             });
@@ -9029,6 +9073,13 @@ impl LiveSession {
             MsgId::SHOW_AT_UNREAD
         }
     }
+
+    /// Who wrote the direct message `msg_id` to a channel of this account.
+    #[must_use]
+    pub fn direct_person_of(&self, peer_id: PeerId, msg_id: MsgId) -> Option<PeerId> {
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|s| Some(from_data_peer(s.direct_person(s.message(id)?)?)))
+    }
 }
 
 impl NotifyBackend for LiveSession {
@@ -9044,6 +9095,14 @@ impl NotifyBackend for LiveSession {
         topic_root_id: MsgId,
         max_msg_id: MsgId,
     ) {
+        if let Some(person) = self.direct_person_of(peer_id, max_msg_id) {
+            let thread = ThreadKey::SavedSublist {
+                peer_id,
+                sublist_peer_id: person,
+            };
+            self.mark_place_read_live(SendPlace::thread(thread), max_msg_id);
+            return;
+        }
         if topic_root_id.0 == 0 {
             HistoryBackend::mark_history_read(self, peer_id, max_msg_id);
             return;
@@ -9063,6 +9122,15 @@ impl NotifyBackend for LiveSession {
         reply_to_msg_id: MsgId,
         text: String,
     ) {
+        if let Some(person) = self.direct_person_of(peer_id, reply_to_msg_id) {
+            let request = SendMessageRequest {
+                text: TextWithEntities::simple(text),
+                reply_to: Some(reply_to_msg_id),
+                silent: false,
+            };
+            let _ = self.reply_to_direct_message(peer_id, person, request);
+            return;
+        }
         // `Manager::notificationReplied`: in a private chat an answer quotes nothing.
         let quotes = reply_to_msg_id.0 > 0 && !to_data_peer(peer_id).is_user();
         let reply_to = quotes.then_some(reply_to_msg_id);
@@ -9085,12 +9153,14 @@ impl NotifyBackend for LiveSession {
         msg_id: MsgId,
         draft: Option<String>,
     ) {
+        let person = self.direct_person_of(peer_id, msg_id);
         let msg_id = self.notification_opens_at(peer_id, msg_id);
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
         if let Ok(mut c) = self.cache.lock() {
             c.pending_chat_opens.push_back(PendingChatOpen {
                 peer_id,
                 topic_root_id,
+                person,
                 msg_id,
                 draft,
             });
@@ -9281,6 +9351,7 @@ impl tg_app_core::session_api::AppSession for LiveSession {
             .map(|open| PendingChatOpen {
                 peer_id: open.peer_id,
                 topic_root_id: open.topic_root_id,
+                person: open.person,
                 msg_id: open.msg_id,
                 draft: open.draft,
             })

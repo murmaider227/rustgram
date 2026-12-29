@@ -123,3 +123,10 @@ pub fn wait_asked(live: &tg_app::live::LiveSession) {
 pub fn wait_stories(live: &tg_app::live::LiveSession) {
     assert!(live.wait_stories(Duration::from_secs(10)));
 }
+
+/// The answer to `stories.canSendStory`, which comes before the composer.
+pub const fn stories_left(count_remains: i32) -> tg_tl::enums::stories::CanSendStoryCount {
+    tg_tl::enums::stories::CanSendStoryCount::CanSendStoryCount(
+        tg_tl::types::stories::CanSendStoryCount { count_remains },
+    )
+}

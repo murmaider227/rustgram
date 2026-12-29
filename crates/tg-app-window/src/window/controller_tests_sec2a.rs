@@ -460,3 +460,103 @@ fn volume_and_speed_are_kept_and_the_same_in_every_window() {
     run_frame(&mut ctrl, &ctx);
     assert_eq!(ctrl.main_widget().audio_player_bar().sound(), chosen);
 }
+
+/// The page of the attachment menu opens in the chat it was meant for, not with the bot.
+#[test]
+fn a_link_to_a_bot_in_the_attachment_menu_opens_in_the_right_chat() {
+    use tg_app_core::webview::backend::{MiniAppOrigin, MiniAppSource};
+    use tg_app_info::boxes::peer_list::PeerListPurpose;
+    let ctx = egui::Context::default();
+    let mut ctrl = controller();
+    let page = |chat| WebViewHostRequest::OpenMiniApp {
+        bot_id: session_peers::BOT_CATALOG.bare() as i64,
+        start_param: Some("go".to_owned()),
+        origin: MiniAppOrigin::in_chat(MiniAppSource::AttachMenu, chat),
+    };
+
+    // The person chooses the chat.
+    ctrl.open_link("https://t.me/catalog_demo_bot?startattach=go&choose=users+groups");
+    assert!(ctrl.take_webview_requests().is_empty(), "no chat yet");
+    let purpose = match ctrl.box_host().top_kind() {
+        Some(BoxKind::PeerList(list)) => list.purpose.clone(),
+        other => panic!("a list of chats expected, got {other:?}"),
+    };
+    let PeerListPurpose::AttachBot { peer_types, .. } = purpose else {
+        panic!("{purpose:?}");
+    };
+    let users_and_groups = tg_bots::markup::PeerTypes::USER | tg_bots::markup::PeerTypes::GROUP;
+    assert_eq!(peer_types, users_and_groups);
+    ctrl.box_host_mut().pop_immediate();
+    let chosen = BoxEvent::AttachBotChatChosen {
+        bot_id: session_peers::BOT_CATALOG,
+        chat: session_peers::USER_MIRA,
+        start_param: Some("go".to_owned()),
+    };
+    ctrl.handle_box_event(chosen, &ctx);
+    assert_eq!(
+        ctrl.take_webview_requests(),
+        [page(session_peers::USER_MIRA)]
+    );
+
+    // The chat of the link; the bot is another one.
+    ctrl.open_link("https://t.me/mira_vance?attach=catalog_demo_bot&startattach=go");
+    assert_eq!(
+        ctrl.session().map(|s| s.active_peer()),
+        Some(session_peers::USER_MIRA)
+    );
+    assert_eq!(
+        ctrl.take_webview_requests(),
+        [page(session_peers::USER_MIRA)]
+    );
+
+    // From outside: the open chat has nothing to do with it.
+    ctrl.open_link("https://t.me/catalog_demo_bot?startattach=go");
+    assert_eq!(
+        ctrl.take_webview_requests(),
+        [page(session_peers::BOT_CATALOG)]
+    );
+
+    // Clicked in the chat with a person: there.
+    ctrl.next_click_in = Some(session_peers::USER_MIRA);
+    ctrl.open_link("https://t.me/catalog_demo_bot?startattach=go");
+    assert_eq!(
+        ctrl.take_webview_requests(),
+        [page(session_peers::USER_MIRA)]
+    );
+}
+
+/// A bot that is not in the menu is added only when the person says so.
+#[test]
+fn a_bot_is_asked_about_before_it_is_added_to_the_attachment_menu() {
+    let ctx = egui::Context::default();
+    let mut ctrl = controller();
+    let bots = ctrl.session_backend_mut().as_bots_backend_mut();
+    let bot = tg_bots::stand_in::UserId(session_peers::BOT_CATALOG.bare());
+    let removed = tg_bots::mini_app::AttachMenuToggleState::Removed;
+    bots.expect("bots")
+        .toggle_attach_menu_bot(bot, removed)
+        .expect("removed");
+    ctrl.open_link("https://t.me/catalog_demo_bot?startattach=go");
+    assert!(ctrl.take_webview_requests().is_empty(), "asked first");
+    let state = match ctrl.box_host().top_kind() {
+        Some(BoxKind::MiniAppOpenConfirm(state)) => state.clone(),
+        other => panic!("a question expected, got {other:?}"),
+    };
+    assert!(state.origin.adds_to_menu);
+    ctrl.box_host_mut().pop_immediate();
+    ctrl.handle_box_event(
+        BoxEvent::MiniAppOpenConfirmed {
+            bot_id: state.bot_id,
+            url: state.url,
+            start_param: state.start_param,
+            origin: state.origin,
+        },
+        &ctx,
+    );
+    assert!(!ctrl.is_peer_trusted_open_webview(session_peers::BOT_CATALOG));
+    let asked = ctrl.take_webview_requests();
+    assert!(matches!(
+        &asked[..],
+        [WebViewHostRequest::OpenMiniApp { origin, .. }] if origin.adds_to_menu
+    ));
+}

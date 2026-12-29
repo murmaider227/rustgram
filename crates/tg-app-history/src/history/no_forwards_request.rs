@@ -12,6 +12,7 @@ use egui::{
 };
 
 use crate::history::backend::HistoryMessage;
+use crate::history::bars::{button_widths, paint_button_label};
 use crate::history::theme::HistoryColors;
 use tg_app_core::stand_in::types::MsgId;
 
@@ -144,11 +145,19 @@ pub fn paint_no_forwards_request_card(
     let btn_y = body_rect.bottom() + 6.0;
     let btn_h = 30.0;
     let half_w = (card_rect.width() - gap) * 0.5;
-    let decline_rect =
-        Rect::from_min_size(Pos2::new(card_rect.left(), btn_y), Vec2::new(half_w, btn_h));
+    let font = FontId::proportional(12.5);
+    let decline = tg_lang::tr::lng_action_no_forwards_reject();
+    let accept = tg_lang::tr::lng_action_no_forwards_accept();
+    // The longer one gets more of the room.
+    let labels = [decline.as_str(), accept.as_str()];
+    let widths = button_widths(ui.painter(), &labels, &font, half_w, gap, card_rect.width());
+    let decline_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left(), btn_y),
+        Vec2::new(widths[0], btn_h),
+    );
     let accept_rect = Rect::from_min_size(
         Pos2::new(decline_rect.right() + gap, btn_y),
-        Vec2::new(half_w, btn_h),
+        Vec2::new(card_rect.right() - decline_rect.right() - gap, btn_h),
     );
 
     let mut action = None;
@@ -176,13 +185,8 @@ pub fn paint_no_forwards_request_card(
             colors.service_bg
         },
     );
-    ui.painter().text(
-        decline_rect.center(),
-        Align2::CENTER_CENTER,
-        tg_lang::tr::lng_action_no_forwards_reject(),
-        FontId::proportional(12.5),
-        colors.service_fg,
-    );
+    let ink = colors.service_fg;
+    paint_button_label(ui.painter(), decline_rect, &decline, font.clone(), ink);
     if decline_resp.clicked() {
         action = Some(NoForwardsRequestAction::Decline(msg.id));
     }
@@ -210,13 +214,7 @@ pub fn paint_no_forwards_request_card(
             )
         },
     );
-    ui.painter().text(
-        accept_rect.center(),
-        Align2::CENTER_CENTER,
-        tg_lang::tr::lng_action_no_forwards_accept(),
-        FontId::proportional(12.5),
-        Color32::WHITE,
-    );
+    paint_button_label(ui.painter(), accept_rect, &accept, font, Color32::WHITE);
     if accept_resp.clicked() {
         action = Some(NoForwardsRequestAction::Accept(msg.id));
     }

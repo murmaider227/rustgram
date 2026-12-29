@@ -208,16 +208,22 @@ fn a_gift_of_somebody_else_is_bought_after_a_question() {
     let unique = gift.unique.clone().expect("a unique gift");
     click(&mut window, &unique.display_name());
     let price = crate::payments::gift_flow::stars_text(unique.stars_for_resale);
-    click(&mut window, &tr::lng_gift_buy_resale_button(&price));
+    let buy = tr::lng_gift_buy_resale_button(&price);
+    click(&mut window, &buy);
+    // `ShowResaleGiftComposer`: what goes with it, and whose name is shown.
+    window.state_mut().flow.insert_emoji("🎂");
+    window.run_steps(2);
+    click(&mut window, &tr::lng_gift_send_anonymous());
+    click(&mut window, &buy);
     assert!(window.state().deals().is_empty(), "asked first");
-    // Back from the question to the gift, and there again.
+    // Back from the question to the text, which is still there, and to the question again.
     assert!(window.state_mut().flow.go_back());
     window.run_steps(2);
-    click(&mut window, &tr::lng_gift_buy_resale_button(&price));
+    click(&mut window, &buy);
     click(&mut window, &tr::lng_payments_pay_amount(&price));
     let deals = window.state().deals();
     let bought = format!(
-        "buy {} for 1000007 at {}",
+        "buy {} for 1000007 at {}, \"🎂\", hidden",
         unique.slug, unique.stars_for_resale
     );
     assert_eq!(deals, [bought]);
@@ -238,20 +244,24 @@ fn a_double_click_buys_nothing_without_the_question() {
     click(&mut window, &unique.display_name());
     let price = crate::payments::gift_flow::stars_text(unique.stars_for_resale);
     let buy = tr::lng_gift_buy_resale_button(&price);
-    let at = window.get_by_label(&buy).rect().center();
-    window.event(egui::Event::PointerMoved(at));
-    for pressed in [true, false, true, false] {
-        window.event(egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        });
-        window.step();
-    }
-    window.run_steps(3);
-    assert!(window.state().deals().is_empty(), "nobody read the price");
     let pay = tr::lng_payments_pay_amount(&price);
+    // First to the text, then to the question: never a step further.
+    for is_asked in [false, true] {
+        let at = window.get_by_label(&buy).rect().center();
+        window.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false, true, false] {
+            window.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            window.step();
+        }
+        window.run_steps(10);
+        assert_eq!(window.query_by_label(&pay).is_some(), is_asked);
+    }
+    assert!(window.state().deals().is_empty(), "nobody read the price");
     assert!(window.query_by_label(&pay).is_some(), "it asks");
     window.run_steps(10);
     click(&mut window, &pay);
@@ -496,6 +506,127 @@ fn send_a_gift_without_a_recipient_begins_with_the_list() {
     assert!(window.query_by_label("Jordan Lee").is_some());
 }
 
+/// A subscription of three months that Stars can pay, and one of a year for money only.
+fn with_premium(mut to: GiftFor) -> GiftFor {
+    use tg_app_core::payments::backend::PremiumGift;
+    let gift = |months, cost, stars, discount| PremiumGift {
+        months,
+        cost,
+        currency: "USD".to_owned(),
+        stars,
+        discount,
+        sticker_document_id: 7,
+        store: (String::new(), 1),
+    };
+    to.facts.premium = vec![
+        gift(3, 1_199, Some(1_000), 0),
+        gift(6, 1_599, Some(1_500), 33),
+        gift(12, 2_899, None, 40),
+    ];
+    to.facts.balance = Some(tg_payments::credits::CreditsAmount::stars(2_500));
+    to
+}
+
+#[test]
+fn premium_is_a_block_of_the_gift_box_and_stars_pay_after_the_button_said_so() {
+    let to = with_premium(sam());
+    let gift = to.facts.premium[0].clone();
+    let shown = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&shown);
+    let box_of = to.clone();
+    let mut state = crate::payments::gift_box::GiftBoxState::default();
+    let palette = Palette::day();
+    let mut window = Harness::builder()
+        .with_size(egui::Vec2::new(364.0, 760.0))
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+        .build_ui(move |ui| {
+            let outcome = crate::payments::gift_box::show_gift_box(
+                ui,
+                &mut state,
+                &[],
+                &box_of,
+                NOW,
+                &palette,
+            );
+            if outcome.clicked_premium.is_some() {
+                *told.lock().expect("the click") = outcome.clicked_premium;
+            }
+        });
+    window.run_steps(2);
+    let months = tr::lng_months(3_i64);
+    window.get_by_label_contains(&months).click();
+    window.run_steps(2);
+    assert_eq!(*shown.lock().expect("the click"), Some(0));
+
+    let mut desk = desk(to);
+    desk.flow.open_premium(gift.clone());
+    let mut window = self::window(desk);
+    window.state_mut().flow.insert_custom_emoji("🎂", 777);
+    window.run_steps(2);
+    // For money the form opens, which asks for the rest.
+    click(&mut window, &tr::lng_gift_send_button("$11.99"));
+    let end = window.state_mut().flow.take_end();
+    assert!(matches!(end, Some(FlowEnd::Invoice(_))), "{end:?}");
+    click(&mut window, &tr::lng_gift_send_pay_with_stars("⭐ 1,000"));
+    click(&mut window, &tr::lng_gift_send_button("⭐ 1,000"));
+    let end = window.state_mut().flow.take_end();
+    assert!(matches!(end, Some(FlowEnd::Sent(PeerId(1_000_007), _))));
+    let orders = &window.state().server.premium_orders;
+    let paid: Vec<bool> = orders.iter().map(|(_, by_stars)| *by_stars).collect();
+    assert_eq!(paid, [false, true]);
+    let (order, _) = &orders[1];
+    assert_eq!((order.recipient, &order.gift), (PeerId(1_000_007), &gift));
+    assert_eq!(order.message, "🎂");
+    let emoji = &order.entities[0];
+    assert_eq!(emoji.entity_type(), tg_text::EntityType::CustomEmoji);
+    assert_eq!(emoji.data(), "777");
+}
+
+#[test]
+fn a_bid_is_chosen_with_the_slider_and_never_below_the_least_one() {
+    let mut desk = desk(sam());
+    let key = std::ptr::from_ref::<MockPaymentsBackend>(&desk.server) as usize;
+    with_mock_marketplace(key, |state| {
+        let auction = &mut state.auctions[0];
+        auction.my = Default::default();
+        auction.start_date = i32::try_from(NOW).expect("a date") - 100;
+        auction.end_date = auction.start_date + 100_000;
+        auction.min_bid_amount = 950;
+        auction.bid_levels.clear();
+    });
+    desk.flow.open_auction_link("rocket");
+    let mut window = window(desk);
+    click(&mut window, &tr::lng_auction_join_button());
+    click(&mut window, "Sam Taylor");
+    click(&mut window, &tr::lng_auction_join_bid());
+    let track = window
+        .get_by_role_and_label(egui::Role::Slider, &tr::lng_auction_bid_your_title())
+        .rect();
+    let go = |window: &mut Harness<'_, Desk>, x: f32| {
+        let pos = egui::Pos2::new(x, track.center().y);
+        window.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            window.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            window.step();
+        }
+        window.run_steps(3);
+    };
+    let says = |window: &Harness<'_, Desk>, bid: &str| {
+        let label = tr::lng_auction_bid_place(&format!("⭐ {bid}"));
+        window.query_by_label(&label).is_some()
+    };
+    go(&mut window, track.right() - 1.0);
+    assert!(says(&window, "30,000"));
+    go(&mut window, track.left() + 1.0);
+    assert!(says(&window, "950"));
+    assert!(window.state().deals().is_empty(), "nothing is paid by that");
+}
+
 /// Saves what `desk` shows at twice the size.
 fn capture(desk: Desk, name: &str, clicks: &[&str], emoji: &[&str]) {
     let dir = std::env::var_os("RUSTGRAM_SNAPSHOT_DIR").map_or_else(
@@ -569,5 +700,39 @@ fn capture_the_gift_boxes() {
         auction.end_date = auction.start_date + 100_000;
     });
     to.flow.open_auction_link("rocket");
-    capture(to, "point2-4-auction", &[], &[]);
+    let bid = [
+        &tr::lng_auction_join_button(),
+        "Sam Taylor",
+        &tr::lng_auction_join_bid(),
+    ];
+    capture(to, "point2-4-auction", &bid, &[]);
+    let to = with_premium(sam());
+    let mut page = desk(to.clone());
+    page.flow.open_premium(to.facts.premium[0].clone());
+    capture(page, "point2-5-premium", &[], &["For you! "]);
+    capture_the_premium_block(to);
+}
+
+fn capture_the_premium_block(to: GiftFor) {
+    let mut state = crate::payments::gift_box::GiftBoxState::default();
+    let palette = Palette::day();
+    let mut window = Harness::builder()
+        .with_size(egui::Vec2::new(364.0, 640.0))
+        .with_pixels_per_point(2.0)
+        .with_theme(egui::Theme::Light)
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+        .renderer(tg_test_support::serialized_wgpu_renderer())
+        .build_ui(move |ui| {
+            let whole = ui.max_rect();
+            ui.painter().rect_filled(whole, 0.0, palette.window_bg);
+            let gifts = [];
+            crate::payments::gift_box::show_gift_box(ui, &mut state, &gifts, &to, NOW, &palette);
+        });
+    window.run_steps(6);
+    let dir = std::env::var_os("RUSTGRAM_SNAPSHOT_DIR").map_or_else(
+        || std::env::temp_dir().join("rustgram-snap"),
+        std::path::PathBuf::from,
+    );
+    let picture = window.render().expect("a picture");
+    picture.save(dir.join("point2-6-block.png")).expect("saved");
 }

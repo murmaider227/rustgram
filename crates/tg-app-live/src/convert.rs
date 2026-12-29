@@ -2692,6 +2692,8 @@ pub fn message_to_incoming_notification(
         };
 
     let topic = notification_topic(session, msg);
+    // Each person who writes to a channel of this account has a thread (`Manager::ItemContextId`).
+    let person = session.direct_person(msg);
     let is_self_chat = msg.peer_id == session.self_peer_id();
     let is_broadcast = peer
         .and_then(Peer::as_channel)
@@ -2715,7 +2717,7 @@ pub fn message_to_incoming_notification(
         topic_root_id: topic
             .or_else(|| msg.reply_to.as_ref().and_then(|r| r.top_msg_id))
             .map_or(MsgId(0), from_data_msg),
-        monoforum_peer_id: PeerId::ZERO,
+        monoforum_peer_id: person.map_or(PeerId::ZERO, from_data_peer),
         msg_id: from_data_msg(msg.id),
         notification_type,
         date_unix: i64::from(msg.date),
@@ -2725,6 +2727,7 @@ pub fn message_to_incoming_notification(
         topic_title: topic
             .and_then(|root| session.forum_topic(msg.peer_id, root))
             .map(|topic| topic.title.clone())
+            .or_else(|| Some(session.peer(person?)?.short_name().to_owned()))
             .filter(|title| !title.is_empty()),
         text,
         spoiler_ranges,

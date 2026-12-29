@@ -7,11 +7,11 @@ use tg_data::{
     AllowedReactions, AllowedReactionsType, Birthday, BlockStatus, BotCommand, BotInfo,
     BotVerifyDetails, CallId, CallsStatus, Channel, ChannelFlags, ChannelId, ChannelLocation, Chat,
     ChatAdminRights, ChatBannedRights, ChatFlags, ChatId, ChatRestrictionsInfo, ChatWallPaper,
-    ChatWallPaperFile, CollectibleId, ColorCollectibleAccent, ContactStatus, DialogKey, DocumentId,
-    EmojiStatus, LastseenStatus, LoadedStatus, MsgId, PeerBarSettings, PeerBusinessBot, PeerCommon,
-    PeerId, PeerNotifySettings, PeerUpdateFlags, PhotoId, ProfileTab, ReactionId, Session,
-    StarsRating, TranslationFlag, UnavailableReason, User, UserFlags, UserId, UserStatusInput,
-    Username,
+    ChatWallPaperFile, CollectibleColors, CollectibleId, ColorCollectibleAccent, ContactStatus,
+    DialogKey, DocumentId, EmojiStatus, LastseenStatus, LoadedStatus, MsgId, PeerBarSettings,
+    PeerBusinessBot, PeerCommon, PeerId, PeerNotifySettings, PeerUpdateFlags, PhotoId, ProfileTab,
+    ReactionId, Session, StarsRating, TranslationFlag, UnavailableReason, User, UserFlags, UserId,
+    UserStatusInput, Username,
 };
 use tg_tl::{enums as tl_enums, types as tl_types};
 
@@ -481,11 +481,19 @@ pub fn emoji_status_from_tl(status: Option<&tl_enums::EmojiStatus>) -> EmojiStat
         Some(tl_enums::EmojiStatus::EmojiStatus(s)) => EmojiStatus {
             document_id: DocumentId::from_tl(s.document_id),
             collectible_id: None,
+            colors: None,
             until: s.until.unwrap_or(0),
         },
         Some(tl_enums::EmojiStatus::Collectible(c)) => EmojiStatus {
             document_id: DocumentId::from_tl(c.document_id),
             collectible_id: Some(CollectibleId::from_tl(c.collectible_id)),
+            colors: Some(CollectibleColors {
+                pattern_id: DocumentId::from_tl(c.pattern_document_id),
+                center: color_from_serialized(c.center_color),
+                edge: color_from_serialized(c.edge_color),
+                pattern: color_from_serialized(c.pattern_color),
+                text: color_from_serialized(c.text_color),
+            }),
             until: c.until.unwrap_or(0),
         },
         _ => EmojiStatus::default(),

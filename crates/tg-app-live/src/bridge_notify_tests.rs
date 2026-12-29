@@ -116,6 +116,45 @@ async fn live_unread_message_notifies_body() {
     assert_eq!(notifications(&state), vec![MsgId(22)]);
 }
 
+/// "Remind me" and a scheduled message, when the server sends them.
+#[test]
+fn a_reminder_and_a_scheduled_message_notify_when_they_go_out() {
+    let own = DataPeerId::from_user(UserId(SELF_UID));
+    for chat in [own, peer()] {
+        block_on(async {
+            let session = Arc::new(RwLock::new(Session::new(UserId(SELF_UID))));
+            let state = LiveBridgeState::new();
+            session.write().await.ensure_history(chat).unread_count = Some(0);
+            let message = |id, flags| {
+                let mut message = incoming(id);
+                message.peer_id = chat;
+                message.from_id = Some(own);
+                message.flags |= flags | tg_data::MessageFlags::OUTGOING;
+                message
+            };
+            let plain = message(30, tg_data::MessageFlags::empty());
+            insert_and_bridge(&session, &state, plain, true).await;
+            assert!(notifications(&state).is_empty(), "typed just now");
+            let due = message(31, tg_data::MessageFlags::IS_OR_WAS_SCHEDULED);
+            insert_and_bridge(&session, &state, due, true).await;
+            let told = state.drain_notify_events();
+            let shown = told.iter().find_map(|event| match event {
+                IncomingNotifyEvent::Notification(shown) => Some(shown),
+                _ => None,
+            });
+            let shown = shown.expect("a notification");
+            assert!(shown.is_from_scheduled && shown.outgoing);
+            assert_eq!(shown.is_self_chat, chat == own);
+            // It is unread, until somebody looks.
+            let mut session = session.write().await;
+            let unread = |s: &Session| s.history(chat).expect("history").unread_count;
+            assert_eq!(unread(&session), Some(1));
+            session.mark_inbox_read(chat, DataMsgId(31), None);
+            assert_eq!(unread(&session), Some(0));
+        });
+    }
+}
+
 fn group() -> DataPeerId {
     DataPeerId::from_channel(tg_data::ChannelId(500))
 }
@@ -202,4 +241,71 @@ fn a_change_of_a_new_message_is_told_and_of_an_old_one_not() {
         });
         assert_eq!(changed.count(), count);
     }
+}
+
+/// Who wrote to a channel of this account: the thread of the notification, its title, and what is
+/// told when it was read elsewhere. Who only reads the channel has one chat with it.
+#[test]
+fn a_direct_message_to_an_own_channel_names_its_person() {
+    let direct = DataPeerId::from_channel(tg_data::ChannelId(702));
+    let told = |runs_it: bool| {
+        block_on(async {
+            let session = Arc::new(RwLock::new(Session::new(UserId(SELF_UID))));
+            let state = LiveBridgeState::new();
+            {
+                let mut s = session.write().await;
+                let mut channel = tg_data::Channel::new(tg_data::ChannelId(701));
+                channel.flags |= tg_data::ChannelFlags::BROADCAST;
+                channel.flags.set(tg_data::ChannelFlags::CREATOR, runs_it);
+                channel.monoforum_link = Some(tg_data::ChannelId(702));
+                s.upsert_channel(channel, PeerUpdateFlags::NAME);
+                let mut messages = tg_data::Channel::new(tg_data::ChannelId(702));
+                messages.flags =
+                    tg_data::ChannelFlags::MEGAGROUP | tg_data::ChannelFlags::MONOFORUM;
+                messages.monoforum_link = Some(tg_data::ChannelId(701));
+                s.upsert_channel(messages, PeerUpdateFlags::NAME);
+                let mut anna = tg_data::User::new(UserId(PEER_UID), false);
+                anna.first_name = "Anna".to_owned();
+                s.upsert_user(anna, PeerUpdateFlags::NAME);
+            }
+            let mut message = incoming(10);
+            message.peer_id = direct;
+            message.saved_peer_id = Some(peer());
+            insert_and_bridge(&session, &state, message, true).await;
+            let mut events = {
+                let mut s = session.write().await;
+                let mut rx = s.subscribe();
+                s.read_direct_messages(tg_data::ChannelId(702), peer(), DataMsgId(10), Some(0));
+                std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>()
+            };
+            for event in events.drain(..) {
+                handle_change_event(&session, &state, 1, event).await;
+            }
+            state.drain_notify_events()
+        })
+    };
+    let person = |events: &[IncomingNotifyEvent]| {
+        events.iter().find_map(|event| match event {
+            IncomingNotifyEvent::Notification(n) => {
+                Some((n.monoforum_peer_id, n.topic_title.clone()))
+            }
+            _ => None,
+        })
+    };
+    let anna = from_data_peer(peer());
+    let events = told(true);
+    let title = person(&events).expect("told").1.expect("a title");
+    assert_eq!(person(&events).expect("told").0, anna);
+    assert!(!title.is_empty());
+    let read = IncomingNotifyEvent::DirectRead {
+        session_id: 1,
+        peer_id: from_data_peer(direct),
+        person: anna,
+        read_till_id: MsgId(10),
+    };
+    assert!(events.contains(&read), "{events:?}");
+    assert_eq!(
+        person(&told(false)),
+        Some((tg_app_core::stand_in::types::PeerId::ZERO, None))
+    );
 }

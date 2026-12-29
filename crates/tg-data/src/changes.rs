@@ -377,6 +377,16 @@ pub enum ChangeEvent {
         /// Changed field flags.
         flags: TopicUpdateFlags,
     },
+    /// The direct messages of one person to a channel of this account were read
+    /// (`SavedSublist::setInboxReadTill`).
+    DirectRead {
+        /// The chat with the direct messages.
+        peer_id: PeerId,
+        /// Who wrote them.
+        person: PeerId,
+        /// The last one that was read.
+        till: MsgId,
+    },
     /// Chat filters (folders) list or order changed.
     FiltersChanged,
     /// A per-type default notification setting (users, groups, channels) changed

@@ -3,6 +3,7 @@
 //! Port of `Telegram/SourceFiles/calls/calls_top_bar.cpp`.
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Ui, Vec2};
+use tg_app_core::button_text::{button_width, paint_button_label};
 use tg_calls::{CallState, InstanceState, MuteState};
 use tg_lang::tr;
 use tg_ui::fonts::ensure_tdesktop_fonts;
@@ -157,7 +158,8 @@ impl CallsTopBar {
         );
 
         // Right: Hangup button + "End Call" label.
-        let hangup_w = 104.0;
+        let hangup = tr::lng_call_bar_hangup();
+        let hangup_w = end_button_width(&painter, &hangup, 104.0, rect);
         let hangup_rect = Rect::from_min_size(
             Pos2::new(rect.right() - hangup_w, rect.top()),
             Vec2::new(hangup_w, CALL_BAR_HEIGHT),
@@ -177,13 +179,10 @@ impl CallsTopBar {
             135.0,
             palette.call_bar_fg,
         );
-        painter.text(
-            Pos2::new(hangup_rect.left() + 36.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            tr::lng_call_bar_hangup(),
-            FontId::proportional(13.0),
-            palette.call_bar_fg,
-        );
+        let mut words = hangup_rect;
+        words.set_left(hangup_rect.left() + 30.0);
+        let ink = palette.call_bar_fg;
+        paint_button_label(&painter, words, &hangup, FontId::proportional(13.0), ink);
         if hangup_resp.clicked() {
             action = Some(TopBarAction::Hangup);
         }
@@ -287,7 +286,8 @@ impl CallsTopBar {
         }
 
         // Right: Leave button
-        let hangup_w = 88.0;
+        let hangup = tr::lng_group_call_leave();
+        let hangup_w = end_button_width(&painter, &hangup, 88.0, rect);
         let hangup_rect = Rect::from_min_size(
             Pos2::new(rect.right() - hangup_w, rect.top()),
             Vec2::new(hangup_w, CALL_BAR_HEIGHT),
@@ -307,13 +307,10 @@ impl CallsTopBar {
             135.0,
             palette.call_bar_fg,
         );
-        painter.text(
-            Pos2::new(hangup_rect.left() + 34.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            tr::lng_group_call_leave(),
-            FontId::proportional(13.0),
-            palette.call_bar_fg,
-        );
+        let mut words = hangup_rect;
+        words.set_left(hangup_rect.left() + 28.0);
+        let ink = palette.call_bar_fg;
+        paint_button_label(&painter, words, &hangup, FontId::proportional(13.0), ink);
         if hangup_resp.clicked() {
             action = Some(TopBarAction::Hangup);
         }
@@ -345,5 +342,33 @@ impl CallsTopBar {
         }
 
         action
+    }
+}
+/// How wide the button at the end of the bar is: its phone, and the words behind it.
+fn end_button_width(painter: &egui::Painter, label: &str, min: f32, bar: Rect) -> f32 {
+    const PHONE: f32 = 30.0;
+    let font = FontId::proportional(13.0);
+    let room = bar.width() / 2.5 - PHONE;
+    button_width(painter, label, &font, min - PHONE, room) + PHONE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_button_that_ends_a_call_is_as_wide_as_its_words() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let of = |label: &str, width: f32| {
+                let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, CALL_BAR_HEIGHT));
+                end_button_width(ui.painter(), label, 104.0, bar)
+            };
+            assert_eq!(of("End Call", 800.0), 104.0);
+            assert!(of("Videochat jetzt verlassen", 800.0) > 160.0);
+            // The name of the call keeps its room in a narrow window.
+            assert!(of("Videochat jetzt verlassen", 300.0) <= 120.0);
+        });
+        output.textures_delta.clear();
     }
 }

@@ -9,17 +9,19 @@ use std::time::{Duration, Instant};
 use egui::{FontId, RichText, Ui, Vec2};
 use tg_app_core::payments::backend::{CatalogGiftItem, PaymentsBackend, ask_payments};
 use tg_app_core::payments::marketplace_backend::AuctionBid;
+use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::view_work::Asks;
 use tg_lang::tr;
 use tg_payments::star_gift_auctions::GiftAuctionState;
 use tg_text::EntityInText;
 use tg_ui::fonts::family_semibold;
+use tg_ui::widgets::star_slider::{Scale, StarSlider};
 
-use crate::payments::gift_card::format_gift_price;
+use crate::payments::gift_card::{colors, format_gift_price};
 use crate::payments::gift_flow::{
-    Button, ChosenFor, Frame, GiftFlow, Page, big_sticker, centered, show_loading, stars_text,
-    table_row, toast_error,
+    Button, ChosenFor, Frame, GiftFlow, Page, ROW_PADDING, big_sticker, centered, show_loading,
+    stars_text, table_row, toast_error,
 };
 use crate::payments::ui_helpers::format_unix_datetime;
 
@@ -436,6 +438,8 @@ pub(super) struct BidPage {
     text: String,
     entities: Vec<EntityInText>,
     input: String,
+    /// Where the slider was left.
+    place: f64,
 }
 
 impl BidPage {
@@ -459,6 +463,7 @@ impl BidPage {
         Self {
             gift_id: state.gift.as_ref().map_or(0, |gift| gift.id),
             input: least_bid(&state).to_string(),
+            place: 0.0,
             state,
             read_at: Instant::now(),
             recipient: PeerId::ZERO,
@@ -516,6 +521,12 @@ impl BidPage {
                 centered(ui, &text, palette.window_sub_text_fg, 13.0);
             }
             ui.add_space(8.0);
+            let shown = amount.unwrap_or(least);
+            if !is_paying {
+                self.show_slider(ui, shown, least, palette);
+                ui.add_space(10.0);
+            }
+            // A bid the slider has no place for is written here.
             ui.vertical_centered(|ui| {
                 let field = egui::TextEdit::singleline(&mut self.input)
                     .desired_width(160.0)
@@ -569,6 +580,51 @@ impl BidPage {
         frame.click = Some(Box::new(move |flow, backend| {
             flow.bid(number, bid, per_round, backend)
         }));
+    }
+}
+
+impl BidPage {
+    /// `PaidReactionSlider` with the bid over its knob. It never goes below the least one that
+    /// counts.
+    fn show_slider(&mut self, ui: &mut Ui, shown: i64, least: i64, palette: &Palette) {
+        let max = most_on_slider(&self.state, least);
+        let own = self.state.my.bid;
+        let below = if shown >= max {
+            tr::lng_auction_bid_custom()
+        } else if own > 0 && shown > own {
+            format!("+{}", format_gift_price(shown - own))
+        } else {
+            String::new()
+        };
+        let as_stars = |amount: i64| i32::try_from(amount).unwrap_or(i32::MAX);
+        let slider = StarSlider {
+            label: &tr::lng_auction_bid_your_title(),
+            max: as_stars(max),
+            min: as_stars(least),
+            format: format_gift_price,
+            below: &below,
+            padding: ROW_PADDING,
+            active: colors::CREDITS_BG3,
+            inactive: palette.window_bg_over,
+        };
+        self.place = Scale::for_max(slider.max).place(as_stars(shown));
+        if let Some(bid) = slider.show(ui, &mut self.place, as_stars(shown)) {
+            self.input = bid.to_string();
+        }
+    }
+}
+
+/// The end of the slider (`BidSliderValues::max`).
+fn most_on_slider(state: &GiftAuctionState, least: i64) -> i64 {
+    /// `kMaxShownBid`.
+    const MAX_SHOWN: i64 = 30_000;
+    let highest = state.bid_levels.first().map_or(0, |level| level.amount);
+    let part = |amount: i64| amount.saturating_mul(6) / 5;
+    let max = (least + 1).max(MAX_SHOWN).max(part(state.my.bid));
+    if (max as f64) < highest as f64 * 1.05 {
+        part(highest)
+    } else {
+        max
     }
 }
 

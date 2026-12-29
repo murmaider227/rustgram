@@ -18,7 +18,7 @@ use super::tests_reply_targets::{
 use super::tests_wp71_live_wiring::make_tl_user_full;
 use crate::LiveSession;
 use crate::convert::from_data_peer;
-use crate::window_waits::while_drawing;
+use crate::window_waits::{in_background, while_drawing};
 use tg_app_core::history::backend::ListState;
 use tg_app_core::info::backend::{InfoBackend, STILL_LOADING};
 use tg_app_core::info::own_profile::OwnProfile;
@@ -35,6 +35,7 @@ struct Account {
     stories: Vec<i32>,
     albums: Vec<(i32, String)>,
     saved_chats: Vec<i32>,
+    on_top: Vec<i32>,
     is_down: bool,
 }
 
@@ -71,18 +72,29 @@ fn full_user(account: &Account) -> Vec<u8> {
             },
         )],
     };
+    let rating = |stars, level| {
+        tl_enums::StarsRating::StarsRating(tl_types::StarsRating {
+            level,
+            current_level_stars: 100 * i64::from(level),
+            stars,
+            next_level_stars: Some(100 * i64::from(level) + 100),
+        })
+    };
+    full.stars_rating = Some(rating(250, 2));
+    full.stars_my_pending_rating = Some(rating(340, 3));
+    full.stars_my_pending_rating_date = Some(1_795_400_000);
     full.business_work_hours = Some(tl_enums::BusinessWorkHours::BusinessWorkHours(hours));
     answer.users = Vec::new();
     tl_enums::users::UserFull::UserFull(answer).to_bytes()
 }
 
-fn stories(ids: &[i32]) -> Vec<u8> {
+fn stories(ids: &[i32], on_top: &[i32]) -> Vec<u8> {
     let items = ids.iter().rev();
     let items = items.map(|id| sample_tl_story_item(*id, "A post", true, Some(vec![7])));
     tl_enums::stories::Stories::Stories(tl_types::stories::Stories {
         count: ids.len() as i32,
         stories: items.collect(),
-        pinned_to_top: None,
+        pinned_to_top: (!on_top.is_empty()).then(|| on_top.to_vec()),
         chats: Vec::new(),
         users: Vec::new(),
     })
@@ -137,7 +149,7 @@ fn answer(server: &Server, ctor: u32, bytes: &[u8]) -> Option<Vec<u8>> {
             || c == s::GetStoriesArchive::CONSTRUCTOR_ID
             || c == s::GetAlbumStories::CONSTRUCTOR_ID =>
         {
-            Some(stories(&account.stories))
+            Some(stories(&account.stories, &account.on_top))
         }
         c if c == s::GetAlbums::CONSTRUCTOR_ID => Some(albums(&account.albums)),
         c if c == s::CreateAlbum::CONSTRUCTOR_ID => {
@@ -171,6 +183,26 @@ fn answer(server: &Server, ctor: u32, bytes: &[u8]) -> Option<Vec<u8>> {
             account.albums.retain(|album| album.0 != ask.album_id);
             Some(true.to_bytes())
         }
+        c if c == s::TogglePinnedToTop::CONSTRUCTOR_ID => {
+            account.on_top = s::TogglePinnedToTop::from_bytes(bytes).expect("request").id;
+            Some(true.to_bytes())
+        }
+        c if c == s::ReorderAlbums::CONSTRUCTOR_ID => {
+            let order = s::ReorderAlbums::from_bytes(bytes).expect("request").order;
+            let place = |id: i32| order.iter().position(|known| *known == id);
+            account.albums.sort_by_key(|album| place(album.0));
+            Some(true.to_bytes())
+        }
+        c if c == s::DeleteStories::CONSTRUCTOR_ID => {
+            let ids = s::DeleteStories::from_bytes(bytes).expect("request").id;
+            account.stories.retain(|id| !ids.contains(id));
+            Some(ids.to_bytes())
+        }
+        c if c == s::TogglePinned::CONSTRUCTOR_ID => {
+            // It names only those it changed.
+            let ids = s::TogglePinned::from_bytes(bytes).expect("request").id;
+            Some(ids[..1].to_vec().to_bytes())
+        }
         c if c == tl_fns::messages::GetSavedDialogs::CONSTRUCTOR_ID => {
             let ids = &account.saved_chats;
             let answer = super::tests_list_pages::dialogs_answer(ids, ids.len(), false);
@@ -193,6 +225,7 @@ fn session() -> (FakeRpcClient, LiveSession, Server) {
         stories: vec![1, 2, 3],
         albums: vec![(7, "Hills".to_owned())],
         saved_chats: vec![1_001, 1_002],
+        on_top: vec![1],
         is_down: false,
     }));
     let asked = Arc::clone(&server);
@@ -329,11 +362,11 @@ fn albums_are_made_renamed_and_deleted() {
         albums.into_iter().map(|album| album.title).collect()
     };
     assert!(wait_until(|| names(&live) == ["Hills"]));
-    let id = crate::window_waits::in_background(|| live.create_story_album(me(), "Sea"));
+    let id = in_background(|| live.create_story_album(me(), "Sea"));
     let id = id.expect("made");
     user_changed(&rpc);
     assert!(wait_until(|| names(&live) == ["Hills", "Sea"]));
-    crate::window_waits::in_background(|| {
+    in_background(|| {
         live.update_story_album(me(), id, Some("Lake"), &[2, 3], &[1])
             .expect("renamed");
     });
@@ -342,7 +375,7 @@ fn albums_are_made_renamed_and_deleted() {
     assert_eq!(ask.delete_stories, Some(vec![1]));
     user_changed(&rpc);
     assert!(wait_until(|| names(&live) == ["Hills", "Lake"]));
-    crate::window_waits::in_background(|| live.delete_story_album(me(), id)).expect("deleted");
+    in_background(|| live.delete_story_album(me(), id)).expect("deleted");
     user_changed(&rpc);
     assert!(wait_until(|| names(&live) == ["Hills"]));
 }
@@ -479,4 +512,101 @@ fn a_new_photo_is_the_one_that_delete_takes() {
     }
     assert_ne!(shown(&live), Some(1), "the old photo would be deleted");
     assert!(wait_until(|| shown(&live) == Some(2)));
+}
+
+/// The request replaces the whole list: a pin that this device has not seen must not be lost.
+#[test]
+fn a_new_pin_keeps_the_pins_of_other_devices() {
+    let (rpc, mut live, server) = session();
+    let on_top = |live: &LiveSession| {
+        let page = while_drawing(|| live.peer_pinned_stories(me(), 0, 50));
+        page.map(|page| page.pinned_to_top).unwrap_or_default()
+    };
+    assert!(wait_until(|| on_top(&live) == [1]));
+    server.lock().expect("server").on_top = vec![2, 1];
+    in_background(|| live.pin_stories(me(), &[3], true)).expect("pinned");
+    let ask = rpc.calls::<tl_fns::stories::TogglePinnedToTop>().remove(0);
+    assert_eq!(ask.id, [3, 2, 1]);
+    // Nobody tells about an own change: the open page reads the list again.
+    assert!(wait_until(|| on_top(&live) == [3, 2, 1]));
+    in_background(|| live.pin_stories(me(), &[2, 1], false)).expect("unpinned");
+    assert!(wait_until(|| on_top(&live) == [3]));
+}
+
+#[test]
+fn posts_and_albums_are_changed_and_read_again() {
+    let (rpc, mut live, server) = session();
+    let sea = (8, "Sea".to_owned());
+    server.lock().expect("server").albums.push(sea);
+    let names = |live: &LiveSession| -> Vec<String> {
+        let albums = while_drawing(|| live.peer_story_albums(me())).unwrap_or_default();
+        albums.into_iter().map(|album| album.title).collect()
+    };
+    let posts = |live: &LiveSession| {
+        let page = while_drawing(|| live.peer_pinned_stories(me(), 0, 50));
+        page.map_or(0, |page| page.stories.len())
+    };
+    assert!(wait_until(|| names(&live) == ["Hills", "Sea"]));
+    assert!(wait_until(|| posts(&live) == 3));
+    in_background(|| live.reorder_story_albums(me(), &[8, 7])).expect("sorted");
+    assert!(wait_until(|| names(&live) == ["Sea", "Hills"]));
+    in_background(|| live.reorder_album_stories(me(), 7, &[2, 1, 3])).expect("sorted");
+    let ask = rpc.calls::<tl_fns::stories::UpdateAlbum>().remove(0);
+    assert_eq!(ask.order, Some(vec![2, 1, 3]));
+    assert_eq!((ask.add_stories, ask.delete_stories), (None, None));
+    // One of the two was in the archive already.
+    in_background(|| live.set_stories_in_profile(me(), &[1, 2], false)).expect("hidden");
+    in_background(|| live.delete_stories(me(), &[2])).expect("deleted");
+    assert!(wait_until(|| posts(&live) == 2));
+}
+
+#[test]
+fn the_rating_and_a_worn_gift_are_on_the_cover() {
+    use tg_app_core::info::own_profile::{Rating, WornColors};
+    let (rpc, live, _server) = session();
+    let page = until(&live, |page| page.state == ListState::Ready);
+    let rating = page.look.rating.expect("a rating");
+    let now = Rating {
+        level: 2,
+        stars: 250,
+        this_level_stars: 200,
+        next_level_stars: 300,
+    };
+    assert_eq!(rating.now, now);
+    let (later, when) = rating.pending.expect("another one is coming");
+    assert_eq!((later.level, later.stars, when), (3, 340, 1_795_400_000));
+    assert_eq!(page.look.worn, None);
+
+    let worn = |till| {
+        let status = tl_types::EmojiStatusCollectible {
+            collectible_id: 5,
+            document_id: 50,
+            title: "Star".to_owned(),
+            slug: "Star-5".to_owned(),
+            pattern_document_id: 51,
+            center_color: 0x01_02_03,
+            edge_color: 0x04_05_06,
+            pattern_color: 0x07_08_09,
+            text_color: 0x0A_0B_0C,
+            until: till,
+        };
+        let update = tl_types::UpdateUserEmojiStatus {
+            user_id: SELF_ID,
+            emoji_status: tl_enums::EmojiStatus::Collectible(status),
+        };
+        push(&rpc, tl_enums::Update::UserEmojiStatus(update));
+    };
+    worn(None);
+    let page = until(&live, |page| page.look.worn.is_some());
+    let colors = WornColors {
+        center: 0x01_02_03,
+        edge: 0x04_05_06,
+        pattern: 0x07_08_09,
+        text: 0x0A_0B_0C,
+    };
+    assert_eq!(page.look.worn, Some(colors));
+    assert_eq!(page.look.pattern_emoji_id, Some(51));
+    // Its time is over.
+    worn(Some(1_000));
+    until(&live, |page| page.look.worn.is_none());
 }

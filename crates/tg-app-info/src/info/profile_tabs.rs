@@ -22,6 +22,7 @@ pub use crate::info::birthday_effect::{
     current_local_ymd, is_birthday_today,
 };
 use crate::info::values::{format_duration, format_file_size};
+use tg_app_core::button_text::{button_width, paint_button_label};
 use tg_app_core::stand_in::types::PeerId;
 
 /// What is in the place of a list that is not here: `why` is the error of the backend.
@@ -386,7 +387,14 @@ impl SavedMusicSection {
 
             // Title & performer/duration/size subtitle
             let text_x = rect.left() + 58.0;
-            let right_reserve = if can_manage { 86.0 } else { 14.0 };
+            let btn_lbl = if track.saved_on_profile {
+                tg_lang::tr::lng_box_remove()
+            } else {
+                tg_lang::tr::lng_settings_save()
+            };
+            let btn_font = FontId::new(11.0, family_semibold());
+            let btn_w = button_width(ui.painter(), &btn_lbl, &btn_font, 68.0, width / 3.0);
+            let right_reserve = if can_manage { btn_w + 18.0 } else { 14.0 };
             let clip = Rect::from_min_max(
                 Pos2::new(text_x, rect.top()),
                 Pos2::new(
@@ -423,15 +431,8 @@ impl SavedMusicSection {
             // Optional Save / Remove pill on the right
             let mut action_btn_clicked = false;
             if can_manage {
-                let btn_rect = Rect::from_center_size(
-                    Pos2::new(rect.right() - 44.0, rect.center().y),
-                    Vec2::new(68.0, 26.0),
-                );
-                let btn_lbl = if track.saved_on_profile {
-                    &tg_lang::tr::lng_box_remove()
-                } else {
-                    &tg_lang::tr::lng_settings_save()
-                };
+                let corner = Pos2::new(rect.right() - 10.0 - btn_w, rect.center().y - 13.0);
+                let btn_rect = Rect::from_min_size(corner, Vec2::new(btn_w, 26.0));
                 let btn_resp = ui.interact(
                     btn_rect,
                     ui.make_persistent_id(("saved_music_toggle", track.document_id)),
@@ -448,17 +449,12 @@ impl SavedMusicSection {
                     CornerRadius::same(13),
                     colors.color("windowBgOver"),
                 );
-                ui.painter().text(
-                    btn_rect.center(),
-                    Align2::CENTER_CENTER,
-                    btn_lbl,
-                    FontId::new(11.0, family_semibold()),
-                    if track.saved_on_profile {
-                        colors.color("attentionButtonFg")
-                    } else {
-                        colors.color("windowActiveTextFg")
-                    },
-                );
+                let ink = if track.saved_on_profile {
+                    colors.color("attentionButtonFg")
+                } else {
+                    colors.color("windowActiveTextFg")
+                };
+                paint_button_label(ui.painter(), btn_rect, &btn_lbl, btn_font, ink);
                 if btn_resp.clicked() {
                     action_btn_clicked = true;
                     action = Some(SavedMusicAction::ToggleSaveProfile {

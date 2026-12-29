@@ -27,16 +27,19 @@ use crate::info::actions::{
 };
 use crate::info::backend::{InfoBackend, ProfileStoriesPage, STILL_LOADING};
 use crate::info::cover::{CoverAction, CoverButton, CoverFace, ProfileCover};
+use crate::info::cover_extras::{CoverGifts, RatingBox};
 use crate::info::hours::{HoursNow, hours_now};
 use crate::info::media::shared_media_thumb_texture;
+use crate::info::peer_gifts::{now_unix, open_deal};
 use crate::info::profile_work::Card;
+use crate::info::story_acts::{StoryActs, StoryList};
 use crate::info::story_grid::{
-    AlbumTabsAction, album_tabs, bottom_button, centered_note, list_note, story_grid,
+    AlbumRights, AlbumTabsAction, album_tabs, bottom_button, centered_note, list_note, story_grid,
 };
 use crate::info::wrap_widget::{InfoSection, InfoWrapEvent, InfoWrapWidget, block_separator};
 
 /// Stories asked for at once.
-const STORIES_PAGE: i32 = 50;
+pub(super) const STORIES_PAGE: i32 = 50;
 /// The next page is asked for this far from the end.
 const PRELOAD: f32 = 600.0;
 /// `kStoriesAlbumTitleLimit`: letters in the name of an album.
@@ -79,9 +82,13 @@ pub(super) struct OwnPage {
     pub delete_album: Option<i32>,
     /// Why the last change of an album was refused.
     pub card_error: Option<String>,
+    /// What is done with the posts and albums.
+    pub acts: StoryActs,
     /// Scroll to the posts (`checkHighlightControl("my-profile/posts")`).
     pub show_posts: bool,
     video: DialogVideoUserpic,
+    cover_gifts: CoverGifts,
+    rating_box: Option<RatingBox>,
 }
 
 /// The buttons under the name (`TopBar::setupMyProfileActions`).
@@ -228,10 +235,12 @@ impl InfoWrapWidget {
         let photo = self.resolve_active_profile_photo_ref(&*backend, peer.id);
         let balance = backend.peer_profile_balance(peer.id);
         self.sync_own_video(own, &*backend);
+        self.own.cover_gifts.sync(ui.ctx(), peer.id, backend);
         let mut effect = self.take_birthday_effect(ui, peer);
         let face = CoverFace {
             look: &own.look,
             video: Some(&mut self.own.video),
+            gifts: &self.own.cover_gifts.gifts,
         };
         let action = ProfileCover::show_face(
             ui,
@@ -244,6 +253,11 @@ impl InfoWrapWidget {
             Some(face),
         );
         self.put_birthday_effect(effect);
+        if let Some(rating) = &mut self.own.rating_box
+            && !rating.show(ui.ctx(), now_unix() as i32, colors)
+        {
+            self.own.rating_box = None;
+        }
         let Some(action) = action else {
             return;
         };
@@ -255,6 +269,11 @@ impl InfoWrapWidget {
                 events.push(InfoWrapEvent::OpenProfilePhoto(peer.id));
             }
             CoverAction::AvatarClicked => events.push(InfoWrapEvent::OpenPhotoCrop(peer.id)),
+            CoverAction::Rating => self.own.rating_box = own.look.rating.map(RatingBox::new),
+            CoverAction::Gift(index) => {
+                let gift = self.own.cover_gifts.gifts.get(index);
+                events.extend(gift.and_then(open_deal));
+            }
             action => self.handle_cover_action(action, peer, photo, backend, events),
         }
     }
@@ -295,6 +314,7 @@ impl InfoWrapWidget {
         let has_phone = peer.phone.as_deref().is_some_and(|phone| !phone.is_empty());
         let options = DetailOptions {
             phone_covered: own.phone_hidden && !self.own.phone_shown,
+            phone_hidden: Some(own.phone_hidden),
             username_qr: true,
             // `phoneQr`: without a username the code has the phone.
             phone_qr: has_phone && peer.primary_username().is_none(),
@@ -302,6 +322,10 @@ impl InfoWrapWidget {
         let today = self.today();
         match ProfileActionsView::show_details(ui, peer, &options, today, colors) {
             Some(ProfileAction::ShowPhone) => self.own.phone_shown = true,
+            Some(ProfileAction::CoverPhone(covered)) => {
+                self.own.phone_shown = false;
+                backend.cover_own_phone(covered);
+            }
             Some(action) => self.handle_profile_action(action, peer, backend, events),
             None => {}
         }
@@ -494,7 +518,8 @@ impl InfoWrapWidget {
                 _ => {}
             }
         }
-        let albums = albums.unwrap_or_default();
+        let mut albums = albums.unwrap_or_default();
+        self.own.acts.sort_albums(&mut albums);
         let archive = backend.peer_stories_archive(peer_id, 0, STORIES_PAGE);
         let can_add = archive.is_ok_and(|page| page.total_count > 0);
         let top = ui.cursor().min;
@@ -503,7 +528,29 @@ impl InfoWrapWidget {
             ui.scroll_to_rect(line, Some(egui::Align::TOP));
         }
         let selected = self.own.album;
-        match album_tabs(ui, &albums, selected, true, can_add, colors) {
+        let username = own.profile.primary_username().map(str::to_owned);
+        let can = AlbumRights {
+            edit: true,
+            add: can_add,
+            share: username.is_some(),
+            reorder: self.own.acts.reorders_albums,
+        };
+        let mut drag = self.own.acts.album_drag.take();
+        let clicked = album_tabs(ui, &albums, selected, can, &mut drag, colors);
+        self.own.acts.album_drag = drag;
+        match clicked {
+            Some(AlbumTabsAction::Share(album)) => {
+                let name = username.unwrap_or_default();
+                events.push(InfoWrapEvent::OpenShare {
+                    from_peer: None,
+                    message_ids: Vec::new(),
+                    share_link: Some(format!("https://t.me/{name}/a/{album}")),
+                });
+            }
+            Some(AlbumTabsAction::Reorder(on)) => self.own.acts.reorders_albums = on,
+            Some(AlbumTabsAction::Dropped(drag)) => {
+                self.album_dropped(drag, &albums, peer_id, backend);
+            }
             Some(AlbumTabsAction::Select(album)) => {
                 self.own.album = album;
                 self.own.pages = 1;
@@ -552,13 +599,8 @@ impl InfoWrapWidget {
             return true;
         }
         ui.add_space(2.0);
-        let stories = &page.stories;
-        if let Some(id) = story_grid(ui, peer_id, stories, None, &*backend, colors) {
-            events.push(InfoWrapEvent::OpenProfileStory {
-                peer_id,
-                story_id: id,
-            });
-        }
+        let list = album.map_or(StoryList::Posts, StoryList::Album);
+        self.show_stories(ui, peer_id, list, page.stories, backend, colors, events);
         ui.add_space(64.0);
         is_whole
     }
@@ -952,13 +994,8 @@ impl InfoWrapWidget {
             }
             Ok((page, is_whole)) => {
                 ui.add_space(2.0);
-                let stories = &page.stories;
-                if let Some(id) = story_grid(ui, peer_id, stories, None, &*backend, colors) {
-                    events.push(InfoWrapEvent::OpenProfileStory {
-                        peer_id,
-                        story_id: id,
-                    });
-                }
+                let list = StoryList::Archive;
+                self.show_stories(ui, peer_id, list, page.stories, backend, colors, events);
                 let left = ui.clip_rect().bottom() - ui.cursor().min.y;
                 if !is_whole && left > -PRELOAD {
                     self.own.pages += 1;

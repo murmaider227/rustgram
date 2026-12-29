@@ -9,9 +9,13 @@ use tg_data::{Peer, PeerBarSettings};
 /// The status document id, if one is set and has not expired (`PeerData::emojiStatusId`; an
 /// expired status is cleared by `Data::EmojiStatuses` when its `until` passes).
 fn current_status_id(peer: &Peer, now: i32) -> Option<u64> {
+    current_status(peer, now).map(|status| status.document_id.0)
+}
+
+/// The status, if one is set and has not expired.
+pub(crate) fn current_status(peer: &Peer, now: i32) -> Option<&tg_data::EmojiStatus> {
     let status = &peer.common().emoji_status;
-    (!status.document_id.is_zero() && (status.until == 0 || status.until > now))
-        .then_some(status.document_id.0)
+    (!status.document_id.is_zero() && (status.until == 0 || status.until > now)).then_some(status)
 }
 
 /// `PeerData::hideEmojiStatus`: the action bar offers "Report Spam".

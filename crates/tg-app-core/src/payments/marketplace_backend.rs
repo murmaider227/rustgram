@@ -77,6 +77,23 @@ pub enum CraftExecutionOutcome {
     },
 }
 
+/// A unique gift that is bought from somebody (`ResaleGiftPurchase`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UniqueGiftOrder {
+    /// The gift.
+    pub slug: String,
+    /// Who gets it.
+    pub recipient: ShownPeerId,
+    /// The price the button said.
+    pub price: CreditsAmount,
+    /// The text sent with it.
+    pub message: String,
+    /// Its formatting and custom emoji.
+    pub entities: Vec<tg_text::EntityInText>,
+    /// The recipient's profile does not show who sent it.
+    pub hide_name: bool,
+}
+
 /// Loaded giveaway creation options (`payments.getPremiumGiftCodeOptions` + `getStarsGiveawayOptions`).
 #[derive(Debug, Clone, Default)]
 pub struct GiveawayOptionsBundle {
@@ -429,14 +446,8 @@ pub trait StarGiftsMarketplaceBackend: Send {
         Err("Auctions are not supported by this backend.".to_owned())
     }
 
-    /// Buys the unique gift `slug` for `recipient`, for `price` only
-    /// (`inputInvoiceStarGiftResale`).
-    fn buy_unique_gift(
-        &mut self,
-        _slug: &str,
-        _recipient: ShownPeerId,
-        _price: CreditsAmount,
-    ) -> Result<(), String> {
+    /// Buys a unique gift for the price in `order` only (`inputInvoiceStarGiftResale`).
+    fn buy_unique_gift(&mut self, _order: &UniqueGiftOrder) -> Result<(), String> {
         Err("The resale of gifts is not supported by this backend.".to_owned())
     }
 

@@ -243,6 +243,16 @@ fn push_notify_event(
                 session_id: s, peer_id: p, topic_root_id: t, ..
             } if s == session_id && p == peer_id && t == topic_root_id)
         }),
+        IncomingNotifyEvent::DirectRead {
+            session_id,
+            peer_id,
+            person,
+            ..
+        } => queue.retain(|old| {
+            !matches!(old, IncomingNotifyEvent::DirectRead {
+                session_id: s, peer_id: p, person: w, ..
+            } if s == session_id && p == peer_id && w == person)
+        }),
         _ => {}
     }
     queue.push_back(event);
@@ -395,6 +405,7 @@ fn change_event_chat(event: &ChangeEvent) -> Option<DataPeerId> {
         | ChangeEvent::NewPollVotes { id, .. } => Some(id.peer),
         ChangeEvent::HistoryUpdated { peer_id, .. }
         | ChangeEvent::TopicUpdated { peer_id, .. }
+        | ChangeEvent::DirectRead { peer_id, .. }
         | ChangeEvent::ChatAdminChanged { peer_id, .. }
         | ChangeEvent::UserTyping { peer_id, .. } => Some(*peer_id),
         ChangeEvent::EntryUpdated { key, .. } => match key {
@@ -1169,6 +1180,16 @@ async fn handle_change_event(
             }
         }
         ChangeEvent::NotifyDefaultsChanged => state.bump_notify_settings(),
+        ChangeEvent::DirectRead {
+            peer_id,
+            person,
+            till,
+        } => state.push_notify_event(IncomingNotifyEvent::DirectRead {
+            session_id,
+            peer_id: from_data_peer(peer_id),
+            person: from_data_peer(person),
+            read_till_id: from_data_msg(till),
+        }),
         ChangeEvent::NewUnreadReactions { id, from } => {
             crate::reaction_notices::arrived(
                 state,
@@ -1315,10 +1336,11 @@ async fn log_saved_messages_side(
 
 /// Whether a newly added `msg` should raise a desktop notification
 /// (`HistoryItem::showNotification` + `HistoryItem::unread`, `history/history_item.cpp:4641-4671,4900-4908`):
-/// only incoming, server-side unread messages of chats the account is still in.
+/// server-side unread messages of chats the account is still in, and an own message or a reminder
+/// when its time has come.
 pub(crate) fn show_notification(session: &Session, msg: &tg_data::Message) -> bool {
     let peer_id = msg.peer_id;
-    if msg.is_outgoing() || peer_id == session.self_peer_id() || !msg.is_regular() {
+    if !msg.is_regular() {
         return false;
     }
     if let Some(peer) = session.peer(peer_id) {
@@ -1328,6 +1350,9 @@ pub(crate) fn show_notification(session: &Session, msg: &tg_data::Message) -> bo
         if peer.as_chat().is_some_and(|c| c.migrated_to.is_some()) {
             return false;
         }
+    }
+    if msg.is_outgoing() || peer_id == session.self_peer_id() {
+        return msg.is_from_scheduled();
     }
     session
         .history(peer_id)

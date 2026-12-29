@@ -588,3 +588,98 @@ fn the_window_goes_on_while_a_gift_is_transferred() {
     assert_eq!(server.times::<SendForm>(), 1);
     let _: &dyn InfoBackend = &live;
 }
+
+#[test]
+fn dragged_pins_and_gifts_reach_the_server_in_their_new_order() {
+    let _background = as_background();
+    type Pin = tl_fns::payments::ToggleStarGiftsPinnedToTop;
+    type Change = tl_fns::payments::UpdateStarGiftCollection;
+    let server = Server::default();
+    // One pin came from another device since the page was read.
+    let all = (101..=104).map(|id| pinned(id, true)).collect();
+    my_gifts(&server, all);
+    server.answers::<Pin>(&true);
+    let mut live = session(&server);
+    let number = |gift: &tl_enums::InputSavedStarGift| match gift {
+        tl_enums::InputSavedStarGift::User(gift) => gift.msg_id,
+        other => panic!("{other:?}"),
+    };
+    let order = [103, 101, 102].map(|id| parsed(&pinned(id, true)));
+    live.reorder_pinned_gifts(own(), &order).expect("done");
+    let sent = Pin::from_bytes(&server.requests::<Pin>()[0]).expect("decode");
+    let sent: Vec<i32> = sent.stargift.iter().map(number).collect();
+    assert_eq!(sent, [103, 101, 102, 104], "no pin is lost");
+
+    server.answers::<Change>(&tl_enums::StarGiftCollection::StarGiftCollection(
+        tl_types::StarGiftCollection {
+            collection_id: 4,
+            title: "Red".to_owned(),
+            icon: None,
+            gifts_count: 3,
+            hash: 0,
+        },
+    ));
+    live.reorder_collection_gifts(own(), 4, &order)
+        .expect("done");
+    let sent = Change::from_bytes(&server.requests::<Change>()[0]).expect("decode");
+    let sent: Vec<i32> = sent.order.iter().flatten().map(number).collect();
+    assert_eq!(sent, [103, 101, 102]);
+}
+
+#[test]
+fn an_upgrade_for_somebody_else_is_paid_once_for_the_price_that_was_shown() {
+    let _background = as_background();
+    let server = shop(50);
+    let mut live = session(&server);
+    let mut gift = plain_gift();
+    let owner = person(FRIEND);
+    assert!(live.gift_upgrade(owner, &gift, 50).is_err(), "no hash");
+    gift.gift_prepay_upgrade_hash = "hash".to_owned();
+    let terms = live.gifted_upgrade_terms(owner, &gift).expect("terms");
+    assert_eq!(terms.cost, GiftCost::Stars(50));
+    let told = live.gift_upgrade(owner, &gift, 40).expect_err("dearer");
+    assert!(told.contains("Nothing was paid"), "{told}");
+    assert_eq!(server.times::<SendForm>(), 0);
+    server.is_silent_to::<SendForm>();
+    assert!(live.gift_upgrade(owner, &gift, 50).is_err());
+    // An upgrade of an own gift for the same price says nothing about this one.
+    let own = change_entry(spent(&["new", "old"]), |entry| {
+        entry.stargift_upgrade = true;
+    });
+    server.answers::<Spent>(&own);
+    let told = live.gift_upgrade(owner, &gift, 50).expect_err("not known");
+    assert_eq!(told, payment_unknown_text());
+    let entry = change_entry(spent(&["new", "old"]), |entry| {
+        entry.stargift_prepaid_upgrade = true;
+    });
+    server.answers::<Spent>(&entry);
+    live.gift_upgrade(owner, &gift, 50).expect("it was paid");
+    assert_eq!(server.times::<SendForm>(), 1);
+    let sent = SendForm::from_bytes(&server.requests::<SendForm>()[0]).expect("a request");
+    let tl_enums::InputInvoice::StarGiftPrepaidUpgrade(invoice) = sent.invoice else {
+        panic!("an upgrade for somebody");
+    };
+    assert_eq!(invoice.hash, "hash");
+    assert!(matches!(
+        invoice.peer,
+        tl_enums::InputPeer::User(to) if to.user_id == FRIEND as i64
+    ));
+}
+
+#[test]
+fn a_gift_theme_is_set_by_the_name_of_the_gift() {
+    let _background = as_background();
+    type Theme = tl_fns::messages::SetChatTheme;
+    let server = Server::default();
+    server.answers::<Theme>(&updates());
+    let mut live = session(&server);
+    live.set_gift_theme(person(FRIEND), "Star-12").expect("set");
+    let sent = Theme::from_bytes(&server.requests::<Theme>()[0]).expect("decode");
+    assert!(matches!(
+        sent.theme,
+        tl_enums::InputChatTheme::UniqueGift(gift) if gift.slug == "Star-12"
+    ));
+    let friend = DataPeerId::from_user(DataUserId(FRIEND));
+    let token = live.read_session(|s| s.peer(friend).map(|p| p.common().theme_token.clone()));
+    assert_eq!(token.as_deref(), Some("Star-12"));
+}

@@ -1189,11 +1189,12 @@ pub enum SendStoryOutcome {
 }
 
 /// An edit that was closed before it was saved.
+#[derive(Clone)]
 pub(super) struct UnsentEdit {
     /// The story when its box was opened.
-    was: StoryDraft,
-    /// What it was to become.
-    now: StoryDraft,
+    pub(super) was: StoryDraft,
+    /// What it was to become. Its number names the photo or video in the folder of the drafts.
+    pub(super) now: StoryDraft,
     /// The upload it was sent with last.
     pub(super) upload: Option<u64>,
 }

@@ -1193,6 +1193,21 @@ impl DownloadEntry {
 /// come and is asked for again.
 pub const STILL_LOADING: &str = "still loading";
 
+/// `Stories::togglePinnedList`: which posts are on top when `stories` are put there or taken away.
+/// The new ones are first, the newest of them before the others.
+#[must_use]
+pub fn pins_after(on_top: &[i32], stories: &[i32], pin: bool) -> Vec<i32> {
+    let mut pinned: Vec<i32> = Vec::new();
+    if pin {
+        pinned.extend(stories.iter().filter(|id| !on_top.contains(id)));
+        pinned.sort_unstable_by(|a, b| b.cmp(a));
+        pinned.extend(on_top);
+    } else {
+        pinned.extend(on_top.iter().filter(|id| !stories.contains(id)));
+    }
+    pinned
+}
+
 /// Data backend contract for all Info/Profile screens and Peer/Utility boxes.
 ///
 /// Implemented by [`crate::info::mock::MockBackend`] for standalone development, tests,
@@ -1277,6 +1292,57 @@ pub trait InfoBackend: Send {
     /// Deletes an album, its stories stay (`stories.deleteAlbum`).
     fn delete_story_album(&mut self, _peer_id: PeerId, _album_id: i32) -> Result<(), String> {
         Err("Story albums are not available.".to_owned())
+    }
+
+    /// Covers the own phone number wherever it is shown, or not any more
+    /// (`SessionSettings::setPhoneNumberHidden`).
+    fn cover_own_phone(&mut self, _covered: bool) {}
+
+    /// Puts the albums of stories in this order (`stories.reorderAlbums`).
+    fn reorder_story_albums(&mut self, _peer_id: PeerId, _order: &[i32]) -> Result<(), String> {
+        Err("Story albums are not available.".to_owned())
+    }
+
+    /// Puts the stories of an album in this order (`stories.updateAlbum`).
+    fn reorder_album_stories(
+        &mut self,
+        _peer_id: PeerId,
+        _album_id: i32,
+        _order: &[i32],
+    ) -> Result<(), String> {
+        Err("Story albums are not available.".to_owned())
+    }
+
+    /// Puts posts on top of the profile, or takes them away from there; the others that are on top
+    /// stay ([`pins_after`], `stories.togglePinnedToTop`).
+    fn pin_stories(
+        &mut self,
+        _peer_id: PeerId,
+        _stories: &[i32],
+        _on_top: bool,
+    ) -> Result<(), String> {
+        Err("Stories are not available.".to_owned())
+    }
+
+    /// So many posts can be on top (`stories_pinned_to_top_count_max`).
+    fn pinned_stories_limit(&self) -> usize {
+        3
+    }
+
+    /// Posts stories to the profile, or takes them out of it into the archive
+    /// (`stories.togglePinned`).
+    fn set_stories_in_profile(
+        &mut self,
+        _peer_id: PeerId,
+        _stories: &[i32],
+        _in_profile: bool,
+    ) -> Result<(), String> {
+        Err("Stories are not available.".to_owned())
+    }
+
+    /// Deletes stories for good (`stories.deleteStories`).
+    fn delete_stories(&mut self, _peer_id: PeerId, _stories: &[i32]) -> Result<(), String> {
+        Err("Stories are not available.".to_owned())
     }
 
     /// Returns all known peers (for share, forward, and linked discussion pickers).
@@ -2616,8 +2682,10 @@ pub struct ProfileStoryItem {
     pub date: i32,
     /// Optional caption snippet.
     pub caption: String,
-    /// Whether this story is pinned on the profile.
+    /// Whether this story is on top of the profile.
     pub pinned: bool,
+    /// Whether the profile has this story (`Story::inProfile`); else only the archive has it.
+    pub in_profile: bool,
     /// Whether this story is a video clip (shows duration badge).
     pub is_video: bool,
     /// Video duration in seconds (`0` for photo stories).

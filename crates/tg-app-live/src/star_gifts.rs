@@ -1449,12 +1449,12 @@ impl StarGiftsMarketplaceBackend for LiveSession {
 
     fn buy_unique_gift(
         &mut self,
-        slug: &str,
-        recipient: tg_app_core::stand_in::types::PeerId,
-        price: CreditsAmount,
+        order: &tg_app_core::payments::marketplace_backend::UniqueGiftOrder,
     ) -> Result<(), String> {
+        let (slug, recipient, price) = (order.slug.as_str(), order.recipient, order.price);
         let to = crate::gift_facts::known_input(self, recipient)?;
-        let invoice = build_resale_invoice(slug, to, price.is_ton(), true, None);
+        let text = crate::gift_facts::text_of_gift(self, &order.message, &order.entities);
+        let invoice = build_resale_invoice(slug, to, price.is_ton(), !order.hide_name, text);
         pay_from_balance(
             self,
             &format!("resale:{slug}"),

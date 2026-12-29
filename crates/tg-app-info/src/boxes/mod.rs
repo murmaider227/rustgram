@@ -525,6 +525,15 @@ pub enum BoxEvent {
         /// `true` if accepted, `false` if declined.
         accepted: bool,
     },
+    /// The chat for a page of the attachment menu ([`PeerListPurpose::AttachBot`]).
+    AttachBotChatChosen {
+        /// The bot.
+        bot_id: PeerId,
+        /// Where its page opens.
+        chat: PeerId,
+        /// What it is started with.
+        start_param: Option<String>,
+    },
     /// User chose a target chat from the `switch_inline` peer picker box.
     SwitchInlinePeerChosen {
         /// Selected destination chat peer id.
@@ -1537,6 +1546,20 @@ fn act_on_box(
                     should_pop = true;
                 }
             }
+            PeerListPurpose::AttachBot {
+                bot_id,
+                start_param,
+                ..
+            } => {
+                if let Some(&chat) = s.selected.first() {
+                    events.push(BoxEvent::AttachBotChatChosen {
+                        bot_id,
+                        chat,
+                        start_param,
+                    });
+                    should_pop = true;
+                }
+            }
             PeerListPurpose::Generic => {
                 should_pop = true;
             }
@@ -2519,6 +2542,9 @@ fn render_box_kind_body(
                         .collect()
                 }
                 PeerListPurpose::SwitchInline {
+                    bot_id, peer_types, ..
+                }
+                | PeerListPurpose::AttachBot {
                     bot_id, peer_types, ..
                 } => filter_switch_inline_peers(all_peers, bot_id, peer_types)
                     .into_iter()

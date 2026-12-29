@@ -58,6 +58,8 @@ pub struct PendingChatOpen {
     pub peer_id: PeerId,
     /// The topic of a group with topics, `MsgId(0)` for the chat itself.
     pub topic_root_id: MsgId,
+    /// Whose direct messages to a channel are opened (`SessionController::showSublist`).
+    pub person: Option<PeerId>,
     /// Target message ID to scroll/jump to (`MsgId::SHOW_AT_END` for bottom).
     pub msg_id: MsgId,
     /// Optional inline reply draft text carried from a native toast.
