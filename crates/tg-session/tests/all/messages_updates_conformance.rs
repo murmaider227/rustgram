@@ -3207,12 +3207,9 @@ async fn read_state_counters_deletes_and_edits_over_wire() {
         .await
         .unwrap();
     assert_eq!(session.history(peer_id).unwrap().unread_mentions_count, 0);
-    assert!(
-        !session
-            .message(FullMsgId::new(peer_id, MsgId(10)))
-            .unwrap()
-            .mentions_me()
-    );
+    // It still is about this account, only no longer unread (`HistoryItem::markMediaAndMentionRead`).
+    let read = session.message(FullMsgId::new(peer_id, MsgId(10))).unwrap();
+    assert!(read.mentions_me() && !read.flags.contains(MessageFlags::MEDIA_IS_UNREAD));
 
     let unread_reactions =
         tl_enums::MessageReactions::MessageReactions(tl_types::MessageReactions {
