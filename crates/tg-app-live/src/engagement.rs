@@ -487,12 +487,22 @@ async fn count_views<C: RpcClient>(
             id: ids.iter().map(|id| id.0).collect(),
             increment: true,
         };
-        let answer = tokio::time::timeout(ENGAGEMENT_RPC_TIMEOUT, rpc.invoke(&request)).await;
+        // On a slow connection the answer comes late, and the views count all the same.
+        let answer = {
+            let mut asked = std::pin::pin!(rpc.invoke(&request));
+            loop {
+                match tokio::time::timeout(ENGAGEMENT_RPC_TIMEOUT, &mut asked).await {
+                    Ok(answer) => break answer,
+                    Err(_) if session.strong_count() == 0 => return,
+                    Err(_) => {}
+                }
+            }
+        };
         let Some(session) = session.upgrade() else {
             return;
         };
         match answer {
-            Ok(Ok(answer)) => {
+            Ok(answer) => {
                 let mut session = session.write().await;
                 let changed = !apply_views(&mut session, peer_id, &ids, answer).is_empty();
                 drop(session);
@@ -500,11 +510,10 @@ async fn count_views<C: RpcClient>(
                     bridge.notify_ui();
                 }
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 let error: InvocationError = error.into();
                 debug!(%error, "views were not counted");
             }
-            Err(_) => debug!("views were not counted: no answer"),
         }
     }
 }

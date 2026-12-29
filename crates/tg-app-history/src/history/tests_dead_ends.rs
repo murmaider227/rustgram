@@ -182,6 +182,22 @@ fn the_translation_settings_are_followed() {
             shown
         );
     }
+
+    // It can have been hidden on another device (`translationFlag() != Flag::Enabled`).
+    for unknown in [true, false] {
+        let mut harness = open(CHANNEL);
+        harness.state_mut().store.ext.translations_unknown = unknown;
+        let widget = &mut harness.state_mut().widget;
+        widget.translate_bar.manually_shown = true;
+        widget.apply_core_settings(&tg_core::CoreSettings {
+            translate_chat_enabled: true,
+            ..tg_core::CoreSettings::default()
+        });
+        harness.step();
+        harness.step();
+        let bar = harness.query_by_label("Translation options");
+        assert_eq!(bar.is_none(), unknown);
+    }
 }
 
 /// Opens the menu of the send button over the text "hi" in the chat `peer`.

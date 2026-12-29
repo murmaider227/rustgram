@@ -3712,6 +3712,19 @@ impl HistoryBackend for LiveSession {
             .ok_or_else(|| "Edited message not found in session.".to_owned())
     }
 
+    fn message_to_edit(&self, peer_id: PeerId, msg_id: MsgId) -> Option<HistoryMessage> {
+        let (home, id) = self.home(peer_id, msg_id);
+        let of = DataFullMsgId::new(to_data_peer(home), to_data_msg(id));
+        let sent = self.read_session(|s| {
+            let message = s.message(of).filter(|m| m.is_restricted())?;
+            Some(crate::convert::message_to_history_message(
+                s,
+                &message.as_sent(),
+            ))
+        })?;
+        Some(self.as_asked(peer_id, msg_id, sent))
+    }
+
     fn begin_edit_message(
         &mut self,
         peer_id: PeerId,
@@ -4822,6 +4835,15 @@ impl HistoryBackend for LiveSession {
         self.mute_topic_until(peer_id, topic_root_id, until)
     }
 
+    fn set_topic_sound_enabled(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        enabled: bool,
+    ) -> Result<(), String> {
+        crate::dialogs_actions::set_topic_sound_enabled(self, peer_id, topic_root_id, enabled)
+    }
+
     fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
         self.delete_topic_history(peer_id, topic_root_id).map(drop)
     }
@@ -5064,6 +5086,38 @@ impl HistoryBackend for LiveSession {
     fn clear_message_translation(&mut self, peer_id: PeerId, msg_id: MsgId) {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.clear_message_translation_live(peer_id, msg_id);
+    }
+
+    fn readers_rules(
+        &self,
+        peer_id: PeerId,
+    ) -> tg_app_core::core_types::dto::engagement::ReadersRules {
+        use tg_app_core::core_types::dto::engagement::ReadersRules;
+        self.read_session(|s| match s.peer(to_data_peer(peer_id)) {
+            Some(Peer::User(user)) => ReadersRules {
+                is_bot: user.is_bot(),
+                is_service_user: user.is_service_user(),
+                read_dates_private: user.flags.contains(tg_data::UserFlags::READ_DATES_PRIVATE),
+                ..ReadersRules::default()
+            },
+            Some(Peer::Chat(group)) => ReadersRules {
+                members: group.count,
+                ..ReadersRules::default()
+            },
+            Some(Peer::Channel(group)) => ReadersRules {
+                participants_hidden: group
+                    .flags
+                    .contains(tg_data::ChannelFlags::PARTICIPANTS_HIDDEN),
+                is_monoforum: group.is_monoforum(),
+                members: group.members_count,
+                ..ReadersRules::default()
+            },
+            None => ReadersRules::default(),
+        })
+    }
+
+    fn peer_translations_known(&self, peer_id: PeerId) -> bool {
+        self.peer_translations_known_live(peer_id)
     }
 
     fn peer_translations_disabled(&self, peer_id: PeerId) -> bool {
@@ -5494,9 +5548,10 @@ impl HistoryBackend for LiveSession {
     // -----------------------------------------------------------------------
 
     fn schedule_message_views_increment(&mut self, peer_id: PeerId, msg_ids: &[MsgId]) {
-        // Only posts of channels count views, and no old group was a channel.
-        let ids = own_ids(msg_ids);
-        crate::engagement::schedule_message_views_increment(self, peer_id, &ids);
+        // Posts that were forwarded into the old group count there.
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            crate::engagement::schedule_message_views_increment(self, home, &ids);
+        }
     }
 
     fn flush_message_views(
@@ -5509,6 +5564,9 @@ impl HistoryBackend for LiveSession {
 
     fn remove_incremented_views(&mut self, peer_id: PeerId) {
         crate::engagement::remove_incremented_views(self, peer_id);
+        if let Some(old) = self.old_group(peer_id) {
+            crate::engagement::remove_incremented_views(self, old);
+        }
     }
 
     fn get_messages_views(
@@ -8975,6 +9033,7 @@ impl LiveSession {
 
 impl NotifyBackend for LiveSession {
     fn poll_events(&mut self) -> Vec<IncomingNotifyEvent> {
+        crate::reaction_notices::tell(self, self.session_id);
         self.bridge.state().drain_notify_events()
     }
 

@@ -604,10 +604,9 @@ impl DemoShell {
             self.stories.close_for_passcode_lock();
         }
 
-        self.notify_tray.set_active_chat(
-            self.controller
-                .active_focused_peer()
-                .zip(self.controller.active_focused_topic()),
+        self.notify_tray.set_read_chats(
+            self.controller.chat_read_now(),
+            self.controller.chats_read_in_windows(),
         );
         self.notify_tray.update_and_render(
             ctx,

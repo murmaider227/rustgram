@@ -446,9 +446,11 @@ pub enum InnerEvent {
         is_video: bool,
     },
     /// "Send Now" of a scheduled message.
-    SendScheduledNow(MsgId),
+    SendScheduledNow(Vec<MsgId>),
     /// "Reschedule" of a scheduled message.
-    Reschedule(MsgId),
+    Reschedule(Vec<MsgId>),
+    /// The header of a scheduled answer: the message it answers is in the chat itself.
+    ShowInChat(MsgId),
     /// A button of the offer under a suggested post (`history_view_suggest_decision.cpp`).
     Offer(crate::history::monoforum::SuggestCardAction),
     /// Sender clicked `"View Photo"` on an outgoing Userpic Suggestion service card.
@@ -811,7 +813,7 @@ impl HistoryInnerWidget {
     /// Server ids are loaded in ascending order with local ids (drafts, messages being sent)
     /// after them, so a binary search finds a loaded server message in `O(log n)`. Whatever it
     /// does not find is looked up by a scan, so the result never depends on that order.
-    fn index_of(&self, id: MsgId) -> Option<usize> {
+    pub(super) fn index_of(&self, id: MsgId) -> Option<usize> {
         index_among(&self.messages, id)
     }
 
@@ -2200,6 +2202,12 @@ impl HistoryInnerWidget {
         self.apply_slice_opening(peer_id, slice, peer_kind, scroll_to_bottom, switching);
     }
 
+    /// The chat was left: its posts count again when it is opened anew
+    /// (`MainWidget::showHistory`, `ViewsManager::removeIncremented`).
+    pub(crate) fn count_posts_again(&mut self) {
+        self.posts_counted = (None, Vec::new());
+    }
+
     /// [`Self::apply_slice`] that may treat the slice as the switch to `peer_id` even when the
     /// view already shows that (still empty) chat while its first page loaded.
     fn apply_slice_opening(
@@ -2227,6 +2235,7 @@ impl HistoryInnerWidget {
         self.media_backlog.clear();
         self.media_watch.dirty = true;
         if switching_peer {
+            self.count_posts_again();
             // `Data::Session::hideShownSpoilers`: another chat hides revealed spoilers again.
             self.text_states.clear();
             self.list.selection.clear();
@@ -2633,6 +2642,13 @@ impl HistoryInnerWidget {
         self.marking_as_read && !self.host_overlay_open
     }
 
+    /// Whether a message that arrives now is seen at once: the list is at its end and somebody
+    /// looks at it (`HistoryWidget::newItemAdded`, `markingMessagesRead`).
+    #[must_use]
+    pub fn reads_new_messages(&self) -> bool {
+        self.is_marking_as_read() && (self.pending_scroll_to_bottom || self.is_at_history_bottom())
+    }
+
     /// Synchronizes unread counter and inbox read watermark from a live `HistoryUpdated` event.
     ///
     /// Matches tdesktop's `History::inboxRead` (`history.cpp:2286-2304`): updating the unread
@@ -2737,7 +2753,8 @@ impl HistoryInnerWidget {
             self.layout_cache.remove(id);
             self.media_backlog.remove(id);
         }
-        self.media_runtime.stop_deleted(msg_ids);
+        self.media_runtime
+            .stop_deleted(msg_ids, self.is_scheduled());
         let is_group = matches!(peer_kind, PeerKind::Group);
         let items: Vec<HistoryListItem> = self
             .messages
@@ -3616,20 +3633,30 @@ impl HistoryInnerWidget {
                 // other one when its middle is seen.
                 self.posts_shown.clear();
                 for v in &visible_paint {
-                    let msg = &self.messages[v.index];
-                    if msg.views.is_none() || !msg.id.is_regular() {
-                        continue;
-                    }
-                    let middle = v.top + (v.bottom - v.top) / 2;
-                    let is_shown = if !msg.outgoing && msg.id > self.last_inbox_read_sent {
-                        crate::history::marking_read::unread_item_shown(
-                            broadcast, v.top, v.bottom, vis_top, vis_bottom,
-                        )
-                    } else {
-                        vis_top <= middle && middle <= vis_bottom
+                    let is_shown = |msg: &HistoryMessage, top: i32| {
+                        if msg.views.is_none() || !msg.id.is_regular() {
+                            return false;
+                        }
+                        let middle = top + (v.bottom - top) / 2;
+                        if !msg.outgoing && msg.id > self.last_inbox_read_sent {
+                            crate::history::marking_read::unread_item_shown(
+                                broadcast, top, v.bottom, vis_top, vis_bottom,
+                            )
+                        } else {
+                            vis_top <= middle && middle <= vis_bottom
+                        }
                     };
-                    if is_shown {
+                    let msg = &self.messages[v.index];
+                    if is_shown(msg, v.top) {
                         self.posts_shown.push(msg.id);
+                    }
+                    // The other parts of an album are views without a height below the one that
+                    // draws them (`Element::HiddenByGroup`).
+                    let parts = self.albums.of(msg.id).map(|view| &view.parts);
+                    for part in parts.into_iter().flatten().map(|part| &part.message) {
+                        if part.id != msg.id && is_shown(part, v.bottom) {
+                            self.posts_shown.push(part.id);
+                        }
                     }
                 }
                 self.media_runtime.begin_frame(now_ms);
@@ -4036,7 +4063,9 @@ impl HistoryInnerWidget {
                                 let paused_chat_effects =
                                     !self.media_runtime.policy.allows_chat_effects();
                                 let find = |id| {
-                                    index_among(&self.messages, id).map(|i| &self.messages[i])
+                                    // What a scheduled message answers is not in this list.
+                                    let at = index_among(&self.messages, id);
+                                    at.filter(|_| !scheduled).map(|i| &self.messages[i])
                                 };
                                 let captioned = album_parts.as_ref().and_then(|parts| {
                                     let mut parts = parts.iter().map(|part| &part.message);
@@ -4918,7 +4947,13 @@ impl HistoryInnerWidget {
         if window_focused && !self.is_scheduled() && !self.posts_shown.is_empty() {
             let (peer_id, counted) = &mut self.posts_counted;
             let is_opened = *peer_id != Some(self.peer_id);
-            if is_opened && self.owner.is_none() {
+            // Comments and topics are a part of the chat they were opened from.
+            if is_opened
+                && self
+                    .owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.place.is_chat())
+            {
                 backend.remove_incremented_views(self.peer_id);
             }
             if is_opened || *counted != self.posts_shown {
@@ -4964,7 +4999,10 @@ impl HistoryInnerWidget {
         }
 
         // Handle reply-header jump clicks.
-        if let Some((from, tid)) = jump_to_msg {
+        if let Some((_, tid)) = jump_to_msg.filter(|_| scheduled) {
+            // A number of this list is another message.
+            events.push(InnerEvent::ShowInChat(tid));
+        } else if let Some((from, tid)) = jump_to_msg {
             // `HistoryWidget::pushReplyReturn`.
             self.reply_returns.push(from);
             self.jump_to_message(tid, backend, peer.summary.kind, now_ms);
@@ -4997,7 +5035,8 @@ impl HistoryInnerWidget {
             // An answer about the menu that was open before has no place in this one.
             self.context_menu_waits = None;
             self.context_menu_engagement = menu_msg.filter(|_| !scheduled).map(|m| {
-                let (info, ask) = ContextMenuEngagementInfo::begin(peer, m, now_unix_secs);
+                let rules = backend.readers_rules(peer.summary.id);
+                let (info, ask) = ContextMenuEngagementInfo::begin(peer, rules, m, now_unix_secs);
                 self.context_menu_waits = ask.map(|ask| Later::read_in_chat(&*backend, ask));
                 info
             });
@@ -5075,6 +5114,15 @@ impl HistoryInnerWidget {
                     every("forward"),
                     every("delete"),
                 );
+                if scheduled && upon == UponSelected::Items {
+                    let can_move =
+                        selected.len() <= copy_selection::RESCHEDULE_LIMIT && every("reschedule");
+                    copy_selection::add_scheduled_selected(
+                        &mut items,
+                        every("send_now"),
+                        can_move.then_some(selected.len()),
+                    );
+                }
             }
             let allows_forwarding = backend.peer_allows_forwarding(self.peer_id);
             copy_restriction::drop_restricted_copy_items(
@@ -5158,8 +5206,18 @@ impl HistoryInnerWidget {
                     "poll_voters" => events.push(InnerEvent::OpenPollVoters(target_id)),
                     "retract_vote" => events.push(InnerEvent::RetractPollVote(target_id)),
                     "stop_poll" => events.push(InnerEvent::StopPoll(target_id)),
-                    "send_now" => events.push(InnerEvent::SendScheduledNow(target_id)),
-                    "reschedule" => events.push(InnerEvent::Reschedule(target_id)),
+                    "send_now" => {
+                        let part = self.context_menu_part.map(|part| vec![part]);
+                        let ids = part.unwrap_or_else(|| group_ids.clone());
+                        events.push(InnerEvent::SendScheduledNow(ids));
+                    }
+                    "reschedule" => events.push(InnerEvent::Reschedule(vec![target_id])),
+                    copy_selection::MENU_ID_SEND_NOW_SELECTED => {
+                        events.push(InnerEvent::SendScheduledNow(selected.clone()));
+                    }
+                    copy_selection::MENU_ID_RESCHEDULE_SELECTED => {
+                        events.push(InnerEvent::Reschedule(selected.clone()));
+                    }
                     "reply" => events.push(InnerEvent::Reply(part_id)),
                     "draw_to_reply" => events.push(InnerEvent::DrawToReply(part_id)),
                     "reply_quote" => {
@@ -7524,7 +7582,6 @@ pub(super) fn build_context_menu_items(
     }
 
     if msg.outgoing
-        && !msg.extra.restricted
         && (!msg.text.is_empty() || msg.extra.rich_message.is_some())
         && peer.summary.can_send
     {

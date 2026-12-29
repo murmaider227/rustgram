@@ -76,6 +76,7 @@ macro_rules! with_shared_session {
     }};
 }
 
+mod direct_messages;
 mod forum_topics;
 mod retries;
 mod sync;
@@ -690,6 +691,7 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
             dialog_entries: None,
             dialog_entry_retries: retries::Retries::default(),
             topics: forum_topics::TopicRequests::default(),
+            direct: direct_messages::DirectRequests::default(),
             folder_peers: crate::folder_peers::FolderPeerWatch::default(),
             dialogs_pages: HashMap::new(),
             dialogs_refetch: false,
@@ -1617,6 +1619,8 @@ struct SessionActor<C: RpcClient> {
     dialog_entry_retries: retries::Retries,
     /// Requests for the topics the chat list counts ([`forum_topics`]).
     topics: forum_topics::TopicRequests,
+    /// Requests for the people the chat list counts ([`direct_messages`]).
+    direct: direct_messages::DirectRequests,
     /// Chats that folders changed during the session include (TGB-2898).
     folder_peers: crate::folder_peers::FolderPeerWatch,
     /// Folders with a dialogs page on its way, and the `LoadDialogsPage` callers waiting for
@@ -1847,6 +1851,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 on_heap(|| self.start_dialog_entries_request()).await;
             }
             on_heap(|| self.start_topics_request()).await;
+            on_heap(|| self.start_direct_request()).await;
             let next_updates_deadline = self.updates.next_deadline().map(|deadline_ms| {
                 tokio::time::Instant::from_std(self.started_at + Duration::from_millis(deadline_ms))
             });
@@ -1986,6 +1991,11 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 topics = self.topics.running.join_next(), if !self.topics.running.is_empty() => {
                     if let Some(topics) = topics {
                         on_heap(|| self.apply_topics(topics)).await;
+                    }
+                }
+                people = self.direct.running.join_next(), if !self.direct.running.is_empty() => {
+                    if let Some(people) = people {
+                        on_heap(|| self.apply_direct(people)).await;
                     }
                 }
             }

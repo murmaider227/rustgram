@@ -150,7 +150,9 @@ impl CreateGroupBoxState {
                 Ok(id)
             }
             Err(err) => {
-                self.error = Some(tg_app_core::user_error::box_error("create chat", &err));
+                let told = tg_app_core::user_error::people_not_added(&err, false).into_text();
+                self.error =
+                    told.or_else(|| Some(tg_app_core::user_error::box_error("create chat", &err)));
                 Err(err)
             }
         }

@@ -174,14 +174,18 @@ pub fn theme_sync(site: &str, raw: &str) -> UserFacingError {
 }
 
 /// Saving an edited cloud theme (`window/themes/window_theme_editor_box.cpp:918-939`). Title and
-/// link errors mark the fields in tdesktop; here they show the error type.
+/// link errors mark the fields in tdesktop; here a sentence says which one it is.
 #[must_use]
 pub fn save_cloud_theme(raw: &str) -> UserFacingError {
     let failure = ApiFailure::parse("account.createTheme/updateTheme", raw);
     if failure.is("THEME_SLUG_OCCUPIED") {
         toast(tr::lng_create_channel_link_occupied())
+    } else if failure.is("THEME_SLUG_INVALID") {
+        toast(tr::lng_create_channel_link_invalid())
+    } else if failure.is("THEME_TITLE_INVALID") {
+        toast("This name can't be used for a theme.".to_owned())
     } else if failure.is("THEME_FILE_INVALID") {
-        UserFacingError::Silent
+        toast(tr::lng_theme_preview_invalid())
     } else {
         error_type_toast("account.createTheme/updateTheme", raw)
     }

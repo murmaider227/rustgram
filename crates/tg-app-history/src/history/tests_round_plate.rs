@@ -36,6 +36,7 @@ fn reply_to(id: i32) -> ReplyHeader {
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     }
 }

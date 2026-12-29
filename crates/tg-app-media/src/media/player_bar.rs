@@ -334,6 +334,24 @@ impl AudioPlayerBar {
         self.visible && !self.player.is_taken_over()
     }
 
+    /// Messages were deleted, those that `is_gone` names (`Instance::setSession`, `itemRemoved`):
+    /// the bar closes unless something else is left to play.
+    pub fn forget_deleted(&mut self, is_gone: impl Fn(&AudioMsgId) -> bool) {
+        if !self.player.forget_deleted(is_gone) {
+            return;
+        }
+        let left = [AudioType::Voice, AudioType::Song]
+            .into_iter()
+            .find(|&kind| !self.player.get_state(kind).state.is_stopped_or_stopping());
+        match left {
+            Some(kind) => {
+                self.active_type = kind;
+                self.voice_is_active = kind == AudioType::Voice;
+            }
+            None => self.close(),
+        }
+    }
+
     /// Follows what happened without this bar: a track that ended, or one that another chat, window
     /// or account started, which leaves nothing to show here (`Media::Player::Instance` is one).
     pub fn settle(&mut self) {

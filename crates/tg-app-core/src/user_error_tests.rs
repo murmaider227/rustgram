@@ -180,6 +180,18 @@ fn screen_sites_follow_tdesktop() {
         save_cloud_theme(&rpc(400, "THEME_SLUG_OCCUPIED")),
         UserFacingError::Toast(tr::lng_create_channel_link_occupied())
     );
+    // Each says which field is wrong.
+    let theme = |name| save_cloud_theme(&rpc(400, name)).into_text();
+    let general = Some(tr::lng_passkey_cable_error_title());
+    let told = [
+        "THEME_TITLE_INVALID",
+        "THEME_SLUG_INVALID",
+        "THEME_FILE_INVALID",
+    ]
+    .map(theme);
+    assert!(told.iter().all(|text| text.is_some() && *text != general));
+    assert_eq!(told[1], Some(tr::lng_create_channel_link_invalid()));
+    assert_eq!(told[2], Some(tr::lng_theme_preview_invalid()));
     assert_eq!(
         share_theme_or_qr("t", &rpc(420, "FLOOD_WAIT_3")),
         UserFacingError::Toast(tr::lng_flood_error())
@@ -553,4 +565,102 @@ fn no_text_of_the_interface_has_the_words_of_a_programmer() {
     }
     assert!(read > 300, "only {read} files were read");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `CanSendStoryFromError`, `ShowCanSendStoryError`.
+#[test]
+fn a_refused_story_says_what_is_missing_or_too_much() {
+    let free = StoryPoster {
+        premium_possible: true,
+        ..StoryPoster::default()
+    };
+    let premium = StoryPoster {
+        is_premium: true,
+        ..free
+    };
+    let told = |name: &str, poster| story_refused(&rpc(400, name), poster);
+    for (name, free_limit, premium_limit) in [
+        ("STORIES_TOO_MUCH", "50", "100"),
+        ("STORY_SEND_FLOOD_WEEKLY_1795400000", "7", "70"),
+        ("STORY_SEND_FLOOD_MONTHLY_1795400000", "30", "300"),
+    ] {
+        let text = told(name, free);
+        assert!(
+            text.contains(free_limit) && text.contains("Premium"),
+            "{text}"
+        );
+        let text = told(name, premium);
+        assert!(
+            text.contains(premium_limit) && !text.contains("Premium"),
+            "{text}"
+        );
+        // Nothing is offered where it is not sold.
+        let text = told(name, StoryPoster::default());
+        assert!(
+            text.contains(free_limit) && !text.contains("Premium"),
+            "{text}"
+        );
+    }
+    assert!(told("PREMIUM_ACCOUNT_REQUIRED", free).contains("Premium"));
+    let group = StoryPoster {
+        is_group: true,
+        ..free
+    };
+    assert_eq!(
+        told("BOOSTS_REQUIRED", free),
+        tr::lng_story_boosts_required()
+    );
+    assert_eq!(
+        told("BOOSTS_REQUIRED", group),
+        tr::lng_story_boosts_required_group()
+    );
+    let texts = ["MEDIA_INVALID", "PEER_FLOOD"].map(|name| told(name, free));
+    assert!(
+        texts
+            .iter()
+            .all(|text| !text.is_empty() && !text.contains("_"))
+    );
+}
+
+/// `ShowAddParticipantsError`, `PeerFloodErrorText`.
+#[test]
+fn people_who_were_not_added_are_not_people_one_cannot_write_to() {
+    let raw = rpc(400, "PEER_FLOOD");
+    let more = tr::lng_cant_more_info();
+    for (to_channel, expected) in [
+        (false, tr::lng_cant_invite_not_contact(&more)),
+        (true, tr::lng_cant_send_to_not_contact(&more)),
+    ] {
+        let told = people_not_added(&raw, to_channel);
+        assert!(matches!(told, UserFacingError::InformRich { .. }), "a link");
+        assert_eq!(told.into_text(), Some(expected));
+    }
+    let privacy = people_not_added(&rpc(403, "USER_PRIVACY_RESTRICTED"), false);
+    assert_eq!(privacy.into_text(), Some(tr::lng_cant_invite_privacy()));
+}
+
+#[test]
+fn a_private_channel_is_not_called_a_group() {
+    let raw = rpc(400, "CHANNEL_PRIVATE");
+    let told = |target| send_message(&raw, target).into_text();
+    assert_eq!(
+        told(SendTarget::Channel),
+        Some(tr::lng_channel_not_accessible())
+    );
+    assert_eq!(
+        told(SendTarget::Group),
+        Some(tr::lng_group_not_accessible())
+    );
+    // Where nobody knows which one it is.
+    let general = group_setting(&raw).into_text().expect("text");
+    assert_eq!(general, tr::lng_restore_windows_unavailable());
+}
+
+#[test]
+fn who_takes_no_voice_messages_is_named() {
+    let raw = rpc(400, "VOICE_MESSAGES_FORBIDDEN");
+    let told = |name| send_message_to(&raw, SendTarget::User, name).into_text();
+    let named = told(Some("Mira"));
+    assert_eq!(named, Some(tr::lng_restricted_send_voice_messages("Mira")));
+    assert_eq!(told(None), Some(tr::lng_cant_do_this()));
 }

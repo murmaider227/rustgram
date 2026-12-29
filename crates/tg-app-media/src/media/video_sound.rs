@@ -156,15 +156,20 @@ impl ViewerSound {
         }
     }
 
-    /// Pauses voice messages and music while a video with sound plays
-    /// (`OverlayWidget::playbackPauseMusic`).
-    fn pause_music(mixer: &mut MixerCore) {
-        for audio_type in [AudioType::Voice, AudioType::Song] {
-            let state = mixer.current_state(audio_type);
-            if !state.state.is_stopped() && !state.state.is_paused() {
-                mixer.pause(state.id, false);
+    fn play_or_pause(&mut self, playing: bool) {
+        self.playing = playing;
+        if self.started {
+            let mut mixer = self.out.lock();
+            if playing {
+                mixer.resume(self.id, true);
+            } else {
+                mixer.pause(self.id, true);
             }
         }
+        if playing && self.started {
+            self.out.ensure_device();
+        }
+        self.start_when_ready();
     }
 }
 
@@ -182,24 +187,23 @@ impl PlayerAudio for ViewerSound {
     }
 
     fn set_playing(&mut self, playing: bool) {
-        self.playing = playing;
-        {
+        if playing {
+            // Music of any chat, window and account (`OverlayWidget::playbackPauseMusic`).
+            tg_audio::pause_music();
             let mut mixer = self.out.lock();
-            if playing {
-                Self::pause_music(&mut mixer);
-            }
-            if self.started {
-                if playing {
-                    mixer.resume(self.id, true);
-                } else {
-                    mixer.pause(self.id, true);
+            for audio_type in [AudioType::Voice, AudioType::Song] {
+                let state = mixer.current_state(audio_type);
+                if !state.state.is_stopped() && !state.state.is_paused() {
+                    mixer.pause(state.id, false);
                 }
             }
         }
-        if playing && self.started {
-            self.out.ensure_device();
-        }
-        self.start_when_ready();
+        self.play_or_pause(playing);
+    }
+
+    fn go_on(&mut self) {
+        // Music that the person started over the video goes on.
+        self.play_or_pause(true);
     }
 
     fn set_speed(&mut self, speed: f64) {
@@ -341,5 +345,52 @@ mod tests {
                 .is_stopped(),
             "closing the video stops its sound"
         );
+    }
+
+    /// A player of another window or account, with its own mixer, that plays a song.
+    fn player_elsewhere() -> tg_audio::PlayerInstance {
+        let source = Arc::new(tg_audio::MemoryAudioSource::new());
+        let song = AudioMsgId {
+            document_id: tg_audio::DocumentId(41),
+            audio_type: AudioType::Song,
+            duration_ms: 5_000,
+            ..AudioMsgId::default()
+        };
+        let wav = tg_audio::encode_wav_pcm_s16le(&vec![900; 48_000 * 2 * 5], 48_000, 2);
+        source.insert(song.document_id, wav, Some("wav".to_owned()));
+        let mut player = tg_audio::PlayerInstance::new(
+            Arc::new(Mutex::new(MixerCore::new())),
+            None,
+            source,
+            Arc::new(tg_audio::InMemoryPositionStore::new()),
+            Arc::new(tg_audio::InMemoryPlaylistProvider::new()),
+        );
+        player.play_item(song, None).expect("the song plays");
+        player
+    }
+
+    #[test]
+    fn a_video_pauses_music_wherever_it_plays_and_only_when_somebody_starts_it() {
+        let mut elsewhere = player_elsewhere();
+        let is_paused = |player: &tg_audio::PlayerInstance| {
+            player
+                .get_state(AudioType::Song)
+                .state
+                .is_paused_or_pausing()
+        };
+        assert!(!is_paused(&elsewhere));
+        let mixer = Arc::new(Mutex::new(MixerCore::new()));
+        let mut sound = VideoSoundOutput::new(mixer, None).player_audio();
+        sound.set_playing(true);
+        assert!(is_paused(&elsewhere));
+
+        // The person wants the song after all, and the video waits for its data meanwhile.
+        elsewhere.play(AudioType::Song).expect("again");
+        sound.set_playing(false);
+        sound.go_on();
+        assert!(!is_paused(&elsewhere));
+        sound.set_playing(false);
+        sound.set_playing(true);
+        assert!(is_paused(&elsewhere));
     }
 }

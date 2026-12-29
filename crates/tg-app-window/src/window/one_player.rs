@@ -123,6 +123,7 @@ impl WindowController {
                 }
             });
         });
+        self.media_overlay_mut().set_in_call(in_call);
     }
 
     /// Opens the message of the player that was clicked: it can be of another account
@@ -187,6 +188,32 @@ impl WindowController {
         }
     }
 
+    /// Messages of `account` were deleted: what plays of them stops, in whichever chat or window,
+    /// and whether the chat is open or not. `own` is the account of this window.
+    pub fn stop_deleted(&mut self, own: i32, account: i32, deleted: &[(PeerId, MsgId)]) {
+        if deleted.is_empty() {
+            return;
+        }
+        let deleted: std::collections::HashSet<_> = deleted.iter().copied().collect();
+        let own_deleted = own == account;
+        if own_deleted
+            && let Some(pip) = self.pip_message()
+            && deleted.contains(&pip)
+        {
+            self.close_pip();
+        }
+        self.with_main_and_backend(|main, backend| {
+            stop_deleted_in(main, own, account, &deleted, backend);
+        });
+        let mut views = std::mem::take(&mut self.shell_extras_mut().saved_windows.lists.views);
+        self.with_main_and_backend(|_, backend| {
+            for view in views.values_mut() {
+                stop_deleted_in(view, own, account, &deleted, backend);
+            }
+        });
+        self.shell_extras_mut().saved_windows.lists.views = views;
+    }
+
     /// `account` is gone, and so is what plays of it.
     pub fn stop_player_of(&mut self, account: i32) {
         self.with_windows_and_main(SavedWindowsManager::bring_player_home);
@@ -195,6 +222,27 @@ impl WindowController {
             main.stop_player();
         }
     }
+}
+
+fn stop_deleted_in(
+    view: &mut HistoryWidget,
+    own: i32,
+    account: i32,
+    deleted: &std::collections::HashSet<(PeerId, MsgId)>,
+    backend: &dyn tg_app_core::history::backend::HistoryBackend,
+) {
+    let runtime = view.media_runtime_mut();
+    runtime.stop_deleted_of(|visiting, id| {
+        let Ok(msg_id) = i32::try_from(id.msg.0) else {
+            return false;
+        };
+        let shown = (PeerId(id.peer.0), MsgId(msg_id));
+        match visiting {
+            Some(of) => of == account && deleted.contains(&shown),
+            // A message of the old group has another number in the supergroup.
+            None => own == account && deleted.contains(&backend.message_home(shown.0, shown.1)),
+        }
+    });
 }
 
 #[cfg(test)]

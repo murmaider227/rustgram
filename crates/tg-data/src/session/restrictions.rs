@@ -68,6 +68,34 @@ impl Message {
             .is_some_and(|restrictions| restrictions.hidden.is_some())
     }
 
+    /// The message with the content a restriction hides (`HistoryItem::originalText`,
+    /// `HistoryItem::media`): what its author edits. Never for showing.
+    #[must_use]
+    pub fn as_sent(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.is_restricted() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut sent = self.clone();
+        if let Some((content, flags)) = sent.restrictions.take().and_then(|r| r.hidden) {
+            sent.content = content;
+            sent.flags.remove(CONTENT_FLAGS);
+            sent.flags.insert(flags);
+        }
+        std::borrow::Cow::Owned(sent)
+    }
+
+    /// Sets the text the message was edited to. A restriction still hides it.
+    pub fn set_sent_text(&mut self, new_text: TextWithEntities) {
+        let hidden = self.restrictions.as_deref_mut();
+        let content = match hidden.and_then(|r| r.hidden.as_mut()) {
+            Some((content, _)) => content,
+            None => &mut self.content,
+        };
+        if let MessageContent::Regular { text, .. } = content {
+            *text = new_text;
+        }
+    }
+
     /// Hides or shows the content for the `ignored` reasons and for `chat`, the reason why the
     /// whole chat cannot be shown. Returns whether that changed.
     pub(super) fn apply_restrictions(&mut self, ignored: &[String], chat: Option<&str>) -> bool {

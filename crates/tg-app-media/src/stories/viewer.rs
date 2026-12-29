@@ -26,6 +26,7 @@ use tg_stories::{
     VIEWS_MENU_ADD_PER_PAGE, ViewerConfig, ViewerEvent,
 };
 
+use crate::stories::NOTE_SECS;
 use crate::stories::areas::{paint_story_areas, reaction_display_text};
 use crate::stories::backend::{PeerProfile, StoriesBackend};
 use crate::stories::boxes::{
@@ -39,6 +40,7 @@ use crate::stories::layout::{
 use crate::stories::media_loader::StoryMediaCache;
 use crate::stories::strip::paint_avatar_circle;
 use tg_app_core::stories::backend::ask_stories;
+use tg_app_core::ui_toast::Notes;
 use tg_app_core::user_error;
 use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
@@ -67,6 +69,10 @@ pub struct StoryViewerOverlay {
     reply_has_focus: bool,
     /// The menu lay over the story when this frame began: a click only closes it.
     under_menu: bool,
+    in_call: bool,
+    last_frame_ms: i64,
+    /// The story that a call paused goes on after it (`resumeOnCallEnd`).
+    paused_by_call: Option<FullStoryId>,
     /// The story the reply is for.
     draft_of: Option<FullStoryId>,
     /// Replies to other stories that were typed or not sent.
@@ -81,7 +87,7 @@ pub struct StoryViewerOverlay {
     press_started_ms: Option<i64>,
     press_started_pos: Option<Pos2>,
     modal: Option<StoryModalBox>,
-    toast_text: Option<(String, i64)>,
+    notes: Notes,
     edit_story_requested: Option<FullStoryId>,
     premium_requested: bool,
     /// A link, place or post clicked in the story, for the window to open.
@@ -125,6 +131,9 @@ impl StoryViewerOverlay {
             reply_draft: String::new(),
             reply_has_focus: false,
             under_menu: false,
+            in_call: false,
+            last_frame_ms: 0,
+            paused_by_call: None,
             draft_of: None,
             other_drafts: HashMap::new(),
             waits_for_stealth: false,
@@ -136,7 +145,7 @@ impl StoryViewerOverlay {
             press_started_ms: None,
             press_started_pos: None,
             modal: None,
-            toast_text: None,
+            notes: Notes::default(),
             edit_story_requested: None,
             premium_requested: false,
             link_requested: None,
@@ -333,6 +342,22 @@ impl StoryViewerOverlay {
         self.pending_video_stream.take()
     }
 
+    /// A call begins or ends: the video of a story that plays waits for its end.
+    pub(super) fn set_in_call(&mut self, in_call: bool, has_sound: bool) {
+        if std::mem::replace(&mut self.in_call, in_call) == in_call {
+            return;
+        }
+        let now_ms = self.last_frame_ms;
+        let paused_before = self.paused_by_call.take();
+        let shown = self.controller.shown_id();
+        if in_call && has_sound && !self.controller.is_explicitly_paused() {
+            self.controller.toggle_paused(true, now_ms);
+            self.paused_by_call = shown;
+        } else if !in_call && shown.is_some() && shown == paused_before {
+            self.controller.toggle_paused(false, now_ms);
+        }
+    }
+
     /// Returns `true` when the fullscreen story viewer is open.
     #[must_use]
     pub const fn is_open(&self) -> bool {
@@ -359,7 +384,7 @@ impl StoryViewerOverlay {
     /// Returns the currently visible toast message, if any.
     #[must_use]
     pub fn active_toast(&self) -> Option<&str> {
-        self.toast_text.as_ref().map(|(s, _)| s.as_str())
+        self.notes.last()
     }
 
     /// Takes a pending `"Edit story..."` request triggered from the header menu, if any.
@@ -527,6 +552,7 @@ impl StoryViewerOverlay {
             return;
         };
 
+        self.last_frame_ms = now_ms;
         // Sync window focus state into controller pause state machine.
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.controller.set_window_active(window_focused, now_ms);
@@ -536,13 +562,6 @@ impl StoryViewerOverlay {
         }
         if let Some(text) = self.copy_requested.take() {
             ctx.copy_text(text);
-        }
-
-        // Expire transient toast banner.
-        if let Some((_, until_ms)) = &self.toast_text
-            && now_ms >= *until_ms
-        {
-            self.toast_text = None;
         }
 
         // Advance sibling horizontal slide animation smoothly toward 0.
@@ -619,6 +638,7 @@ impl StoryViewerOverlay {
                 self.sibling_slide_offset = -54.0;
             } else if ctx.input(|i| i.key_pressed(Key::Space)) {
                 let paused = !self.controller.is_explicitly_paused();
+                self.paused_by_call = None;
                 self.controller.toggle_paused(paused, now_ms);
             } else if ctx.input(|i| i.key_pressed(Key::M)) {
                 self.toggle_muted(media_cache, shown_id);
@@ -790,7 +810,7 @@ impl StoryViewerOverlay {
                 }
 
                 // 10. Toast notification banner at bottom.
-                if let Some((msg, _)) = &self.toast_text {
+                if let Some(msg) = self.notes.at(now_ms as f64 / 1000.0) {
                     paint_viewer_toast(&painter, viewport, msg);
                 }
             });
@@ -1114,9 +1134,9 @@ impl StoryViewerOverlay {
         paint_avatar_circle(painter, up_c, up_r, &profile, up_r * 0.65);
 
         let name = if sibling.is_self {
-            "My Story"
+            tg_lang::tr::lng_stories_my_name()
         } else {
-            &profile.short_name
+            profile.short_name.clone()
         };
         let opacity = if resp.hovered() { 255 } else { 215 };
         painter.text(
@@ -1526,10 +1546,15 @@ impl StoryViewerOverlay {
             String::new()
         };
         let verified = if profile.is_verified { " \u{2713}" } else { "" };
+        let name = if profile.is_self {
+            tg_lang::tr::lng_stories_my_name()
+        } else {
+            profile.name.clone()
+        };
         painter.text(
             Pos2::new(name_x, header_rect.top() + 12.0),
             Align2::LEFT_CENTER,
-            format!("{}{verified}{counter}", profile.name),
+            format!("{name}{verified}{counter}"),
             FontId::proportional(13.5),
             Color32::WHITE,
         );
@@ -1643,6 +1668,7 @@ impl StoryViewerOverlay {
                 })
                 .clicked()
             {
+                self.paused_by_call = None;
                 self.controller.toggle_paused(!paused, now_ms);
             }
         }
@@ -2460,7 +2486,7 @@ impl StoryViewerOverlay {
         let Some(message) = tg_app_core::user_error::visible_toast_text(message.into()) else {
             return;
         };
-        self.toast_text = Some((message, now_ms + 3_200));
+        self.notes.show(message, NOTE_SECS, now_ms as f64 / 1000.0);
     }
 }
 

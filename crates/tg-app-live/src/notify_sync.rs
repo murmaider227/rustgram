@@ -226,6 +226,21 @@ pub(crate) fn want_settings_of(session: &Session, msg: &Message, state: &LiveBri
     }
 }
 
+/// The same for who reacted or voted: only their own settings decide (`reactionOrVoteSender`).
+pub(crate) fn want_settings_of_sender(
+    session: &Session,
+    sender: DataPeerId,
+    state: &LiveBridgeState,
+) {
+    if session.peer(sender).is_none() || session.peer_notify_known(sender) {
+        return;
+    }
+    let requests = state.notify_peer_requests.lock();
+    if requests.is_ok_and(|mut requests| requests.want(sender)) {
+        state.bump_notify_settings();
+    }
+}
+
 /// The settings of a topic were changed on another device. One that is not loaded is known here by
 /// the answer to an earlier question only, which is old now.
 pub(crate) fn topic_settings_changed(

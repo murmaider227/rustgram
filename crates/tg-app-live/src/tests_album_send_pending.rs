@@ -226,6 +226,7 @@ fn album_request(live: &LiveSession, names: &[&str]) -> SendMessageExtended {
                 stripped_thumb: None,
                 fallback_rgb: ([0x40, 0x80, 0xC0], [0x20, 0x40, 0x60]),
                 video_duration_secs: None,
+                is_gif: false,
                 label: (*name).to_owned(),
             }
         })
@@ -480,15 +481,23 @@ fn a_file_cancelled_during_the_upload_leaves_the_album_and_the_rest_is_sent() {
         &mut live,
         uploads[1].upload_id
     ));
+    // It goes at once and not when the others are up.
+    let left: Vec<MsgId> = local_bubbles(&live, h.bob_peer)
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(left, [pending[0].id, pending[2].id]);
+    let mut updates = live.drain_history_updates(h.bob_peer);
+    assert!(updates.iter().any(|u| matches!(
+        u,
+        HistoryLiveUpdate::MessagesDeleted(ids) if ids.contains(&pending[1].id)
+    )));
     server.open();
 
     assert!(live.wait_media_sends(TEST_TIMEOUT));
-    let updates = drain_until(&mut live, h.bob_peer, |all| {
+    updates.extend(drain_until(&mut live, h.bob_peer, |all| {
         count_sent(all) == 2
-            && all
-                .iter()
-                .any(|u| matches!(u, HistoryLiveUpdate::MessagesDeleted(_)))
-    });
+    }));
     assert_eq!(server.uploaded(), ["a.jpg", "c.jpg"]);
     assert_eq!(server.sent(), [Sent::Album(vec![7_001, 7_002])]);
     assert!(
@@ -507,6 +516,42 @@ fn a_file_cancelled_during_the_upload_leaves_the_album_and_the_rest_is_sent() {
         "a cancel is not a failure: {updates:?}"
     );
 
+    h.shutdown();
+}
+
+/// `SendingAlbum::removeItem`: the text of the album stays when the file that has it is cancelled.
+#[test]
+fn the_caption_of_an_album_goes_to_the_next_file() {
+    let h = UploadTestHarness::start();
+    let server = serve(&h, None, None);
+    let mut live = h.live.clone();
+    send_at_once(
+        &mut live,
+        h.bob_peer,
+        album_request(&h.live, &["a.jpg", "b.jpg", "c.jpg"]),
+    );
+    let uploads = HistoryBackend::pending_media_uploads(&live, h.bob_peer);
+    assert!(HistoryBackend::cancel_media_upload(
+        &mut live,
+        uploads[0].upload_id
+    ));
+    let shown: Vec<String> = local_bubbles(&live, h.bob_peer)
+        .iter()
+        .map(|m| m.text.text.clone())
+        .collect();
+    assert_eq!(shown, ["Album caption", ""]);
+    server.open();
+    assert!(live.wait_media_sends(TEST_TIMEOUT));
+    let sent = h
+        .fake
+        .recorded_calls_of(tl_fns::messages::SendMultiMedia::CONSTRUCTOR_ID);
+    let request = tl_fns::messages::SendMultiMedia::from_bytes(&sent[0]).expect("parses");
+    let texts: Vec<&str> = request
+        .multi_media
+        .iter()
+        .map(|tl_enums::InputSingleMedia::InputSingleMedia(m)| m.message.as_str())
+        .collect();
+    assert_eq!(texts, ["Album caption", ""]);
     h.shutdown();
 }
 

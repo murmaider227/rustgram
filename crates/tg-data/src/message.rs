@@ -454,6 +454,8 @@ pub struct PollAnswerVoters {
     pub chosen: bool,
     /// Whether this option is the correct quiz answer.
     pub correct: bool,
+    /// Who chose it lately (`PollAnswer::recentVoters`).
+    pub recent_voters: Vec<PeerId>,
 }
 
 /// Aggregated poll voting results.
@@ -514,6 +516,8 @@ pub struct PollData {
     pub multiple_choice: bool,
     /// Whether this poll is a quiz with a correct answer.
     pub quiz: bool,
+    /// Whether this account made the poll (`PollData::creator`).
+    pub creator: bool,
     /// Optional countdown duration in seconds.
     pub close_period: Option<i32>,
     /// Optional close timestamp.
@@ -529,6 +533,35 @@ pub struct PollData {
 }
 
 impl PollData {
+    /// Who voted lately and is not in `before`, with the text of the answer, in the order of the
+    /// answers. Nobody when this account did not make the poll.
+    #[must_use]
+    pub fn new_voters(&self, before: &[PeerId], own: PeerId) -> Vec<(PeerId, String)> {
+        let mut new: Vec<(PeerId, String)> = Vec::new();
+        for answer in self.answers.iter().filter(|_| self.creator) {
+            let result = self.results.results.iter();
+            let result = result.filter(|result| result.option == answer.option);
+            for &voter in result.flat_map(|result| &result.recent_voters) {
+                if voter.is_user()
+                    && voter != own
+                    && !before.contains(&voter)
+                    && new.iter().all(|(known, _)| *known != voter)
+                {
+                    new.push((voter, answer.text.text.clone()));
+                }
+            }
+        }
+        new
+    }
+
+    /// The people of `results.recent_voters` and of every answer.
+    #[must_use]
+    pub fn known_voters(&self) -> Vec<PeerId> {
+        let results = &self.results;
+        let of_answers = results.results.iter().flat_map(|r| &r.recent_voters);
+        of_answers.chain(&results.recent_voters).copied().collect()
+    }
+
     /// Media of the answer with `option` (`PollData::answerByOption(...)->media`).
     #[must_use]
     pub fn media_of_answer(&self, option: &[u8]) -> Option<&PollMedia> {

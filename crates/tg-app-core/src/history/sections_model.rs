@@ -345,8 +345,24 @@ pub struct TopicMenu {
     pub is_public: bool,
     /// Until when it is muted by its own settings or those of its group.
     pub mute_until: Option<i32>,
+    /// Its messages make no sound, by its own settings or those of its group.
+    pub silent: bool,
     /// Its last message.
     pub last_message: MsgId,
+}
+
+/// What of the menu of a topic is done by the window ([`TopicMenu`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicCommand {
+    /// "New window".
+    NewWindow,
+    /// "Mute for...": asks how long.
+    MuteFor,
+    /// "Select tone": asks which one; the one now is silence.
+    SelectTone {
+        /// See [`TopicMenu::silent`].
+        silent: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ use tg_app_core::webview::backend::MiniAppSource;
 
 use super::compose::ComposeMode;
 use super::compose_extras::RecordedVoice;
-use super::place_list::unix_now;
+use super::place_list::{as_written, unix_now};
 use super::*;
 
 /// Shown before the discussion group of comments is known.
@@ -287,7 +287,7 @@ impl HistoryWidget {
         let mut comment = in_place(action.place, self.compose.build_pending_extended(None));
         comment.schedule_date = action.schedule_date;
         if let Err(err) = backend.forward_messages_to(from_peer, &msg_ids, options, &to) {
-            self.show_send_failure(&err, kind, now_secs);
+            self.show_send_failure(&err, kind, &*backend, now_secs);
             return false;
         }
         self.compose.cancel_mode();
@@ -295,7 +295,7 @@ impl HistoryWidget {
             && let Err(err) = backend.send_message_extended(action.peer_id(), comment)
         {
             // The text is still in the field.
-            self.show_send_failure(&err, kind, now_secs);
+            self.show_send_failure(&err, kind, &*backend, now_secs);
             return false;
         }
         self.compose.clear_after_send();
@@ -387,7 +387,7 @@ impl HistoryWidget {
                     }
                     // The text is still in the field.
                     Err(err) => {
-                        self.show_send_failure(&err, kind, now_secs);
+                        self.show_send_failure(&err, kind, &*backend, now_secs);
                         return false;
                     }
                 }
@@ -491,7 +491,7 @@ impl HistoryWidget {
             }
         }
         if let Some(err) = refusal {
-            self.show_send_failure(&err, kind, now_secs);
+            self.show_send_failure(&err, kind, &*backend, now_secs);
         }
         sent
     }
@@ -828,7 +828,12 @@ impl HistoryWidget {
                         Err(err) => {
                             self.compose.restore_request(&refused);
                             self.compose.suggest = refused.suggest;
-                            self.show_send_failure(&err, peer_info.summary.kind, now_secs);
+                            self.show_send_failure(
+                                &err,
+                                peer_info.summary.kind,
+                                &*backend,
+                                now_secs,
+                            );
                         }
                     }
                 }
@@ -865,6 +870,7 @@ impl HistoryWidget {
                         find_last_editable_outgoing(without_old_part(self.list().messages()))
                             .cloned()
                     {
+                        let target = as_written(target, &*backend);
                         self.compose.start_edit_rich(
                             target.id,
                             target.text.clone(),
@@ -926,7 +932,9 @@ impl HistoryWidget {
                 ComposeEvent::JoinChat => match backend.join_chat(peer_id) {
                     // On its way (`ApiWrap::joinChannel`): the reader stays where they are.
                     Ok(()) => {}
-                    Err(err) => self.show_send_failure(&err, peer_info.summary.kind, now_secs),
+                    Err(err) => {
+                        self.show_send_failure(&err, peer_info.summary.kind, &*backend, now_secs)
+                    }
                 },
                 ComposeEvent::SendQuickReply(shortcut) => {
                     if let Some(sent) = backend.send_own_quick_reply(peer_id, &shortcut) {
@@ -936,7 +944,12 @@ impl HistoryWidget {
                                 self.reload_active_peer(backend);
                             }
                             Err(err) => {
-                                self.show_send_failure(&err, peer_info.summary.kind, now_secs);
+                                self.show_send_failure(
+                                    &err,
+                                    peer_info.summary.kind,
+                                    &*backend,
+                                    now_secs,
+                                );
                             }
                         }
                         continue;

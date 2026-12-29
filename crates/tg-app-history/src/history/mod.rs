@@ -445,6 +445,13 @@ pub enum HistoryAction {
     },
     /// Open the comments of a post in the main window (from a separate chat window).
     OpenSection(HistorySectionKind),
+    /// The comments that were to be shown are in a group that cannot be opened: tell why.
+    CommentsUnavailable {
+        /// The server's reason.
+        reason: String,
+        /// They were on the screen until now.
+        was_open: bool,
+    },
     /// "Save As..." of the message menu: ask for a place and save the file there.
     SaveFileAs {
         /// Chat of the message.
@@ -564,6 +571,15 @@ pub enum HistoryAction {
         peer_id: PeerId,
         /// The message.
         msg_id: MsgId,
+    },
+    /// Something of the menu of a topic that is done by the window.
+    TopicCommand {
+        /// The group.
+        peer_id: PeerId,
+        /// The topic.
+        topic_root_id: MsgId,
+        /// What.
+        command: sections_model::TopicCommand,
     },
     /// "Delete" in the menu of a topic: ask before it goes with its messages
     /// (`PeerMenuDeleteTopicWithConfirmation`).
@@ -1564,7 +1580,7 @@ impl HistoryWidget {
                 true
             }
             Err(err) => {
-                self.show_send_failure(&err, PeerKind::User, now_secs);
+                self.show_send_failure(&err, PeerKind::User, &*backend, now_secs);
                 false
             }
         }
@@ -2198,7 +2214,7 @@ impl HistoryWidget {
                     }
                     if let Some(error) = error {
                         let now_secs = ctx.input(|i| i.time);
-                        self.show_send_failure(&error, peer_info.summary.kind, now_secs);
+                        self.show_send_failure(&error, peer_info.summary.kind, &*backend, now_secs);
                     }
                 }
             }
@@ -2222,6 +2238,11 @@ impl HistoryWidget {
     #[must_use]
     pub const fn active_section(&self) -> Option<HistorySectionKind> {
         self.active_section
+    }
+
+    /// No chat is on the screen any more.
+    pub fn chat_closed(&mut self) {
+        self.inner.count_posts_again();
     }
 
     /// Closes any active specialized section and returns to the main chat history.
@@ -2596,7 +2617,7 @@ impl HistoryWidget {
             }
             Err(err) => {
                 self.compose.restore_request(&comment);
-                self.show_send_failure(&err, kind, now_secs);
+                self.show_send_failure(&err, kind, &*backend, now_secs);
             }
         }
     }
@@ -3200,6 +3221,10 @@ impl HistoryWidget {
         {
             self.leave_deleted_topic(group, topic_root_id);
         }
+        if let Some(refused) = self.refuse_restricted_comments(&*backend) {
+            ui.ctx().request_repaint();
+            return Some(refused);
+        }
         if let Some(section) = self.active_section {
             let place = Self::section_place(section);
             self.change_place(Self::place_of_section(section), backend);
@@ -3610,12 +3635,11 @@ impl HistoryWidget {
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
         let top_event = if self.inner.selected_count() > 0 {
-            paint_selection_top_bar(ui, top_rect, self.inner.selected_count(), &colors).or_else(
-                || {
+            paint_selection_top_bar(ui, top_rect, self.inner.selected_count(), None, &colors)
+                .or_else(|| {
                     self.deletes_selected(ui.ctx())
                         .then_some(TopBarEvent::DeleteSelected)
-                },
-            )
+                })
         } else if self.search_open {
             // `ComposeSearch`'s top bar replaces the chat's top bar while searching.
             if self
@@ -3764,6 +3788,8 @@ impl HistoryWidget {
                         ));
                     }
                 }
+                // Only a list of scheduled messages has it.
+                TopBarEvent::SendSelectedNow => {}
                 TopBarEvent::CancelSelection => {
                     self.inner.clear_selection();
                 }
@@ -3946,6 +3972,7 @@ impl HistoryWidget {
         let do_not_translate = backend.do_not_translate_languages();
         let target_lang = backend.target_translation_language();
         if self.translate_chats
+            && backend.peer_translations_known(peer_id)
             && self
                 .translate_bar
                 .should_show(detected_lang, peer_tr_disabled, &do_not_translate)
@@ -6144,6 +6171,7 @@ impl HistoryWidget {
                 }
                 InnerEvent::Edit(msg_id) => {
                     if let Some(target) = self.find_loaded_message(msg_id).cloned() {
+                        let target = place_list::as_written(target, &*backend);
                         if let Some(ref rich) = target.extra.rich_message {
                             let page = rich.to_editable_page();
                             let mut editor =
@@ -6452,7 +6480,8 @@ impl HistoryWidget {
                 // Only direct messages and the scheduled list have these (`place_list.rs`).
                 InnerEvent::Offer(_)
                 | InnerEvent::SendScheduledNow(_)
-                | InnerEvent::Reschedule(_) => {}
+                | InnerEvent::Reschedule(_)
+                | InnerEvent::ShowInChat(_) => {}
                 InnerEvent::ViewSuggestedUserpic(msg_id) => {
                     out_action = Some(HistoryAction::OpenMedia {
                         peer_id,

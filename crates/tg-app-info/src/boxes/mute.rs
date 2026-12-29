@@ -12,7 +12,7 @@ use tg_ui::stand_in::{CheckboxStyle, Colors, RadioStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::checkbox::Radio;
 
-use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// `Ui::DefaultTimePickerValues`: the durations offered by the picker, in seconds.
 pub const MUTE_PICKER_SECONDS: [i32; 16] = [
@@ -64,6 +64,8 @@ pub fn format_mute_for(seconds: i32) -> String {
 pub struct MuteForBoxState {
     /// The chat to mute.
     pub peer_id: PeerId,
+    /// The topic of it that is meant.
+    pub topic: Option<MsgId>,
     /// Selected index into [`MUTE_PICKER_SECONDS`].
     pub index: usize,
 }
@@ -72,7 +74,20 @@ impl MuteForBoxState {
     /// Opens the picker at its first value (`TimePickerBox(box, seconds, phrases, 0)`).
     #[must_use]
     pub const fn new(peer_id: PeerId) -> Self {
-        Self { peer_id, index: 0 }
+        Self {
+            peer_id,
+            topic: None,
+            index: 0,
+        }
+    }
+
+    /// The same for a topic of the chat.
+    #[must_use]
+    pub const fn for_topic(self, topic: MsgId) -> Self {
+        Self {
+            topic: Some(topic),
+            ..self
+        }
     }
 
     /// The picked duration in seconds.
@@ -169,6 +184,8 @@ impl MuteForBoxState {
 pub struct SelectToneBoxState {
     /// The chat whose tone changes.
     pub peer_id: PeerId,
+    /// The topic of it that is meant.
+    pub topic: Option<MsgId>,
     /// `true` when "No sound" is selected.
     pub silent: bool,
 }
@@ -177,7 +194,20 @@ impl SelectToneBoxState {
     /// Opens the box with the chat's current choice.
     #[must_use]
     pub const fn new(peer_id: PeerId, silent: bool) -> Self {
-        Self { peer_id, silent }
+        Self {
+            peer_id,
+            topic: None,
+            silent,
+        }
+    }
+
+    /// The same for a topic of the chat.
+    #[must_use]
+    pub const fn for_topic(self, topic: MsgId) -> Self {
+        Self {
+            topic: Some(topic),
+            ..self
+        }
     }
 
     /// Builds the modal: `lng_ringtones_box_title`, Cancel and Save.

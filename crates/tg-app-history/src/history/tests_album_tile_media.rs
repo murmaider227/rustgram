@@ -49,6 +49,7 @@ fn tile(msg_id: MsgId, seed: u8) -> AlbumItem {
         stripped_thumb: Some(synthetic_stripped_thumb(seed)),
         fallback_rgb: ([0xE0, 0x85, 0x52], [0x26, 0x3D, 0x6B]),
         video_duration_secs: None,
+        is_gif: false,
         label: format!("tile {}", msg_id.0),
     }
 }

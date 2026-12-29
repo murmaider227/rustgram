@@ -12,11 +12,14 @@ use crate::history::backend::{
     DocumentAttachment, HistoryMedia, HistoryMessage, PhotoAttachment, ReactionCounter,
     VideoAttachment,
 };
+use crate::history::inline_media::InlineMediaDescriptor;
 use crate::history::inner::InnerEvent;
 use crate::history::mock::synthetic_stripped_thumb;
 use crate::history::tests_w4_text_snap::{
     InnerState, click_at, group_peer, inner_harness, message,
 };
+use tg_app_core::core_types::dto::inline_media::FileLoadState;
+use tg_app_core::core_types::misc::InlineDocumentData;
 use tg_app_core::stand_in::types::{MsgId, PeerKind};
 
 type View = Harness<'static, InnerState>;
@@ -555,7 +558,18 @@ fn album_pictures() {
         count: 3,
         chosen: false,
     };
-    for (name, mut messages) in [("photos", pictures()), ("files", files())] {
+    for (name, mut messages) in [
+        ("photos", pictures()),
+        ("files", files()),
+        (
+            "gif",
+            vec![
+                photo(31, (800, 800), "The way up"),
+                gif(32, (800, 800)),
+                photo(33, (800, 800), ""),
+            ],
+        ),
+    ] {
         if before {
             for msg in &mut messages {
                 msg.extra.grouped_id = None;
@@ -569,5 +583,108 @@ fn album_pictures() {
         image
             .save(dir.join(format!("album_{name}_{tag}.png")))
             .expect("save");
+    }
+}
+
+fn gif(id: i32, (width, height): (i32, i32)) -> HistoryMessage {
+    let mut msg = video(id);
+    if let Some(HistoryMedia::Video(video)) = &mut msg.media {
+        video.is_gif = true;
+        video.width = width;
+        video.height = height;
+    }
+    msg
+}
+
+fn describe(view: &mut View, id: i32, descriptor: InlineMediaDescriptor) {
+    let InnerState { inner, store, .. } = view.state_mut();
+    store.set_media_descriptor(group_peer(), MsgId(id), descriptor);
+    inner.request_media_descriptor(group_peer(), MsgId(id), store);
+}
+
+/// `Gif::drawGrouped`: a GIF is a tile like a video, and downloads with a click on it.
+#[test]
+fn a_gif_is_a_tile_of_its_album() {
+    let mut view = view(vec![
+        photo(11, (800, 800), "The way up"),
+        gif(12, (800, 800)),
+        photo(13, (800, 800), ""),
+    ]);
+    view.run_steps(4);
+    let [Some(first), second, third] = bubbles(&view, 11..=13)[..] else {
+        panic!("the album is not painted");
+    };
+    assert_eq!((second, third), (None, None), "one bubble for all");
+    let tile = part(&view, 11, 1);
+    assert!(first.contains_rect(tile));
+
+    let not_here = InlineMediaDescriptor {
+        file_load: Some(FileLoadState::NotLoaded),
+        ..InlineMediaDescriptor::default()
+    };
+    describe(&mut view, 12, not_here);
+    view.run_steps(2);
+    click_at(&mut view, tile.center());
+    view.run_steps(2);
+    let calls = view.state().store.download_calls();
+    assert_eq!(calls, [(MsgId(12), true)], "it has to come first");
+    assert_eq!(view.state().events, []);
+
+    let here = InlineMediaDescriptor {
+        file_load: Some(FileLoadState::Loaded),
+        ..InlineMediaDescriptor::default()
+    };
+    describe(&mut view, 12, here);
+    view.run_steps(2);
+    click_at(&mut view, tile.center());
+    assert!(
+        matches!(
+            view.state().events.as_slice(),
+            [InnerEvent::OpenMedia {
+                msg_id: MsgId(12),
+                ..
+            }]
+        ),
+        "{:?}",
+        view.state().events
+    );
+}
+
+/// `Gif::fullFeaturedGrouped`: only a tile from side to side moves by itself.
+#[test]
+fn a_gif_moves_in_a_wide_tile_only() {
+    let Some(mp4) = crate::history::tests_round_video_snap::generated_round_mp4("album_gif") else {
+        return;
+    };
+    let moves = |sizes: [(i32, i32); 2]| {
+        let mut view = view(vec![photo(11, sizes[0], ""), gif(12, sizes[1])]);
+        let clip = InlineMediaDescriptor {
+            file_load: Some(FileLoadState::Loaded),
+            video_data: Some(InlineDocumentData::Bytes(mp4.clone())),
+            ..InlineMediaDescriptor::default()
+        };
+        view.run_steps(2);
+        describe(&mut view, 12, clip);
+        view.run_steps(4);
+        view.state().inner.media_runtime().is_clip_open(MsgId(12))
+    };
+    assert!(moves([(1600, 600), (1600, 600)]), "one above the other");
+    assert!(!moves([(800, 1200), (800, 1200)]), "side by side");
+}
+
+/// Every part of an album is a post of its own (`HistoryInner::paintEvent` walks over the hidden
+/// views, too).
+#[test]
+fn every_part_of_an_album_counts_as_viewed() {
+    let mut messages = pictures();
+    for message in &mut messages {
+        message.views = Some(3);
+    }
+    let mut view = view(messages);
+    view.run_steps(4);
+    let counted = &view.state().store.ext.counted_views;
+    let all: Vec<MsgId> = counted.iter().flat_map(|(_, ids)| ids.clone()).collect();
+    for id in ids(&[11, 12, 13, 14]) {
+        assert!(all.contains(&id), "{id:?} of {counted:?}");
     }
 }

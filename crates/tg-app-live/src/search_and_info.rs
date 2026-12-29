@@ -848,6 +848,7 @@ pub(crate) fn message_to_search_result(
         sender_name,
         text: preview.text,
         text_spoilers: preview.spoilers,
+        text_italic: msg.is_restricted(),
         time: unix_to_local_datetime(msg.date),
         send_state: crate::convert::message_send_state(session, msg),
         archived,
@@ -3332,6 +3333,7 @@ pub(super) fn search_dialogs(
                             sender_name: crate::preview_text::preview_sender(session, msg),
                             text: one_line,
                             text_spoilers,
+                            text_italic: msg.is_restricted(),
                             time: unix_to_local_datetime(msg.date),
                             send_state: crate::convert::message_send_state(session, msg),
                             archived: item.archived,
@@ -3884,18 +3886,19 @@ pub(super) fn pinned_messages(live: &LiveSession, peer_id: PeerId) -> Vec<Pinned
             .map(|hm| {
                 // `MessageBar` shows `item->inReplyText()`, the reply header's text with its
                 // spoilers (`history_view_pinned_bar.cpp:38-45`).
-                let (preview, preview_spoilers) = session
+                let (preview, preview_spoilers, preview_italic) = session
                     .message(tg_data::FullMsgId::new(data_peer, to_data_msg(hm.id)))
                     .map(|m| {
                         let p = crate::reply_preview::reply_preview_text(session, m);
-                        (p.text, p.spoilers)
+                        (p.text, p.spoilers, m.is_restricted())
                     })
-                    .unwrap_or_else(|| (hm.preview_snippet(), Vec::new()));
+                    .unwrap_or_else(|| (hm.preview_snippet(), Vec::new(), false));
                 PinnedMessageSummary {
                     msg_id: hm.id,
                     sender_name: hm.sender_name,
                     preview,
                     preview_spoilers,
+                    preview_italic,
                 }
             })
             .collect()

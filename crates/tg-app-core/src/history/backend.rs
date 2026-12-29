@@ -180,6 +180,9 @@ pub struct ReplyHeader {
     /// Byte ranges of `preview_text` under a spoiler, drawn hidden under the particle cover
     /// (`Reply::paint` draws `_text` with `.spoiler`).
     pub preview_spoilers: Vec<std::ops::Range<usize>>,
+    /// Drawn in italics as a whole: the server's reason why the message is not shown
+    /// (`HistoryItem::toPreview`).
+    pub preview_italic: bool,
     /// Optional quoted excerpt if replying to a specific quote.
     pub quote_text: Option<String>,
 }
@@ -367,6 +370,8 @@ pub struct AlbumItem {
     pub fallback_rgb: ([u8; 3], [u8; 3]),
     /// Optional video duration in seconds (`None` for still photos).
     pub video_duration_secs: Option<u32>,
+    /// A GIF: it moves by itself in a tile as wide as the album, and shows no length.
+    pub is_gif: bool,
     /// Short descriptive label (used for accessibility / Save As).
     pub label: String,
 }
@@ -1242,6 +1247,9 @@ pub struct PinnedMessageSummary {
     /// Byte ranges of `preview` under a spoiler, drawn hidden (`MessageBar` draws its text
     /// with `.spoiler`).
     pub preview_spoilers: Vec<std::ops::Range<usize>>,
+    /// Drawn in italics as a whole: the server's reason why the message is not shown
+    /// (`HistoryItem::toPreview`).
+    pub preview_italic: bool,
 }
 
 /// Optional contact status action banner below the top bar (`history_view_contact_status.cpp`).
@@ -1882,6 +1890,13 @@ pub trait HistoryBackend: Send {
         request: SendMessageRequest,
     ) -> Result<HistoryMessage, String>;
 
+    /// A message whose content the server's reason hides, as its author wrote it: for the field in
+    /// which it is edited (`HistoryWidget::setEditMsgId` with `originalText`). `None` for every
+    /// other message, which is edited as it is shown.
+    fn message_to_edit(&self, _peer_id: PeerId, _msg_id: MsgId) -> Option<HistoryMessage> {
+        None
+    }
+
     /// Edits an existing message's text and entities.
     fn edit_message(
         &mut self,
@@ -2421,6 +2436,16 @@ pub trait HistoryBackend: Send {
         Err("Forum topics are not available.".to_owned())
     }
 
+    /// Turns the sound of a topic off, or on again with the tone it had before.
+    fn set_topic_sound_enabled(
+        &mut self,
+        _peer_id: PeerId,
+        _topic_root_id: MsgId,
+        _enabled: bool,
+    ) -> Result<(), String> {
+        Err("Forum topics are not available.".to_owned())
+    }
+
     /// Deletes a topic with all its messages (`PeerMenuDeleteTopic`). Waits for the server.
     fn delete_topic(&mut self, _peer_id: PeerId, _topic_root_id: MsgId) -> Result<(), String> {
         Err("Forum topics are not available.".to_owned())
@@ -2806,6 +2831,11 @@ pub trait HistoryBackend: Send {
     /// Returns `true` if the user hid/disabled whole-chat translations for `peer_id`.
     fn peer_translations_disabled(&self, _peer_id: PeerId) -> bool {
         false
+    }
+
+    /// Whether it is known if they were hidden: the bar waits for that.
+    fn peer_translations_known(&self, _peer_id: PeerId) -> bool {
+        true
     }
 
     /// Enables or disables whole-chat translation bar for `peer_id` (`messages.togglePeerTranslations`).
@@ -3537,6 +3567,20 @@ pub trait HistoryBackend: Send {
     /// Returns `true` if 1:1 content-sharing protection (`noforwards`) is enabled by us for `peer_id`.
     fn peer_no_forwards_enabled(&self, _peer_id: PeerId) -> bool {
         false
+    }
+
+    /// Whether it can be asked who read a message in `peer_id`. The default reads the status line of
+    /// the demo chats, which are in English.
+    fn readers_rules(&self, peer_id: PeerId) -> crate::core_types::dto::engagement::ReadersRules {
+        let status = self.peer_info(peer_id).map(|info| info.summary.status);
+        let status = status.unwrap_or_default();
+        let first = status.split_whitespace().next().unwrap_or_default();
+        let digits: String = first.chars().filter(char::is_ascii_digit).collect();
+        crate::core_types::dto::engagement::ReadersRules {
+            is_bot: status.eq_ignore_ascii_case("bot"),
+            members: digits.parse().unwrap_or(10),
+            ..Default::default()
+        }
     }
 
     /// The rights and flags the chat's "three dots" menu reads (`Window::Filler`). The default

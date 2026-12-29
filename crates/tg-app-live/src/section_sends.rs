@@ -123,6 +123,8 @@ struct SectionSend {
     place: SendPlace,
     target: PeerId,
     messages: Vec<HistoryMessage>,
+    /// Files the user cancelled: they are not shown while the others are sent.
+    cancelled: Vec<MsgId>,
     /// Text of each message as it was sent.
     parts: Vec<String>,
     content: SentContent,
@@ -136,6 +138,13 @@ impl SectionSend {
         let parts: Vec<String> = self.parts.drain(..count.min(self.parts.len())).collect();
         self.content.text = rest_of(&self.content.text, &parts);
         self.messages.drain(..count).collect()
+    }
+
+    /// The messages that are still in their list.
+    fn shown(&self) -> impl Iterator<Item = &HistoryMessage> {
+        self.messages
+            .iter()
+            .filter(|m| !self.cancelled.contains(&m.id))
     }
 
     fn local_ids(&self) -> Vec<MsgId> {
@@ -167,8 +176,29 @@ impl SectionSends {
         self.lock()
             .iter()
             .filter(|send| shown(send.place, send.target))
-            .flat_map(|send| send.messages.iter().cloned())
+            .flat_map(|send| send.shown().cloned())
             .collect()
+    }
+
+    /// Takes the message of a cancelled file out of its list; `next` has the caption now. `false`
+    /// when it is not here.
+    pub(crate) fn cancel_message(
+        &self,
+        id: MsgId,
+        next: Option<(MsgId, &TextWithEntities)>,
+    ) -> bool {
+        let mut sends = self.lock();
+        let is_here = |send: &&mut SectionSend| send.messages.iter().any(|m| m.id == id);
+        let Some(send) = sends.iter_mut().find(is_here) else {
+            return false;
+        };
+        send.cancelled.push(id);
+        if let Some((next, caption)) = next
+            && let Some(message) = send.messages.iter_mut().find(|m| m.id == next)
+        {
+            message.text = caption.clone();
+        }
+        true
     }
 
     /// Sends without an answer.
@@ -241,6 +271,7 @@ impl LiveSession {
             parts: chunks.iter().map(|c| c.text.clone()).collect(),
             content,
             state: State::Sending,
+            cancelled: Vec::new(),
         });
         let locals: Vec<DataMsgId> = chunks.iter().map(|c| c.local_id.msg).collect();
         let answer = self
@@ -290,6 +321,7 @@ impl LiveSession {
                 ..SentContent::default()
             },
             state: State::Sending,
+            cancelled: Vec::new(),
         });
         let live = self.clone();
         self.note_answer(first, async move {
@@ -349,6 +381,7 @@ impl LiveSession {
             parts: Vec::new(),
             content,
             state: State::Sending,
+            cancelled: Vec::new(),
         });
         let random_ids = request.random_id.clone();
         let answer = self.runtime().queue_forward(request);
@@ -398,11 +431,13 @@ impl LiveSession {
                 };
                 let (place, target) = (send.place, send.target);
                 let suggest = send.content.suggest.clone();
+                let cancelled = std::mem::take(&mut send.cancelled);
                 let taken = match answer.error.take() {
                     None => send.messages,
                     Some(error) => {
                         let taken = send.take_sent(answer.updates.len());
                         refused.push((target, error.clone()));
+                        send.messages.retain(|m| !cancelled.contains(&m.id));
                         for message in &mut send.messages {
                             message.extra.send_failed = true;
                         }
@@ -411,17 +446,20 @@ impl LiveSession {
                         taken
                     }
                 };
-                sent.push((place, target, suggest, taken, answer));
+                sent.push((place, target, suggest, taken, cancelled, answer));
             }
         }
         for (peer, error) in refused {
             self.apply_slowmode_wait_from_error(peer, &error);
         }
-        for (place, target, suggest, taken, answer) in sent {
+        for (place, target, suggest, taken, cancelled, answer) in sent {
             for updates in &answer.updates {
                 self.apply_updates_side_caches(updates);
             }
             for (i, pending) in taken.into_iter().enumerate() {
+                if cancelled.contains(&pending.id) {
+                    continue;
+                }
                 crate::history_sections::show_sent_in_section(
                     self,
                     SentInSection {
@@ -519,7 +557,7 @@ impl LiveSession {
                     note,
                     to,
                     send.content.kind,
-                    &send.messages,
+                    &send.shown().cloned().collect::<Vec<_>>(),
                     maybe_sent,
                 );
             } else if send.content.change_of.is_some() {

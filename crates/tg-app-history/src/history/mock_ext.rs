@@ -44,6 +44,10 @@ pub struct MockSectionsData {
     pub scheduled: HashMap<PeerId, Vec<HistoryMessage>>,
     /// The error every request about scheduled messages gets.
     pub refuse_scheduled: Option<String>,
+    /// The full info of the chats, which says whether their translation is hidden, did not come.
+    pub translations_unknown: bool,
+    /// Topics whose sound was turned off or on.
+    pub topic_sounds: Vec<(MsgId, bool)>,
     /// The pages of places do not come.
     pub refuse_pages: bool,
     /// The first page of the chats does not come.
@@ -90,6 +94,10 @@ pub struct MockSectionsData {
     pub groups_unknown: bool,
     /// The discussion group of a channel.
     pub discussion_groups: HashMap<PeerId, PeerId>,
+    /// Why a chat cannot be opened.
+    pub unavailable: HashMap<PeerId, String>,
+    /// What the author of a restricted message wrote.
+    pub originals: HashMap<MsgId, HistoryMessage>,
     /// Public groups and channels the account has not joined.
     pub outside: std::collections::HashSet<PeerId>,
     /// The posts whose views were counted, as they were told; an empty list for a chat that was
@@ -224,6 +232,7 @@ impl MockSectionsData {
             preview_thumb: None,
             preview_colored_len: 0,
             preview_spoilers: Vec::new(),
+            preview_italic: false,
             quote_text: Some("layout cache stay bounded on resize".to_owned()),
         });
         c2.reactions.push(ReactionCounter {
@@ -704,6 +713,8 @@ impl MockSectionsData {
             scheduled,
             refuse_scheduled: None,
             refuse_pages: false,
+            translations_unknown: false,
+            topic_sounds: Vec::new(),
             quiet: false,
             replies,
             forum_topics,
@@ -717,6 +728,8 @@ impl MockSectionsData {
             slow_mode,
             groups_unknown: false,
             discussion_groups: HashMap::new(),
+            unavailable: HashMap::new(),
+            originals: HashMap::new(),
             refuse_chats: false,
             list_states: HashMap::new(),
             list_totals: HashMap::new(),

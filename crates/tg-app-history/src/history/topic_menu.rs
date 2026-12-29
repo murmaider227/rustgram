@@ -3,13 +3,17 @@
 //! Port of `Filler::fillChatsListActions` and `Filler::fillRepliesActions` for a topic
 //! (`window/window_peer_menu.cpp`).
 //!
-//! Differs from tdesktop: the menu offers three spans to mute for instead of the box with the wheel
-//! of times, and no tone; the link is copied from the same menu, not only from the profile.
+//! Differs from tdesktop: the link is copied, and the topic edited, from the same menu and not only
+//! from its profile and its top bar.
 
 use egui::{Id, Pos2};
-use tg_app_core::history::sections_model::{ForumTopic, TopicMenu};
+use tg_app_core::history::sections_model::{ForumTopic, TopicCommand, TopicMenu};
 use tg_app_core::user_error;
 use tg_app_info::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
+use tg_app_info::dialogs::inner::{
+    MUTE_FOR_ACTION, MUTE_FOREVER_ACTION, MUTE_SELECT_TONE_ACTION, MUTE_SOUND_TOGGLE_ACTION,
+    mute_submenu_rows,
+};
 use tg_app_info::dialogs::mute_label::{unix_now, unmute_menu_label};
 use tg_lang::tr;
 use tg_ui::stand_in::PopupMenuStyle;
@@ -17,8 +21,6 @@ use tg_ui::tg_style::st;
 
 use super::sections_ui::HistorySectionAction;
 use super::*;
-
-const HOUR: i32 = 60 * 60;
 
 /// The menu that is open, and the topic it is about.
 #[derive(Debug, Clone, Default)]
@@ -30,7 +32,14 @@ pub(super) struct OpenTopicMenu {
 
 /// What can be done with `topic`, in the order of tdesktop.
 fn topic_menu_rows(topic: &ForumTopic, menu: &TopicMenu, now_unix: i64) -> Vec<EntryMenuRow> {
-    let mut rows = Vec::new();
+    let mut rows = vec![
+        EntryMenuRow::action(
+            "new_window",
+            tr::lng_context_new_window(),
+            Some(st::menu_icon_new_window),
+        ),
+        EntryMenuRow::ExpandedSeparator,
+    ];
     if menu.can_pin {
         rows.push(if topic.is_pinned {
             let label = tr::lng_context_unpin_from_top();
@@ -42,26 +51,11 @@ fn topic_menu_rows(topic: &ForumTopic, menu: &TopicMenu, now_unix: i64) -> Vec<E
     }
     rows.push(if menu.mute_until.is_some() {
         let label = unmute_menu_label(menu.mute_until, now_unix);
-        EntryMenuRow::action("mute:0", label, Some(st::menu_icon_unmute))
+        EntryMenuRow::action("unmute", label, Some(st::menu_icon_unmute))
     } else {
-        let span = |seconds: i32, text: String| {
-            let label = tr::lng_mute_menu_duration_any(&text);
-            let icon = Some(st::menu_icon_mute_for);
-            EntryMenuRow::action(format!("mute:{seconds}"), label, icon)
-        };
-        let forever = EntryMenuRow::attention(
-            format!("mute:{}", i32::MAX),
-            tr::lng_mute_menu_duration_forever(),
-            Some(st::menu_icon_mute),
-        );
-        let spans = vec![
-            span(HOUR, tr::lng_hours(1)),
-            span(8 * HOUR, tr::lng_hours(8)),
-            span(24 * HOUR, tr::lng_days(1)),
-            forever,
-        ];
         let label = tr::lng_context_mute();
-        EntryMenuRow::submenu(label, Some(st::menu_icon_mute), spans)
+        let rows = mute_submenu_rows(menu.silent);
+        EntryMenuRow::submenu(label, Some(st::menu_icon_mute), rows)
     });
     if topic.unread_count > 0 {
         let label = tr::lng_context_mark_read();
@@ -154,6 +148,11 @@ impl HistoryWidget {
         if open.menu.is_open() {
             self.topic_menu = Some(open);
         }
+        let command = |command| HistoryAction::TopicCommand {
+            peer_id,
+            topic_root_id: id,
+            command,
+        };
         match chosen?.as_str() {
             "pin" => {
                 let pinned = topics.iter().filter(|t| t.is_pinned).count();
@@ -198,12 +197,25 @@ impl HistoryWidget {
                     topic_root_id: id,
                 });
             }
-            mute => {
-                let seconds = mute.strip_prefix("mute:").and_then(|s| s.parse().ok())?;
+            "new_window" => return Some(command(TopicCommand::NewWindow)),
+            MUTE_FOR_ACTION => return Some(command(TopicCommand::MuteFor)),
+            MUTE_SELECT_TONE_ACTION => {
+                return Some(command(TopicCommand::SelectTone {
+                    silent: menu.silent,
+                }));
+            }
+            MUTE_SOUND_TOGGLE_ACTION => {
+                if let Err(raw) = backend.set_topic_sound_enabled(peer_id, id, menu.silent) {
+                    self.show_toast(user_error::toast_error("mute topic", &raw), now_secs);
+                }
+            }
+            mute @ ("unmute" | MUTE_FOREVER_ACTION) => {
+                let seconds = if mute == "unmute" { 0 } else { i32::MAX };
                 if let Err(raw) = backend.mute_topic(peer_id, id, seconds) {
                     self.show_toast(user_error::toast_error("mute topic", &raw), now_secs);
                 }
             }
+            _ => {}
         }
         None
     }
@@ -243,7 +255,10 @@ mod tests {
             ..TopicMenu::default()
         };
         let mute = format!("submenu:{}", tr::lng_context_mute());
-        assert_eq!(ids(&topic, &menu), [mute.as_str(), "read", "link"]);
+        assert_eq!(
+            ids(&topic, &menu),
+            ["new_window", mute.as_str(), "read", "link"]
+        );
         menu.can_pin = true;
         menu.can_edit = true;
         menu.can_close = true;
@@ -252,17 +267,25 @@ mod tests {
         topic.unread_count = 0;
         assert_eq!(
             ids(&topic, &menu),
-            ["pin", "mute:0", "link", "edit", "close", "delete"]
+            [
+                "new_window",
+                "pin",
+                "unmute",
+                "link",
+                "edit",
+                "close",
+                "delete"
+            ]
         );
         let label = |topic: &ForumTopic, at: usize| {
             topic_menu_rows(topic, &menu, 0)[at]
                 .label()
                 .map(str::to_owned)
         };
-        assert_eq!(label(&topic, 4), Some(tr::lng_forum_topic_close()));
+        assert_eq!(label(&topic, 6), Some(tr::lng_forum_topic_close()));
         topic.is_closed = true;
         topic.is_pinned = true;
-        assert_eq!(label(&topic, 4), Some(tr::lng_forum_topic_reopen()));
-        assert_eq!(label(&topic, 0), Some(tr::lng_context_unpin_from_top()));
+        assert_eq!(label(&topic, 6), Some(tr::lng_forum_topic_reopen()));
+        assert_eq!(label(&topic, 2), Some(tr::lng_context_unpin_from_top()));
     }
 }

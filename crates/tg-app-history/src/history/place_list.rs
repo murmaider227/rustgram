@@ -480,10 +480,15 @@ impl HistoryWidget {
         }
         self.field_opened();
         self.close_message_boxes();
+        self.scheduled_section.close_boxes();
         self.stop_flights();
         self.inner.close_menu();
         if let Some(mut open) = self.open_place.take() {
             self.close_field(open.place, backend);
+            if backend.place_peer(open.place) != Some(open.place.thread.peer_id()) {
+                // Comments are in another chat (`ChatWidget::activeChat`).
+                self.inner.count_posts_again();
+            }
             open.list
                 .media_runtime_mut()
                 .hand_audio_to(self.inner.media_runtime_mut());
@@ -774,10 +779,15 @@ impl HistoryWidget {
             return None;
         }
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let event = paint_selection_top_bar(ui, bar, selected, look.colors).or_else(|| {
-            self.deletes_selected(ui.ctx())
-                .then_some(TopBarEvent::DeleteSelected)
-        })?;
+        let can_send_now = place
+            .scheduled
+            .then(|| self.list().selected_can_be_sent_now());
+        let event = paint_selection_top_bar(ui, bar, selected, can_send_now, look.colors).or_else(
+            || {
+                self.deletes_selected(ui.ctx())
+                    .then_some(TopBarEvent::DeleteSelected)
+            },
+        )?;
         let ids = self.list().selected_msg_ids();
         match event {
             TopBarEvent::ForwardSelected => {
@@ -813,6 +823,7 @@ impl HistoryWidget {
                     backend,
                 ));
             }
+            TopBarEvent::SendSelectedNow => self.scheduled_section.ask_to_send_now(ids),
             TopBarEvent::CancelSelection => self.list_mut().clear_selection(),
             _ => {}
         }
@@ -912,28 +923,41 @@ impl HistoryWidget {
     ) -> PlaceEvent {
         let peer_id = place.thread.peer_id();
         match event {
-            InnerEvent::SendScheduledNow(msg_id) => {
-                let ids = self.list().with_album(msg_id);
-                match backend.send_scheduled_album_now(peer_id, &ids) {
-                    // Still being sent: the note comes with the server's answer.
-                    Ok(message) if message.is_sending => {}
-                    Ok(_) => self.show_toast("Scheduled message sent immediately", now_secs),
-                    Err(error) => {
-                        self.show_send_failure_to(&error, peer_id, &*backend, now_secs);
-                    }
-                }
-                self.list_mut().look_again();
+            InnerEvent::SendScheduledNow(msg_ids) => {
+                self.scheduled_section.ask_to_send_now(msg_ids);
             }
-            InnerEvent::Reschedule(msg_id) => {
-                if let Some(message) = self.find_loaded_message(msg_id).cloned() {
+            InnerEvent::Reschedule(msg_ids) => {
+                let first = msg_ids.first().copied();
+                if let Some(message) = first.and_then(|id| self.find_loaded_message(id)).cloned() {
                     self.scheduled_section
-                        .reschedule(&message, &info.summary, &*backend);
+                        .reschedule(&message, msg_ids, &info.summary, &*backend);
                 }
+            }
+            InnerEvent::ShowInChat(msg_id) => {
+                self.active_section = None;
+                self.active_peer = peer_id;
+                let now_ms = (now_secs * 1000.0) as i64;
+                let kind = info.summary.kind;
+                self.inner.jump_to_message(msg_id, backend, kind, now_ms);
+            }
+            InnerEvent::EntityLink {
+                msg_id,
+                link: tg_ui::entity_link::EntityLink::BotCommand(command),
+            } => {
+                // Like everything that is sent from here, it gets a time first.
+                let text = self.command_in_chat(msg_id, &command, peer_id, info, &*backend);
+                self.send_command(text, backend, now_secs);
+            }
+            InnerEvent::EntityLink {
+                msg_id,
+                link: tg_ui::entity_link::EntityLink::MediaTimestamp { msg_id: media, .. },
+            } if media == i64::from(msg_id.0) => {
+                self.show_toast(NOT_SENT_YET, now_secs);
             }
             InnerEvent::OpenMedia { .. }
             | InnerEvent::OpenFile { .. }
             | InnerEvent::OpenViewOnceMedia { .. } => {
-                self.show_toast("This can be opened once the message is sent.", now_secs);
+                self.show_toast(NOT_SENT_YET, now_secs);
             }
             InnerEvent::Delete(_)
             | InnerEvent::StopUpload(_)
@@ -944,12 +968,8 @@ impl HistoryWidget {
             | InnerEvent::OpenHiddenLink(_)
             | InnerEvent::OpenPeer(_)
             | InnerEvent::OpenStickerSet(_)
-            | InnerEvent::EntityLink {
-                link:
-                    tg_ui::entity_link::EntityLink::MentionName(_)
-                    | tg_ui::entity_link::EntityLink::InlineBot(_),
-                ..
-            } => return PlaceEvent::Other(event),
+            | InnerEvent::OpenStory { .. }
+            | InnerEvent::EntityLink { .. } => return PlaceEvent::Other(event),
             _ => {}
         }
         PlaceEvent::Done(None)
@@ -976,6 +996,33 @@ impl HistoryWidget {
         }
     }
 
+    /// Comments in a restricted group are not shown (`refuseUnavailable` in
+    /// `SessionNavigation::showRepliesForMessage`), and those on the screen close
+    /// (`ChatWidget` on `PeerUpdateFlag::UnavailableReason`). The channel of the post is looked at
+    /// where chats are opened.
+    pub(super) fn refuse_restricted_comments(
+        &mut self,
+        backend: &dyn HistoryBackend,
+    ) -> Option<HistoryAction> {
+        let section = self.active_section?;
+        let HistorySectionKind::Replies { peer_id, .. } = section else {
+            return None;
+        };
+        let place = section.send_place()?;
+        let group = backend
+            .place_peer(place)
+            .filter(|group| *group != peer_id)?;
+        let reason = backend.peer_unavailable_reason(group)?;
+        let open = self.open_place.as_ref().filter(|open| open.place == place);
+        let was_open = open.is_some_and(PlaceList::is_counted);
+        if open.is_some() {
+            // Nothing can be sent there any more.
+            self.compose.stop_recording();
+        }
+        self.active_section = None;
+        Some(HistoryAction::CommentsUnavailable { reason, was_open })
+    }
+
     /// The list of `section`, if it shows messages of a place.
     pub(super) fn place_of_section(section: HistorySectionKind) -> Option<SendPlace> {
         match section {
@@ -988,11 +1035,23 @@ impl HistoryWidget {
     }
 }
 
+/// `shown` as its author wrote it, for the edit (`HistoryItem::originalText`).
+pub(super) fn as_written(shown: HistoryMessage, backend: &dyn HistoryBackend) -> HistoryMessage {
+    if !shown.extra.restricted {
+        return shown;
+    }
+    backend
+        .message_to_edit(shown.peer_id, shown.id)
+        .unwrap_or(shown)
+}
+
 pub(super) fn unix_now(backend: &dyn HistoryBackend, now_secs: f64) -> i64 {
     backend
         .current_unix_time()
         .unwrap_or_else(|| i64::from(DEFAULT_SECTION_NOW_UNIX) + now_secs.floor() as i64)
 }
+
+const NOT_SENT_YET: &str = "This can be opened once the message is sent.";
 
 enum PlaceEvent {
     Done(Option<HistoryAction>),

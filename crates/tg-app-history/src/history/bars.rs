@@ -52,6 +52,8 @@ pub enum TopBarEvent {
     /// A row of the chat "three dots" menu was chosen (its id from
     /// [`crate::history::peer_menu::history_peer_menu_rows`]).
     PeerMenu(String),
+    /// Send the selected scheduled messages now.
+    SendSelectedNow,
     /// Forward selected messages.
     ForwardSelected,
     /// Delete selected messages.
@@ -633,11 +635,13 @@ pub fn paint_top_bar_with_menu(
     event
 }
 
-/// Paints the multi-select top bar (`TopBarWidget::showSelected`, height `54px`).
+/// Paints the multi-select top bar (`TopBarWidget::showSelected`, height `54px`). Scheduled
+/// messages are not forwarded; `scheduled` says whether all selected ones can be sent now.
 pub fn paint_selection_top_bar(
     ui: &mut Ui,
     rect: Rect,
     selected_count: usize,
+    scheduled: Option<bool>,
     colors: &HistoryColors,
 ) -> Option<TopBarEvent> {
     let mut event = None;
@@ -645,67 +649,72 @@ pub fn paint_selection_top_bar(
         .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
 
     let btn_h = 34.0;
-    let cy = rect.center().y;
-    let mut x = rect.left() + 14.0;
-
-    let fwd_label = format!("Forward  {selected_count}");
-    let fwd_rect = Rect::from_min_size(Pos2::new(x, cy - btn_h * 0.5), Vec2::new(112.0, btn_h));
-    if paint_bar_action_pill(
-        ui,
-        "tg_sel_fwd",
-        fwd_rect,
-        &fwd_label,
-        colors.accent,
-        Color32::WHITE,
-    ) {
-        event = Some(TopBarEvent::ForwardSelected);
+    let delete_bg = Color32::from_rgba_unmultiplied(
+        colors.attention_fg.r(),
+        colors.attention_fg.g(),
+        colors.attention_fg.b(),
+        28,
+    );
+    let mut buttons = Vec::new();
+    let forward = match scheduled {
+        None => Some((
+            "tg_sel_fwd",
+            tg_lang::tr::lng_selected_forward(),
+            TopBarEvent::ForwardSelected,
+        )),
+        Some(true) => Some((
+            "tg_sel_send_now",
+            tg_lang::tr::lng_selected_send_now(),
+            TopBarEvent::SendSelectedNow,
+        )),
+        Some(false) => None,
+    };
+    if let Some((id, label, event)) = forward {
+        let label = format!("{label}  {selected_count}");
+        buttons.push((id, label, colors.accent, Color32::WHITE, event));
     }
-    x = fwd_rect.right() + 8.0;
-
-    let copy_rect = Rect::from_min_size(Pos2::new(x, cy - btn_h * 0.5), Vec2::new(72.0, btn_h));
-    if paint_bar_action_pill(
-        ui,
+    buttons.push((
         "tg_sel_copy",
-        copy_rect,
-        &tg_lang::tr::lng_mac_menu_copy(),
+        tg_lang::tr::lng_mac_menu_copy(),
         colors.bar_bg_over,
         colors.active_text_fg,
-    ) {
-        event = Some(TopBarEvent::CopySelected);
-    }
-    x = copy_rect.right() + 8.0;
-
-    let del_label = format!("Delete  {selected_count}");
-    let del_rect = Rect::from_min_size(Pos2::new(x, cy - btn_h * 0.5), Vec2::new(104.0, btn_h));
-    if paint_bar_action_pill(
-        ui,
+        TopBarEvent::CopySelected,
+    ));
+    let label = format!("{}  {selected_count}", tg_lang::tr::lng_selected_delete());
+    buttons.push((
         "tg_sel_del",
-        del_rect,
-        &del_label,
-        Color32::from_rgba_unmultiplied(
-            colors.attention_fg.r(),
-            colors.attention_fg.g(),
-            colors.attention_fg.b(),
-            28,
-        ),
+        label,
+        delete_bg,
         colors.attention_fg,
-    ) {
-        event = Some(TopBarEvent::DeleteSelected);
-    }
-
-    let cancel_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 84.0, cy - btn_h * 0.5),
-        Vec2::new(72.0, btn_h),
-    );
-    if paint_bar_action_pill(
-        ui,
+        TopBarEvent::DeleteSelected,
+    ));
+    buttons.push((
         "tg_sel_cancel",
-        cancel_rect,
-        &tg_lang::tr::lng_cancel(),
+        tg_lang::tr::lng_cancel(),
         Color32::TRANSPARENT,
         colors.active_text_fg,
-    ) {
-        event = Some(TopBarEvent::CancelSelection);
+        TopBarEvent::CancelSelection,
+    ));
+
+    // `TopBarWidget::updateControlsGeometry`: as wide as their words, or all of them narrower.
+    let labels: Vec<&str> = buttons.iter().map(|b| b.1.as_str()).collect();
+    let font = FontId::proportional(BAR_PILL_FONT);
+    let room = rect.width() - 14.0 - 12.0;
+    let widths = button_widths(ui.painter(), &labels, &font, 72.0, 8.0, room);
+    let last = buttons.len() - 1;
+    let mut x = rect.left() + 14.0;
+    for (index, ((id, label, bg, fg, pressed), width)) in
+        buttons.into_iter().zip(widths).enumerate()
+    {
+        if index == last {
+            x = rect.right() - 12.0 - width;
+        }
+        let top = rect.center().y - btn_h * 0.5;
+        let place = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, btn_h));
+        if paint_bar_action_pill(ui, id, place, &label, bg, fg) {
+            event = Some(pressed);
+        }
+        x = place.right() + 8.0;
     }
 
     ui.painter().line_segment(
@@ -717,6 +726,56 @@ pub fn paint_selection_top_bar(
     );
 
     event
+}
+
+const BAR_PILL_FONT: f32 = 13.0;
+/// Between the words of a button and its sides.
+const BUTTON_PADDING: f32 = 10.0;
+
+/// How wide buttons beside each other are: as their words need, at least `min`. When that is more
+/// than `room`, with `gap` between them, each gives up a part, and its words end with "…"
+/// ([`paint_button_label`]).
+pub(crate) fn button_widths(
+    painter: &egui::Painter,
+    labels: &[&str],
+    font: &FontId,
+    min: f32,
+    gap: f32,
+    room: f32,
+) -> Vec<f32> {
+    let of = |label: &&str| {
+        let galley = painter.layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE);
+        (galley.size().x + 2.0 * BUTTON_PADDING).ceil().max(min)
+    };
+    let mut widths: Vec<f32> = labels.iter().map(of).collect();
+    let room = room - gap * labels.len().saturating_sub(1) as f32;
+    let wanted: f32 = widths.iter().sum();
+    if wanted > room {
+        let part = (room / wanted).max(0.0);
+        for width in &mut widths {
+            *width = (*width * part).floor();
+        }
+    }
+    widths
+}
+
+/// One button at the end of `bar`: never more than a quarter of it.
+fn side_button_width(painter: &egui::Painter, label: &str, bar: Rect) -> f32 {
+    let font = FontId::proportional(BAR_PILL_FONT);
+    let room = (bar.width() / 4.0).max(62.0);
+    button_widths(painter, &[label], &font, 62.0, 0.0, room)[0]
+}
+
+/// Writes the words of a button into its middle, cut where its sides are.
+pub(crate) fn paint_button_label(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let (label, _) = ellipsize_to_width(painter, label, &font, rect.width() - BUTTON_PADDING);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
 }
 
 fn paint_bar_action_pill(
@@ -738,13 +797,8 @@ fn paint_bar_action_pill(
         bg
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(13.0),
-        fg,
-    );
+    let font = FontId::proportional(BAR_PILL_FONT);
+    paint_button_label(ui.painter(), rect, label, font, fg);
     resp.clicked()
 }
 
@@ -860,7 +914,7 @@ pub fn paint_pinned_bar(
         preview_text,
         0,
         &spoilers,
-        FontId::proportional(12.5),
+        tg_ui::fonts::italic_if(FontId::proportional(12.5), current.preview_italic),
         colors.sub_text_fg,
         colors.sub_text_fg,
         f32::INFINITY,
@@ -959,8 +1013,12 @@ pub fn paint_contact_status_bar_with_confirm(
         let cy = rect.center().y;
         let cancel_label = tg_lang::tr::lng_cancel();
         let report_label = tg_lang::tr::lng_report_spam_ok();
-        let cancel_w = 64.0;
-        let report_w = 76.0;
+        let labels = [cancel_label.as_str(), report_label.as_str()];
+        let font = FontId::proportional(BAR_PILL_FONT);
+        // The question keeps some of the bar.
+        let room = (rect.width() * 0.7).max(146.0);
+        let widths = button_widths(ui.painter(), &labels, &font, 64.0, 6.0, room);
+        let (cancel_w, report_w) = (widths[0], widths[1]);
         let cancel_rect = Rect::from_min_size(
             Pos2::new(rect.right() - 10.0 - cancel_w, cy - btn_h * 0.5),
             Vec2::new(cancel_w, btn_h),
@@ -1455,15 +1513,17 @@ pub fn paint_business_bot_bar(
     if let Some(ref url) = state.manage_url
         && !url.is_empty()
     {
+        let label = tg_lang::tr::lng_profile_action_short_manage();
+        let width = side_button_width(ui.painter(), &label, rect);
         let manage_rect = Rect::from_center_size(
-            Pos2::new(right_x - 32.0, rect.center().y),
-            Vec2::new(62.0, 26.0),
+            Pos2::new(right_x - 1.0 - width / 2.0, rect.center().y),
+            Vec2::new(width, 26.0),
         );
         if paint_bar_action_pill(
             ui,
             "tg_hist_bizbot_manage",
             manage_rect,
-            &tg_lang::tr::lng_profile_action_short_manage(),
+            &label,
             colors.bar_bg_over,
             colors.active_text_fg,
         ) {
@@ -1488,9 +1548,10 @@ pub fn paint_business_bot_bar(
                 BusinessBotBarEvent::Pause,
             )
         };
+        let width = side_button_width(ui.painter(), lbl, rect);
         let toggle_rect = Rect::from_center_size(
-            Pos2::new(right_x - 34.0, rect.center().y),
-            Vec2::new(66.0, 26.0),
+            Pos2::new(right_x - 1.0 - width / 2.0, rect.center().y),
+            Vec2::new(width, 26.0),
         );
         if paint_bar_action_pill(ui, "tg_hist_bizbot_toggle", toggle_rect, lbl, bg, fg) {
             event = Some(ev);
@@ -1727,4 +1788,67 @@ pub fn paint_bot_start_bar(ui: &mut Ui, rect: Rect, colors: &HistoryColors) -> b
         colors.active_text_fg,
     );
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_app_core::stand_in::theme::Palette;
+
+    /// The words that are written, with their places.
+    fn written(ctx: &egui::Context, paint: impl FnMut(&mut Ui)) -> Vec<(String, Rect)> {
+        let mut out = ctx.run_ui(egui::RawInput::default(), paint);
+        out.textures_delta.clear();
+        let texts = out.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                Some((t.galley.text().to_owned(), rect))
+            }
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn buttons_are_as_wide_as_their_words_and_stay_beside_each_other() {
+        let ctx = egui::Context::default();
+        let font = FontId::proportional(BAR_PILL_FONT);
+        // "Donaudampfschifffahrt": a translation can be long.
+        let labels = ["Ok", "Donaudampfschifffahrt ablehnen", "Weiterleiten"];
+        let _ = written(&ctx, |ui| {
+            let painter = ui.painter();
+            let wide = button_widths(painter, &labels, &font, 46.0, 6.0, 900.0);
+            for (label, width) in labels.iter().zip(&wide) {
+                let text =
+                    painter.layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE);
+                assert!(text.size().x < *width, "{label}");
+            }
+            assert_eq!(wide[0], 46.0);
+            let narrow = button_widths(painter, &labels, &font, 46.0, 6.0, 200.0);
+            assert!(narrow.iter().sum::<f32>() + 12.0 <= 200.0);
+        });
+
+        // The bar over selected messages in a window as narrow as it gets, and in a wide one.
+        let colors = HistoryColors::from_palette(&Palette::day());
+        for (width, scheduled) in [
+            (250.0, None),
+            (250.0, Some(true)),
+            (380.0, None),
+            (900.0, Some(false)),
+        ] {
+            let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 54.0));
+            let mut words = written(&ctx, |ui| {
+                let _ = paint_selection_top_bar(ui, bar, 1_000, scheduled, &colors);
+            });
+            words.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+            assert!(words.len() >= 3, "{words:?}");
+            for pair in words.windows(2) {
+                let apart = pair[1].1.left() - pair[0].1.right();
+                assert!(apart >= 8.0, "{width}: {words:?}");
+            }
+            assert!(bar.contains_rect(words[words.len() - 1].1), "{words:?}");
+            let sends = words.iter().any(|(text, _)| text.starts_with("Send"));
+            assert_eq!(sends, scheduled == Some(true), "{words:?}");
+        }
+    }
 }

@@ -13,13 +13,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, Weak};
 
 use tg_app_core::notifications::settings::NotifySound;
-use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_crypto::random_u64;
 use tg_data::{PeerBarSettings, PeerNotifySettings};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::bridge::LiveBridgeState;
-use crate::convert::{now_unix_i32, to_data_peer};
+use crate::convert::{now_unix_i32, to_data_msg, to_data_peer};
 use crate::session::LiveSession;
 
 #[derive(Default)]
@@ -27,6 +27,8 @@ struct DialogNotifyExtras {
     /// Last non-silent sound configured for a peer, so disabling sound (`None`) and re-enabling
     /// restores the custom ringtone or local sound (`menu/menu_mute.cpp:328-333`).
     previous_sounds: HashMap<PeerId, NotifySound>,
+    /// The same for topics.
+    previous_topic_sounds: HashMap<(PeerId, MsgId), NotifySound>,
 }
 
 struct RegistryEntry {
@@ -256,6 +258,34 @@ pub(crate) fn set_dialog_sound_enabled(
     };
     set_dialog_notify_sound(live, peer_id, target)?;
     Ok(enabled)
+}
+
+/// [`set_dialog_sound_enabled`] for a topic. "On" is the tone it had, or that of its group.
+pub(crate) fn set_topic_sound_enabled(
+    live: &LiveSession,
+    peer_id: PeerId,
+    topic: MsgId,
+    enabled: bool,
+) -> Result<(), String> {
+    let key = (peer_id, topic);
+    let now = live.read_session(|s| {
+        let topic = s.forum_topic(to_data_peer(peer_id), to_data_msg(topic))?;
+        Some(data_sound_to_ui(topic.notify.sound.as_deref()))
+    });
+    let now = now.ok_or("Topic not found.")?;
+    let target = if enabled {
+        let before = with_notify_extras(live, |st| st.previous_topic_sounds.remove(&key));
+        before.unwrap_or_else(NotifySound::default_sound)
+    } else {
+        if !now.none {
+            with_notify_extras(live, |st| {
+                st.previous_topic_sounds.insert(key, now);
+            });
+        }
+        NotifySound::silent()
+    };
+    live.set_topic_sound(peer_id, topic, target);
+    Ok(())
 }
 
 /// Returns `true` when `peer_id` has `PeerBarSettings::REPORT_SPAM` set

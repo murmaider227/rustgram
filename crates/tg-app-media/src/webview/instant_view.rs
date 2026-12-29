@@ -1027,8 +1027,8 @@ impl InstantViewWindow {
                         move |window, joined| {
                             if let Err(err) = joined {
                                 window.joined(channel_id, false);
-                                let site = "channels.joinChannel";
-                                return Some(user_error::refused_text(site, &err.to_string()));
+                                let told = user_error::join_channel(&err.to_string(), false);
+                                return told.into_text();
                             }
                             window.joined(channel_id, true);
                             window.late_events.push(AppWebViewEvent::Toast {

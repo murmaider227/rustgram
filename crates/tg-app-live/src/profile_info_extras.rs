@@ -378,6 +378,17 @@ pub(crate) fn person_info_needed(live: &LiveSession, peer: DataPeerId) -> bool {
     })
 }
 
+/// Whether `peer` is a basic group whose full info did not come yet.
+pub(crate) fn group_info_needed(live: &LiveSession, peer: DataPeerId) -> bool {
+    peer.to_chat().is_some_and(|group| {
+        read_session(live, |s| {
+            s.chat(group).is_some_and(|group| {
+                group.common.loaded_status < LoadedStatus::Full && group.am_in()
+            })
+        })
+    })
+}
+
 /// Loads the full info of `peer_id` into the session (`users.getFullUser`,
 /// `messages.getFullChat` or `channels.getFullChannel`).
 pub(crate) fn load_full_peer(live: &LiveSession, peer_id: PeerId) {

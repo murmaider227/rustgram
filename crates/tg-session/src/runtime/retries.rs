@@ -56,6 +56,12 @@ impl Retries {
         self.waiting.remove(&peer);
     }
 
+    /// The chats that are not to be asked about yet.
+    pub(super) fn waiting(&self) -> impl Iterator<Item = PeerId> {
+        let waits = self.waiting.iter().filter(|(_, retry)| retry.at.is_some());
+        waits.map(|(&peer, _)| peer)
+    }
+
     /// The chats to ask about again now.
     pub(super) fn take_due(&mut self) -> Vec<PeerId> {
         let now = Instant::now();

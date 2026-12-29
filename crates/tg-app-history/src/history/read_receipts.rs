@@ -14,7 +14,7 @@ use egui::{
 };
 use tg_app_core::core_types::dto::engagement::{
     DEFAULT_CHAT_READ_MARK_SIZE_THRESHOLD, DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS, MessageAuthorInfo,
-    MessageReadParticipant, OutboxReadDateStatus, who_read_exists_for_dm,
+    MessageReadParticipant, OutboxReadDateStatus, ReadersRules, who_read_exists_for_dm,
     who_read_exists_for_group,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
@@ -69,6 +69,7 @@ enum ReadQuestion {
 /// What can be asked about `msg` ([`who_read_exists_for_dm`], [`who_read_exists_for_group`]).
 fn question_about(
     peer: &HistoryPeerInfo,
+    rules: ReadersRules,
     msg: &HistoryMessage,
     now_unix: i64,
 ) -> Option<ReadQuestion> {
@@ -81,14 +82,13 @@ fn question_about(
     let unseen = !msg.is_read || msg.is_sending;
     let (question, exists) = match peer.summary.kind {
         PeerKind::User => {
-            let is_bot = peer.summary.status.eq_ignore_ascii_case("bot");
             let exists = who_read_exists_for_dm(
                 msg.outgoing,
                 unseen,
                 peer.summary.is_saved_messages,
-                is_bot,
-                false,
-                false,
+                rules.is_bot,
+                rules.is_service_user,
+                rules.read_dates_private,
                 i64::from(msg.date_unix),
                 effective_now,
                 DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS,
@@ -96,16 +96,12 @@ fn question_about(
             (ReadQuestion::Date, exists)
         }
         PeerKind::Group => {
-            // Estimate group size conservatively when exact count is not embedded in PeerSummary.
-            let approx_members = parse_member_count_from_status(&peer.summary.status)
-                .unwrap_or(10)
-                .max(1);
             let exists = who_read_exists_for_group(
                 msg.outgoing,
                 unseen,
-                false,
-                false,
-                approx_members,
+                rules.participants_hidden,
+                rules.is_monoforum,
+                rules.members,
                 DEFAULT_CHAT_READ_MARK_SIZE_THRESHOLD,
                 i64::from(msg.date_unix),
                 effective_now,
@@ -124,13 +120,14 @@ impl ContextMenuEngagementInfo {
     #[must_use]
     pub fn begin(
         peer: &HistoryPeerInfo,
+        rules: ReadersRules,
         msg: &HistoryMessage,
         now_unix: i64,
     ) -> (
         Self,
         Option<impl FnOnce(&dyn HistoryBackend) -> Self + Send + 'static>,
     ) {
-        let question = question_about(peer, msg, now_unix);
+        let question = question_about(peer, rules, msg, now_unix);
         let info = Self {
             peer_id: peer.summary.id,
             msg_id: msg.id,
@@ -248,16 +245,6 @@ pub fn format_dm_read_date_label(status: OutboxReadDateStatus, reference_now_uni
 pub fn format_read_timestamp(date_unix: i32, reference_now_unix: i64) -> String {
     let read = i64::from(date_unix).max(0);
     tg_app_core::dates::read_date_at(read, reference_now_unix.max(read))
-}
-
-fn parse_member_count_from_status(status: &str) -> Option<i32> {
-    let digits: String = status
-        .split_whitespace()
-        .next()?
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect();
-    digits.parse::<i32>().ok().filter(|&n| n > 0)
 }
 
 /// Modal list of group readers (`messages.getMessageReadParticipants`) opened when clicking
@@ -555,5 +542,43 @@ mod tests {
         let hidden = format_dm_read_date_label(OutboxReadDateStatus::MyPrivacyHidden, now);
         assert!(hidden.contains(&tr::lng_context_read_hidden()));
         assert!(hidden.contains(&tr::lng_context_read_show()));
+    }
+
+    /// Bots and big groups were known by the English words of their status line.
+    #[test]
+    fn who_read_is_asked_by_what_the_chat_is_and_not_by_its_words() {
+        use crate::history::tests_w4_text_snap::{group_info, group_peer, message};
+        let mut own = message(group_peer(), 7, 1, "Me", "hello");
+        own.outgoing = true;
+        own.is_read = true;
+        let now = i64::from(own.date_unix) + 60;
+        let asks = |kind, status: &str, rules| {
+            let mut peer = group_info(group_peer());
+            peer.summary.kind = kind;
+            peer.summary.status = status.to_owned();
+            question_about(&peer, rules, &own, now).is_some()
+        };
+        let person = ReadersRules::default();
+        let bot = ReadersRules {
+            is_bot: true,
+            ..person
+        };
+        for status in ["bot", "\u{431}\u{43e}\u{442}", "Bot de Telegram"] {
+            assert!(!asks(PeerKind::User, status, bot), "{status}");
+            assert!(asks(PeerKind::User, status, person), "{status}");
+        }
+        let group = |members| ReadersRules { members, ..person };
+        for status in [
+            "12 members",
+            "\u{433}\u{440}\u{443}\u{43f}\u{43f}\u{430}, 12 000",
+        ] {
+            assert!(asks(PeerKind::Group, status, group(12)), "{status}");
+            assert!(!asks(PeerKind::Group, status, group(12_000)), "{status}");
+        }
+        let hidden = ReadersRules {
+            participants_hidden: true,
+            ..group(12)
+        };
+        assert!(!asks(PeerKind::Group, "", hidden));
     }
 }

@@ -29,6 +29,87 @@ pub fn group_setting(raw: &str) -> UserFacingError {
     })
 }
 
+/// People were not added to a group or channel, or to a group that was to be made with them
+/// (`ShowAddParticipantsError` in `boxes/add_contact_box.cpp`). A box after `PEER_FLOOD`, for its
+/// link to @SpamBot.
+#[must_use]
+pub fn people_not_added(raw: &str, to_channel: bool) -> UserFacingError {
+    if ApiFailure::parse("channels.inviteToChannel", raw).is("PEER_FLOOD") {
+        // The text about channels is the one about messages.
+        return super::spambot_inform(if to_channel {
+            tr::lng_cant_send_to_not_contact
+        } else {
+            tr::lng_cant_invite_not_contact
+        });
+    }
+    group_setting(raw)
+}
+
+/// Who posts a story, for [`story_refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoryPoster {
+    /// A group, and not a channel or the account itself.
+    pub is_group: bool,
+    /// The account has Telegram Premium.
+    pub is_premium: bool,
+    /// Premium is sold (`session->premiumPossible()`).
+    pub premium_possible: bool,
+}
+
+/// Why a story was not posted (`CanSendStoryFromError` in `api/api_stories.cpp`,
+/// `ShowCanSendStoryError`, `StoriesCountLimitBox` and the weekly and monthly one of
+/// `boxes/premium_limits_box.cpp`). Never empty.
+#[must_use]
+pub fn story_refused(raw: &str, poster: StoryPoster) -> String {
+    let failure = ApiFailure::parse("stories.sendStory", raw);
+    let name = failure.error_type().unwrap_or_default();
+    let limits = tg_payments::premium::PremiumLimits::new(poster.is_premium);
+    let limit = |key: &str, free: i32, premium: i32| {
+        let (key, fallback) = if poster.is_premium {
+            (format!("{key}_limit_premium"), premium)
+        } else {
+            (format!("{key}_limit_default"), free)
+        };
+        limits.overrides.get(&key).copied().unwrap_or(fallback)
+    };
+    let offers = !poster.is_premium && poster.premium_possible;
+    let text = if name == "PREMIUM_ACCOUNT_REQUIRED" {
+        "Only Telegram Premium subscribers can post stories.".to_owned()
+    } else if name.contains("BOOSTS_REQUIRED") {
+        if poster.is_group {
+            tr::lng_story_boosts_required_group()
+        } else {
+            tr::lng_story_boosts_required()
+        }
+    } else if name == "STORIES_TOO_MUCH" {
+        let count = limit("story_expiring", 50, 100);
+        if offers {
+            tr::lng_story_limit_count(count)
+        } else {
+            tr::lng_story_limit_count_premium(count)
+        }
+    } else if name.starts_with("STORY_SEND_FLOOD_WEEKLY") {
+        let count = limit("stories_sent_weekly", 7, 70);
+        if offers {
+            tr::lng_story_limit_weekly(count)
+        } else {
+            tr::lng_story_limit_weekly_premium(count)
+        }
+    } else if name.starts_with("STORY_SEND_FLOOD_MONTHLY") {
+        let count = limit("stories_sent_monthly", 30, 300);
+        if offers {
+            tr::lng_story_limit_monthly(count)
+        } else {
+            tr::lng_story_limit_monthly_premium(count)
+        }
+    } else if name.starts_with("STORY_LIVE_ALREADY") {
+        tr::lng_story_live_already()
+    } else {
+        return super::box_error("stories", raw);
+    };
+    text.replace("**", "")
+}
+
 /// `messages.getMessageReactionsList` for the "who reacted" list
 /// (`history/view/reactions/history_view_reactions_list.cpp:440-480`): no failure handler.
 #[must_use]

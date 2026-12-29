@@ -19,7 +19,8 @@ use tg_history::consts::{
     MSG_WAVEFORM_MIN,
 };
 use tg_history::{
-    BubbleCornerRounding, BubbleRounding, GroupedMediaLayout, MediaLayout, apply_rounding_sides,
+    BubbleCornerRounding, BubbleRounding, GroupedMediaLayout, MediaLayout, RectParts,
+    apply_rounding_sides,
 };
 use tg_lottie::{Composition, Size as LottieSize, render_composition};
 use tg_media::image::inline::from_inline_bytes;
@@ -976,6 +977,39 @@ fn paint_album(
                     now_secs,
                 );
             }
+            if item.is_gif {
+                let gif = paint_gif_tile(
+                    ui,
+                    item,
+                    part.sides,
+                    tile_rect,
+                    cr,
+                    resp.hovered(),
+                    spoiler_hidden,
+                    runtime.as_deref_mut(),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    interaction = match (gif, runtime.as_deref_mut()) {
+                        (GifTile::OnItsWay, rt) => {
+                            cancel_transfer(rt, item.msg_id);
+                            None
+                        }
+                        (_, Some(rt)) if spoiler_hidden => rt.cover_clicked(item.msg_id, now_secs),
+                        (GifTile::ToDownload, Some(rt)) => {
+                            rt.queue_download(item.msg_id, MediaDownloadAction::Start);
+                            None
+                        }
+                        _ => Some(MediaInteraction::OpenMedia {
+                            msg_id,
+                            album_index: Some(idx),
+                        }),
+                    };
+                }
+                continue;
+            }
             let transfer = runtime.as_deref().and_then(|rt| rt.transfer(item.msg_id));
             let on_its_way = runtime.as_deref_mut().is_some_and(|rt| {
                 let over = f32::from(u8::from(resp.hovered()));
@@ -1025,6 +1059,87 @@ fn paint_album(
     }
 
     interaction
+}
+
+/// What a click on a GIF of an album does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GifTile {
+    Open,
+    ToDownload,
+    OnItsWay,
+}
+
+/// A GIF in an album (`Gif::drawGrouped`): in a tile from side to side it moves by itself; in a
+/// smaller one it is a picture with the play button, or with the arrow while it is not here.
+#[allow(clippy::too_many_arguments)]
+fn paint_gif_tile(
+    ui: &Ui,
+    item: &AlbumItem,
+    sides: RectParts,
+    rect: Rect,
+    rounding: CornerRadius,
+    hovered: bool,
+    covered: bool,
+    runtime: Option<&mut HistoryMediaRuntime>,
+) -> GifTile {
+    let Some(rt) = runtime else {
+        paint_play_circle(ui.painter(), rect.center(), 18.0);
+        return GifTile::Open;
+    };
+    let now_secs = ui.input(|i| i.time);
+    let picture = Vec2::new(item.width.max(1) as f32, item.height.max(1) as f32);
+    // `Gif::fullFeaturedGrouped`.
+    let is_full = sides.contains(RectParts::LEFT) && sides.contains(RectParts::RIGHT);
+    // Under the spoiler nothing moves.
+    let texture = if covered {
+        None
+    } else if is_full {
+        let scale = (rect.width() / picture.x).max(rect.height() / picture.y);
+        let scale = scale.min(480.0 / picture.max_elem());
+        let size = picture * scale;
+        let size = (
+            size.x.round().max(1.0) as u32,
+            size.y.round().max(1.0) as u32,
+        );
+        rt.inline_clip_frame(
+            ui.ctx(),
+            item.msg_id,
+            InlinePlaybackKind::Gif,
+            Some(size),
+            (now_secs * 1000.0).max(0.0) as i64,
+        )
+        .and_then(|frame| Some((frame.texture?, frame.is_playing)))
+    } else if item.stripped_thumb.is_none() {
+        let side = rect.size().max_elem().round().clamp(64.0, 480.0) as u32;
+        rt.get_or_generate_video_thumb(ui.ctx(), item.msg_id, side, false)
+            .map(|still| (still, false))
+    } else {
+        None
+    };
+    let is_playing = matches!(texture, Some((_, true)));
+    if let Some((texture, _)) = texture {
+        ui.painter().add(
+            egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
+                .with_texture(texture.id(), cover_uv(rect.size(), picture)),
+        );
+    }
+    let over = f32::from(u8::from(hovered));
+    if rt.paint_media_transfer(ui.painter(), item.msg_id, rect, now_secs, over) {
+        return GifTile::OnItsWay;
+    }
+    let file_load = rt.descriptor(item.msg_id).and_then(|d| d.file_load);
+    if rt.cover_tag(item.msg_id).is_some() {
+        // The tag takes the middle.
+        return GifTile::Open;
+    }
+    if file_load == Some(FileLoadState::NotLoaded) {
+        HistoryMediaRuntime::paint_photo_download(ui.painter(), rect, over);
+        return GifTile::ToDownload;
+    }
+    if !is_playing {
+        paint_play_circle(ui.painter(), rect.center(), 18.0);
+    }
+    GifTile::Open
 }
 
 fn paint_video_badge(painter: &Painter, rect: Rect, text: &str) {

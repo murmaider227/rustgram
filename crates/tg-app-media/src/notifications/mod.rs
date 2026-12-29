@@ -31,7 +31,7 @@ use crate::notifications::settings::{
 };
 use crate::tray::{TrayAccountEntry, TrayAction, TrayController, TrayPlatform, WorkMode};
 use tg_app_core::stand_in::theme::Palette;
-use tg_app_core::stand_in::types::PeerKind;
+use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 
 enum NotifyBackendSlot {
     Mock(MockNotifyBackend),
@@ -257,17 +257,13 @@ impl AppNotifyTrayHost {
         &mut self.system
     }
 
-    /// Updates the chat whose messages are on the screen, with its topic (`MsgId(0)`: the chat
-    /// itself), so notifications for it are suppressed while focused.
-    pub fn set_active_chat(
-        &mut self,
-        chat: Option<(
-            tg_app_core::stand_in::types::PeerId,
-            tg_app_core::stand_in::types::MsgId,
-        )>,
-    ) {
-        self.focus.active_peer_id = chat.map(|(peer, _)| peer);
-        self.focus.active_topic_root_id = chat.map(|(_, topic)| topic).unwrap_or_default();
+    /// Updates the chats, each with its topic (`MsgId(0)`: the chat itself), whose new messages are
+    /// seen at once: that of the main window, and those of the separate ones. They give no
+    /// notification; an open chat that is scrolled up does.
+    pub fn set_read_chats(&mut self, main: Option<(PeerId, MsgId)>, windows: Vec<(PeerId, MsgId)>) {
+        self.focus.active_peer_id = main.map(|(peer, _)| peer);
+        self.focus.active_topic_root_id = main.map(|(_, topic)| topic).unwrap_or_default();
+        self.focus.read_in_windows = windows;
     }
 
     /// Returns the active [`NotificationPreferences`] applied to this host.
@@ -632,6 +628,24 @@ mod tests {
         // Active chat + focused -> Skip.
         assert_eq!(
             sys.evaluate_skip(&notif, &focus, 1_000, 1_700_000_000),
+            SkipDecision::Skip(SkipReason::ActiveChatFocused)
+        );
+
+        // A reaction there is told: it can be to a message far above.
+        let reaction = IncomingMessageNotification {
+            notification_type: ItemNotificationType::Reaction,
+            ..notif.clone()
+        };
+        assert_eq!(
+            sys.evaluate_skip(&reaction, &focus, 1_000, 1_700_000_000),
+            SkipDecision::Notify { silent: true }
+        );
+
+        // The chat has the focus in a window of its own.
+        let mut own_window = WindowFocusState::with_defaults(1);
+        own_window.read_in_windows = vec![(peer, MsgId(0))];
+        assert_eq!(
+            sys.evaluate_skip(&notif, &own_window, 1_000, 1_700_000_000),
             SkipDecision::Skip(SkipReason::ActiveChatFocused)
         );
 
@@ -1165,9 +1179,19 @@ mod tests {
         assert!(sys.dispatched_notifications().is_empty());
         assert!(sys.sound_player().play_history().is_empty());
 
-        // Turn Focus Assist off -> notification displays in custom popup manager.
+        // Turn Focus Assist off -> what came meanwhile stays unsaid, the next one is shown.
         sys.set_suppression_provider(Box::new(MockSuppressionProvider::default()));
         sys.tick(&mut backend, &focus, 1_300, now_unix);
+        assert!(sys.dispatched_notifications().is_empty());
+        let next = IncomingMessageNotification {
+            session_id: 1,
+            peer_id: peer,
+            msg_id: MsgId(50),
+            text: "After Focus Assist".to_owned(),
+            ..IncomingMessageNotification::default()
+        };
+        let _ = sys.schedule(next, &focus, 1_310, now_unix);
+        sys.tick(&mut backend, &focus, 1_330 + MINIMAL_DELAY_MS, now_unix);
         assert_eq!(sys.dispatched_notifications().len(), 1);
         assert_eq!(sys.custom_popups().active_visible_count(), 1);
 
@@ -1177,14 +1201,45 @@ mod tests {
             peer_id: peer,
             read_till_id: MsgId(50),
         });
-        sys.tick(&mut backend, &focus, 1_350, now_unix);
+        sys.tick(&mut backend, &focus, 1_450, now_unix);
         assert_eq!(sys.custom_popups().active_visible_count(), 0);
 
         // Platform switch between Default and Dummy.
-        sys.set_manager_type(ManagerType::Dummy, 1_400);
+        sys.set_manager_type(ManagerType::Dummy, 1_500);
         assert_eq!(sys.manager_type(), ManagerType::Dummy);
-        sys.select_manager(1_400);
+        sys.select_manager(1_500);
         assert_eq!(sys.manager_type(), ManagerType::Default);
+    }
+
+    #[test]
+    fn do_not_disturb_loses_what_the_program_shows_and_not_what_the_system_does() {
+        let now_unix = 1_700_000_000;
+        let quiet = NotificationSuppressionState {
+            user_state: UserNotificationState::AcceptsNotifications,
+            focus_assist: FocusAssistProfile::AlarmsOnly,
+            quiet_hours_registry: false,
+        };
+        let focus = WindowFocusState::with_defaults(1);
+        for (manager, shown) in [(ManagerType::Default, 0), (ManagerType::Native, 1)] {
+            let mut backend = MockNotifyBackend::new();
+            let known = NotifySettingsStore::default();
+            let mut sys = make_headless_system(NotificationPreferences::default(), known);
+            sys.set_manager_type(manager, 0);
+            sys.set_suppression_provider(Box::new(MockSuppressionProvider { state: quiet }));
+            let message = IncomingMessageNotification {
+                session_id: 1,
+                peer_id: MockNotifyBackend::PEER_SUPPORT_DESK,
+                msg_id: MsgId(50),
+                ..IncomingMessageNotification::default()
+            };
+            let _ = sys.schedule(message, &focus, 1_000, now_unix);
+            sys.tick(&mut backend, &focus, 1_200, now_unix);
+            assert_eq!(sys.dispatched_notifications().len(), shown, "{manager:?}");
+            assert!(sys.sound_player().play_history().is_empty(), "{manager:?}");
+            sys.set_suppression_provider(Box::new(MockSuppressionProvider::default()));
+            sys.tick(&mut backend, &focus, 5_000, now_unix);
+            assert_eq!(sys.dispatched_notifications().len(), shown, "{manager:?}");
+        }
     }
 
     #[test]

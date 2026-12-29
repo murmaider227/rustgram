@@ -250,3 +250,140 @@ fn a_draft_whose_list_cannot_be_written_is_not_saved() {
     assert!(run.drafts().is_empty());
     assert_eq!(files(dir.path()), ["index.json"]);
 }
+
+/// `RestoreStoryPrivacy`: also after a restart, and never for a channel.
+#[test]
+fn a_new_story_starts_with_the_audience_of_the_last_one() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let dir = tempfile::tempdir().expect("dir");
+    let palette = tg_app_core::stand_in::theme::Palette::day();
+    let shown = |host: AppStoriesHost| {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 900.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                move |ui, host: &mut AppStoriesHost| host.update_and_render(ui.ctx(), &palette),
+                host,
+            );
+        harness.run_steps(3);
+        harness
+    };
+    let audience = |host: &AppStoriesHost| {
+        let composer = host.composer().expect("composer");
+        composer.privacy_box.to_input()
+    };
+    let contacts = |disallow_peers| StoryPrivacyInput {
+        privacy: StoryPrivacy::Contacts,
+        allow_peers: Vec::new(),
+        disallow_peers,
+    };
+
+    // A confirmed list of people is enough (`choose`).
+    let mut run = host(dir.path());
+    run.open_composer();
+    let mut harness = shown(run);
+    let composer = harness.state_mut().composer_mut().expect("composer");
+    composer.show_privacy_editor = true;
+    composer.privacy_box.privacy = StoryPrivacy::Contacts;
+    composer
+        .privacy_box
+        .excluded_contacts
+        .insert(mock_peers::CEDAR);
+    composer.privacy_box.editing_list = Some(PrivacyPeerListKind::ExcludedContacts);
+    harness.run_steps(3);
+    // "Cancel" would still take it back.
+    for button in ["Done", "Save Privacy"] {
+        let mut now = host(dir.path());
+        now.open_composer();
+        assert_eq!(audience(&now), StoryPrivacyInput::default());
+        let button = harness.get_by_label(button).rect().center();
+        harness.event(egui::Event::PointerMoved(button));
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(2);
+        }
+    }
+    let mut run = host(dir.path());
+    run.open_composer();
+    assert_eq!(audience(&run), contacts(vec![mock_peers::CEDAR]));
+
+    // So is a posted story.
+    let mut composer = run.composer.take().expect("composer");
+    composer.privacy_box.privacy = StoryPrivacy::CloseFriends;
+    composer.media = full_draft().media;
+    let story = composer.build_send_request().expect("a story");
+    let post = SendStoryOutcome::SubmitSend(story);
+    run.handle_composer_outcome(post, &mut composer, 1_760_000_000, 0);
+    let mut run = host(dir.path());
+    run.open_composer();
+    assert_eq!(audience(&run).privacy, StoryPrivacy::CloseFriends);
+
+    // Everybody sees the story of a channel, and that says nothing of the next own one.
+    run.open_composer_as(mock_peers::AURORA);
+    assert_eq!(audience(&run), StoryPrivacyInput::default());
+    let mut composer = run.composer.take().expect("composer");
+    composer.media = full_draft().media;
+    let story = composer.build_send_request().expect("a story");
+    let post = SendStoryOutcome::SubmitSend(story);
+    run.handle_composer_outcome(post, &mut composer, 1_760_000_000, 0);
+    run.open_composer();
+    assert_eq!(audience(&run).privacy, StoryPrivacy::CloseFriends);
+}
+
+/// Before, only the last one was seen.
+#[test]
+fn notes_of_one_moment_are_shown_one_after_the_other() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut run = host(dir.path());
+    run.show_toast("The first story was not posted.", 1_000);
+    run.show_toast("The second story was not posted.", 1_000);
+    let at = |run: &mut AppStoriesHost, now_ms: i64| {
+        let now = now_ms as f64 / 1000.0;
+        run.notes.at(now).map(str::to_owned)
+    };
+    let first = at(&mut run, 1_100).expect("a note");
+    assert_eq!(first, "The first story was not posted.");
+    let second = at(&mut run, 1_100 + (NOTE_SECS * 1000.0) as i64 + 200);
+    assert_eq!(second.as_deref(), Some("The second story was not posted."));
+}
+
+/// A draft whose audience cannot be read is not for everybody.
+#[test]
+fn a_draft_with_a_broken_audience_is_for_nobody() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut run = host(dir.path());
+    let id = run.save_draft(full_draft()).expect("saved");
+    let user = run.backend.self_peer_id().to_user().expect("user").0;
+    let index = dir
+        .path()
+        .join(format!("tdata/story_drafts/{user}/index.json"));
+    let text = std::fs::read_to_string(&index).expect("index");
+    let broken = text.replace("\"contacts\"", "\"some friends\"");
+    assert_ne!(broken, text);
+    std::fs::write(&index, broken).expect("index");
+    let mut run = host(dir.path());
+    run.open_drafts(true);
+    let draft = run.drafts().iter().find(|d| d.id == id).expect("draft");
+    assert_eq!(draft.privacy.privacy, StoryPrivacy::SelectedContacts);
+    assert!(draft.privacy.allow_peers.is_empty());
+
+    // So is a new story after a last one that cannot be read.
+    std::fs::write(index.with_file_name("audience.json"), "{").expect("audience");
+    let mut run = host(dir.path());
+    run.open_composer();
+    let next = run.composer().expect("composer").privacy_box.to_input();
+    assert_eq!(next, for_nobody());
+}
+
+fn for_nobody() -> StoryPrivacyInput {
+    StoryPrivacyInput {
+        privacy: StoryPrivacy::SelectedContacts,
+        ..StoryPrivacyInput::default()
+    }
+}

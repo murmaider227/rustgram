@@ -612,6 +612,7 @@ pub fn message_media_from_tl(media: &tl_enums::MessageMedia) -> MessageMedia {
                             voters: av.voters.unwrap_or(0),
                             chosen: av.chosen,
                             correct: av.correct,
+                            recent_voters: poll_voters_from_tl(av).unwrap_or_default(),
                         }
                     })
                     .collect(),
@@ -641,6 +642,7 @@ pub fn message_media_from_tl(media: &tl_enums::MessageMedia) -> MessageMedia {
                 public_voters: poll.public_voters,
                 multiple_choice: poll.multiple_choice,
                 quiz: poll.quiz,
+                creator: poll.creator,
                 close_period: poll.close_period,
                 close_date: poll.close_date,
                 results,
@@ -1204,4 +1206,11 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
         }
         tl_enums::MessageAction::NoPaidMessagesTokenUsed => ServiceAction::NoPaidMessagesTokenUsed,
     }
+}
+
+/// Who chose an answer lately (`pollAnswerVoters.recent_voters`).
+#[must_use]
+pub fn poll_voters_from_tl(answer: &tl_types::PollAnswerVoters) -> Option<Vec<PeerId>> {
+    let voters = answer.recent_voters.as_deref()?;
+    Some(voters.iter().map(peer_id_from_tl).collect())
 }

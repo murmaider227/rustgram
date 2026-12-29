@@ -4,6 +4,7 @@
 //! on a thread of their own: a hung notification server must not freeze the window.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -34,6 +35,8 @@ enum Job {
 pub(crate) struct Toasts {
     shown: Shown,
     jobs: mpsc::Sender<Job>,
+    /// "Do not disturb" of the server, as it said last.
+    inhibited: Arc<AtomicBool>,
     connection: Option<Connection>,
 }
 
@@ -69,6 +72,19 @@ impl Toasts {
                     }
                 }
             })?;
+        let inhibited = Arc::new(AtomicBool::new(false));
+        std::thread::Builder::new()
+            .name("notify-inhibited".to_owned())
+            .spawn({
+                let inhibited = Arc::clone(&inhibited);
+                let proxy = proxy.clone();
+                move || {
+                    // The first one is what it is now. A server without the property says nothing.
+                    for change in proxy.receive_property_changed::<bool>("Inhibited") {
+                        inhibited.store(change.get().unwrap_or(false), Ordering::Relaxed);
+                    }
+                }
+            })?;
         let (jobs, queue) = mpsc::channel();
         std::thread::Builder::new()
             .name("notify-send".to_owned())
@@ -85,6 +101,7 @@ impl Toasts {
         Ok(Self {
             shown,
             jobs,
+            inhibited,
             connection: Some(connection),
         })
     }
@@ -111,6 +128,11 @@ impl Toasts {
             }
             !clear
         });
+    }
+
+    /// Whether the sound and the flash are to be left out (`invokeIfNotInhibited`).
+    pub(crate) fn is_inhibited(&self) -> bool {
+        self.inhibited.load(Ordering::Relaxed)
     }
 
     pub(crate) fn active_count(&self) -> usize {

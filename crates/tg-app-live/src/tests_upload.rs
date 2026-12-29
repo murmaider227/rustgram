@@ -1175,6 +1175,7 @@ fn album_upload_uses_upload_media_then_send_multi_media_with_caption_entities() 
                     stripped_thumb: None,
                     fallback_rgb: ([0, 0, 0], [0, 0, 0]),
                     video_duration_secs: None,
+                    is_gif: false,
                     label: "staged_a.jpg".to_owned(),
                 },
                 AlbumItem {
@@ -1184,6 +1185,7 @@ fn album_upload_uses_upload_media_then_send_multi_media_with_caption_entities() 
                     stripped_thumb: None,
                     fallback_rgb: ([0, 0, 0], [0, 0, 0]),
                     video_duration_secs: None,
+                    is_gif: false,
                     label: "staged_b.jpg".to_owned(),
                 },
             ])),

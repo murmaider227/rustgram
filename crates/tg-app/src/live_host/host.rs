@@ -447,6 +447,12 @@ impl LiveActiveWorkspace {
         &self.calls_host
     }
 
+    /// A call of any account begins or ends: what sounds waits for its end.
+    pub fn set_in_call(&mut self, in_call: bool) {
+        self.controller.set_in_call(in_call);
+        self.stories_host.set_in_call(in_call);
+    }
+
     /// Returns a mutable reference to the live [`AppCallsHost`].
     pub fn calls_host_mut(&mut self) -> &mut AppCallsHost {
         &mut self.calls_host
@@ -666,8 +672,10 @@ impl LiveActiveWorkspace {
         let theme_mode = self.controller.theme_mode();
         if let Some(notify_tray) = self.notify_tray.as_mut() {
             let controller = &self.controller;
-            let chat = controller.active_focused_peer();
-            notify_tray.set_active_chat(chat.zip(controller.active_focused_topic()));
+            notify_tray.set_read_chats(
+                controller.chat_read_now(),
+                controller.chats_read_in_windows(),
+            );
             notify_tray.update_and_render(
                 ctx,
                 &palette,
@@ -707,6 +715,9 @@ impl LiveActiveWorkspace {
         // that is thrown away.
         if self.pending_stories.is_none() || self.stories_host.has_open_window() {
             self.stories_host.update_and_render(ctx, &palette);
+        }
+        if self.stories_host.has_video_sound() {
+            self.controller.close_pip();
         }
         if let Some(stream_desc) = self.stories_host.viewer_mut().take_pending_video_stream() {
             self.open_live_story(stream_desc, ctx);

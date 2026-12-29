@@ -152,11 +152,15 @@ pub fn server_refusal(name: &str) -> String {
         "EMAIL_NOT_ALLOWED" => tr::lng_settings_error_email_not_alowed(),
         "USERNAME_INVALID" => tr::lng_username_invalid(),
         "USERNAME_OCCUPIED" => tr::lng_username_occupied(),
-        "CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_ID_INVALID" => tr::lng_group_not_accessible(),
+        "CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_ID_INVALID" => {
+            // A group or a channel: who knows which one says so.
+            tr::lng_restore_windows_unavailable()
+        }
         "INVITE_HASH_INVALID" | "INVITE_HASH_EXPIRED" => tr::lng_group_invite_bad_link(),
         "MESSAGE_ID_INVALID" | "MSG_ID_INVALID" => tr::lng_message_not_found(),
         "STICKERSET_INVALID" => tr::lng_stickers_not_found(),
-        "VOICE_MESSAGES_FORBIDDEN" => tr::lng_restricted_send_voice_messages("This person"),
+        // Who knows the person names them ([`send_message_to`]).
+        "VOICE_MESSAGES_FORBIDDEN" => tr::lng_cant_do_this(),
         "CHAT_WRITE_FORBIDDEN" | "CHAT_SEND_PLAIN_FORBIDDEN" => {
             tr::lng_restricted_send_message_all()
         }

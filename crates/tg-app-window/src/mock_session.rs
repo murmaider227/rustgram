@@ -365,6 +365,8 @@ struct MockSessionState {
         tg_app_core::core_types::dto::rich_compose::RichThreadDraft,
     >,
     forum_topics: HashMap<PeerId, Vec<ForumTopic>>,
+    /// Topics without a sound.
+    silent_topics: std::collections::HashSet<(PeerId, MsgId)>,
     topic_messages: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     replies: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     members: HashMap<PeerId, Vec<MemberEntry>>,
@@ -926,6 +928,7 @@ impl MockSessionState {
             article_drafts: HashMap::new(),
             local_fields: HashMap::new(),
             forum_topics,
+            silent_topics: Default::default(),
             topic_messages,
             replies,
             members,
@@ -1142,6 +1145,7 @@ impl MockSessionState {
             last_message_id,
             last_message,
             last_message_spoilers: Vec::new(),
+            last_message_italic: false,
             last_sender,
             last_message_time: peer.last_message_time,
             send_state,
@@ -1418,6 +1422,7 @@ impl MockSessionState {
                     preview_thumb: None,
                     preview_colored_len: 0,
                     preview_spoilers: Vec::new(),
+                    preview_italic: false,
                     quote_text: None,
                 })
         });
@@ -1585,6 +1590,7 @@ impl MockSessionState {
             media_kind: NotificationMediaKind::Text,
             outgoing: false,
             silent: false,
+            hides_reaction_sender: false,
             mentions_me,
             is_reply_to_me: false,
             is_pinned: false,
@@ -3062,6 +3068,7 @@ impl DialogsBackend for SharedSessionHandle {
                             sender_name: peer.kind.is_group().then(|| m.sender_name.clone()),
                             text: m.preview_snippet(),
                             text_spoilers: Vec::new(),
+                            text_italic: false,
                             time: LocalDateTime::from_unix_utc(i64::from(m.date_unix)),
                             send_state: match (
                                 m.outgoing && peer.kind != InfoPeerKind::SavedMessages,
@@ -4080,6 +4087,7 @@ impl HistoryBackend for SharedSessionHandle {
                     sender_name: m.sender_name.clone(),
                     preview: m.preview_snippet(),
                     preview_spoilers: Vec::new(),
+                    preview_italic: false,
                 })
             })
             .collect()
@@ -4354,6 +4362,7 @@ impl HistoryBackend for SharedSessionHandle {
                 preview_thumb: None,
                 preview_colored_len: 0,
                 preview_spoilers: Vec::new(),
+                preview_italic: false,
                 quote_text: request.reply_quote.as_ref().map(|q| q.text.clone()),
             }
         });
@@ -4686,6 +4695,7 @@ impl HistoryBackend for SharedSessionHandle {
             )),
             is_public: false,
             mute_until: topic.muted.then_some(i32::MAX),
+            silent: st.silent_topics.contains(&(peer_id, topic_root_id)),
             last_message: topic_root_id,
         })
     }
@@ -4703,6 +4713,25 @@ impl HistoryBackend for SharedSessionHandle {
         let topics = st.forum_topics.get_mut(&peer_id);
         let topic = topics.and_then(|t| t.iter_mut().find(|t| t.root_id == topic_root_id));
         topic.ok_or("Topic not found.")?.muted = seconds > 0;
+        Ok(())
+    }
+
+    fn set_topic_sound_enabled(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        let key = (peer_id, topic_root_id);
+        if enabled {
+            st.silent_topics.remove(&key);
+        } else {
+            st.silent_topics.insert(key);
+        }
         Ok(())
     }
 
@@ -5672,6 +5701,15 @@ impl HistoryBackend for MockSession {
         seconds: i32,
     ) -> Result<(), String> {
         self.handle.mute_topic(peer_id, topic_root_id, seconds)
+    }
+    fn set_topic_sound_enabled(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.handle
+            .set_topic_sound_enabled(peer_id, topic_root_id, enabled)
     }
     fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
         self.handle.delete_topic(peer_id, topic_root_id)
@@ -13947,6 +13985,7 @@ fn build_initial_histories() -> (
                     preview_thumb: None,
                     preview_colored_len: 0,
                     preview_spoilers: Vec::new(),
+                    preview_italic: false,
                     quote_text: None,
                 }),
                 forward: None,
@@ -13979,6 +14018,7 @@ fn build_initial_histories() -> (
                         stripped_thumb: Some(synthetic_stripped_thumb(0x21)),
                         fallback_rgb: ([0xE0, 0x85, 0x52], [0x26, 0x3D, 0x6B]),
                         video_duration_secs: None,
+                        is_gif: false,
                         label: "Alpine Ridge Sunset".to_owned(),
                     },
                     AlbumItem {
@@ -13988,6 +14028,7 @@ fn build_initial_histories() -> (
                         stripped_thumb: Some(synthetic_stripped_thumb(0x45)),
                         fallback_rgb: ([0x4B, 0x8A, 0xE6], [0x1C, 0x2F, 0x4E]),
                         video_duration_secs: None,
+                        is_gif: false,
                         label: "Studio Grid Poster".to_owned(),
                     },
                     AlbumItem {
@@ -13997,6 +14038,7 @@ fn build_initial_histories() -> (
                         stripped_thumb: Some(synthetic_stripped_thumb(0x63)),
                         fallback_rgb: ([0x29, 0xB8, 0x84], [0x0E, 0x1E, 0x36]),
                         video_duration_secs: None,
+                        is_gif: false,
                         label: "Northern Aurora Panorama".to_owned(),
                     },
                 ])),
@@ -15067,6 +15109,7 @@ fn build_initial_forum_and_replies() -> (
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     });
     let r3 = make_thread_msg(

@@ -70,6 +70,7 @@ pub use viewer::{
 use compose::UnsentEdit;
 use saved_drafts::DraftsFolder;
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::ui_toast::Notes;
 use tg_app_core::user_error;
 use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 use tg_lang::tr;
@@ -102,7 +103,10 @@ pub struct AppStoriesHost {
     /// The working folder, where the drafts are kept; without one they end with the program.
     drafts_root: Option<PathBuf>,
     drafts_loaded: bool,
-    toast_text: Option<(String, i64)>,
+    /// Notes of one moment are shown one after the other.
+    notes: Notes,
+    /// The audience of the last story, for the next one (`stories.privacy`).
+    last_audience: Option<StoryPrivacyInput>,
     media_cache: StoryMediaCache,
     last_strip_rect: Option<egui::Rect>,
     /// Whether [`Self::sync_add_story_button_hidden`] loaded the persisted pref yet.
@@ -128,6 +132,9 @@ impl HasWork for AppStoriesHost {
         &mut self.work
     }
 }
+
+/// How long a note is shown.
+pub(crate) const NOTE_SECS: f64 = 3.2;
 
 /// What an upload is for.
 enum UploadOf {
@@ -167,7 +174,8 @@ impl AppStoriesHost {
             next_draft_id: 1,
             drafts_root: None,
             drafts_loaded: false,
-            toast_text: None,
+            notes: Notes::default(),
+            last_audience: None,
             media_cache: StoryMediaCache::new(),
             last_strip_rect: None,
             add_story_pref_loaded: false,
@@ -197,7 +205,8 @@ impl AppStoriesHost {
             next_draft_id: 1,
             drafts_root: None,
             drafts_loaded: false,
-            toast_text: None,
+            notes: Notes::default(),
+            last_audience: None,
             media_cache: StoryMediaCache::new(),
             last_strip_rect: None,
             add_story_pref_loaded: false,
@@ -239,6 +248,18 @@ impl AppStoriesHost {
     /// `MediaOverlayWidget::set_video_sound_output`; it is cheap when nothing changed.
     pub fn set_video_sound_output(&mut self, output: Option<crate::media::VideoSoundOutput>) {
         self.media_cache.set_video_sound_output(output);
+    }
+
+    /// A story with sound is on the screen: Picture-in-Picture gives way to it.
+    #[must_use]
+    pub fn has_video_sound(&self) -> bool {
+        self.viewer.is_open() && self.media_cache.has_video_sound()
+    }
+
+    /// A call begins or ends: the video of a story waits for its end (`playbackPauseOnCall`).
+    pub fn set_in_call(&mut self, in_call: bool) {
+        self.viewer
+            .set_in_call(in_call, self.media_cache.has_video_sound());
     }
 
     /// Returns a reference to the [`StoryViewerOverlay`].
@@ -293,6 +314,7 @@ impl AppStoriesHost {
             && !self.drafts_loaded
         {
             self.drafts = folder.load();
+            self.last_audience = folder.load_audience();
         }
         self.drafts_loaded = true;
         self.remove_expired_drafts(folder.as_ref());
@@ -308,6 +330,23 @@ impl AppStoriesHost {
             }
             self.write_drafts(folder);
         }
+    }
+
+    /// The next story starts with the audience of this one (`SaveStoryPrivacy`). A channel has none.
+    fn keep_audience(&mut self, composer: &SendStoryBox) {
+        if !composer.has_audience {
+            return;
+        }
+        let audience = composer.privacy_box.to_input();
+        if self.last_audience.as_ref() == Some(&audience) {
+            return;
+        }
+        if let Some(folder) = self.drafts_folder()
+            && let Err(err) = folder.write_audience(&audience)
+        {
+            tracing::warn!(%err, "the audience of a story is not kept");
+        }
+        self.last_audience = Some(audience);
     }
 
     fn write_drafts(&self, folder: &DraftsFolder) -> bool {
@@ -513,7 +552,8 @@ impl AppStoriesHost {
             }
             return None;
         }
-        let error = user_error::box_error("stories", &raw);
+        let peer = self.posting_as(number, draft.as_deref());
+        let error = self.story_refused(peer, &raw);
         if let Some(composer) = self.asking_composer(number) {
             composer.is_busy = false;
             composer.error_message = Some(error); // local error: mapped above
@@ -532,6 +572,27 @@ impl AppStoriesHost {
             }
         }
         Some(failed)
+    }
+
+    /// Who the refused story is of: the open box is of the one that asked, or the draft is.
+    fn posting_as(&mut self, number: u64, draft: Option<&StoryDraft>) -> PeerId {
+        let own = self.backend.self_peer_id();
+        let open = self
+            .asking_composer(number)
+            .map(|composer| composer.peer_id);
+        open.or(draft.map(|draft| draft.peer_id)).unwrap_or(own)
+    }
+
+    /// Why the story of `peer` was not posted; the page of Telegram Premium opens when that is
+    /// missing (`ShowCanSendStoryError`).
+    fn story_refused(&mut self, peer: PeerId, raw: &str) -> String {
+        self.wants_premium |= raw.contains("PREMIUM_ACCOUNT_REQUIRED");
+        let poster = user_error::StoryPoster {
+            is_group: self.backend.peer_profile(peer).is_megagroup,
+            is_premium: self.backend.account_premium(),
+            premium_possible: self.backend.is_premium_possible(),
+        };
+        user_error::story_refused(raw, poster)
     }
 
     /// The upload is posted: what was kept for another try goes. Returns what to tell.
@@ -755,7 +816,11 @@ impl AppStoriesHost {
         self.backend.forget_stories_blocklist();
         let close_friends = self.backend.close_friends();
         self.drafts_box = None;
-        self.show_composer(SendStoryBox::new(peer, &close_friends));
+        let mut composer = SendStoryBox::new(peer, &close_friends);
+        if let Some(audience) = self.last_audience.as_ref().filter(|_| is_own) {
+            composer.privacy_box = StoryPrivacyBox::from_input(audience, &close_friends);
+        }
+        self.show_composer(composer);
     }
 
     /// Opens the story composer in edit mode for an existing story in the store.
@@ -805,7 +870,7 @@ impl AppStoriesHost {
     /// Returns the most recent active toast message from composer/upload actions, if any.
     #[must_use]
     pub fn active_toast(&self) -> Option<&str> {
-        self.toast_text.as_ref().map(|(s, _)| s.as_str())
+        self.notes.last()
     }
 
     /// Opens the exact `(peer_id, story_id)` requested by a deep link (`t.me/<user>/s/<id>` or
@@ -1117,12 +1182,9 @@ impl AppStoriesHost {
             }
         }
 
-        if let Some((_, until_ms)) = &self.toast_text
-            && now_ms >= *until_ms
-        {
-            self.toast_text = None;
-        }
-        if let Some((msg, _)) = &self.toast_text {
+        if let Some(msg) = self.notes.at(now_ms as f64 / 1000.0) {
+            // The next one comes when this one goes.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
             egui::Area::new(egui::Id::unique("stories_host_toast"))
                 .order(egui::Order::Tooltip)
                 .fade_in(false)
@@ -1150,6 +1212,14 @@ impl AppStoriesHost {
         now_secs: TimeId,
         now_ms: i64,
     ) -> bool {
+        let is_posted = matches!(outcome, SendStoryOutcome::SubmitSend(_));
+        // A list of people counts when the whole choice is confirmed: until then "Cancel" takes
+        // it back.
+        let is_chosen = !composer.show_privacy_editor
+            && std::mem::take(&mut composer.privacy_box.people_chosen);
+        if is_chosen || is_posted {
+            self.keep_audience(composer);
+        }
         match outcome {
             SendStoryOutcome::None => true,
             SendStoryOutcome::Close => false,
@@ -1276,8 +1346,7 @@ impl AppStoriesHost {
                         false
                     }
                     Err(err) => {
-                        composer.error_message =
-                            Some(tg_app_core::user_error::box_error("stories", &err));
+                        composer.error_message = Some(self.story_refused(composer.peer_id, &err));
                         true
                     }
                 }
@@ -1293,8 +1362,7 @@ impl AppStoriesHost {
                         false
                     }
                     Err(err) => {
-                        composer.error_message =
-                            Some(tg_app_core::user_error::box_error("stories", &err));
+                        composer.error_message = Some(self.story_refused(composer.peer_id, &err));
                         true
                     }
                 }
@@ -1333,7 +1401,7 @@ impl AppStoriesHost {
         let Some(msg) = tg_app_core::user_error::visible_toast_text(msg.into()) else {
             return;
         };
-        self.toast_text = Some((msg, now_ms + 3_200));
+        self.notes.show(msg, NOTE_SECS, now_ms as f64 / 1000.0);
     }
 
     /// Dispatches actions emitted by [`StoriesStrip::show_in_search_row`].

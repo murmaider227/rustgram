@@ -144,6 +144,7 @@ pub(super) fn contents() -> Vec<HistoryMessage> {
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     });
     let mut own = message(OWN.0, "Thanks, I read it");
@@ -713,8 +714,253 @@ fn scheduled_messages_are_sent_moved_and_deleted_without_touching_the_chat() {
 
     menu(&mut harness, FILE, "Send Now");
     settle(&mut harness);
+    assert_eq!(shown(&harness), [PHOTO, FILE, LINK], "it asks first");
+    answer(&mut harness, "Send message now?", "Send");
     assert_eq!(shown(&harness), [PHOTO, LINK]);
     assert_eq!(of_chat(&harness, FILE), 2, "it is in the chat now");
+}
+
+/// Clicks `button` of the box that asks `question`.
+fn answer(harness: &mut Harness<'static, Stage>, question: &str, button: &str) {
+    let asked = harness.get_by_label(question).rect();
+    let buttons = harness.get_all_by_label(button);
+    let of_box = buttons
+        .map(|node| node.rect())
+        .find(|rect| rect.top() > asked.top() && rect.top() < asked.bottom() + 60.0)
+        .expect("the button of the box");
+    click(harness, of_box.center(), PointerButton::Primary);
+    settle(harness);
+}
+
+#[test]
+fn selected_scheduled_messages_are_sent_at_once() {
+    let store = store_with(Place::Scheduled, scheduled_contents());
+    let mut harness = open_with(Place::Scheduled, store, SIZE, false, false);
+    let select = |harness: &mut Harness<'static, Stage>| {
+        menu(harness, OWN, "Select");
+        let link = bubble(harness, LINK).left_center() - Vec2::new(60.0, 0.0);
+        click(harness, link, PointerButton::Primary);
+        let mut selected = harness.state().widget.list().selected_msg_ids();
+        selected.sort();
+        assert_eq!(selected, [LINK, OWN]);
+    };
+    select(&mut harness);
+    assert!(
+        harness.query_by_label_contains("Forward").is_none(),
+        "the server does not forward them"
+    );
+    // From the bar; "Cancel" leaves everything as it is.
+    let bar = harness.get_by_label("Send now  2").rect().center();
+    click(&mut harness, bar, PointerButton::Primary);
+    answer(&mut harness, "Send 2 messages now?", "Cancel");
+    assert_eq!(shown(&harness), [PHOTO, FILE, LINK, OWN]);
+    assert_eq!(harness.state().widget.list().selected_count(), 2);
+
+    // The question goes with the list it was asked in.
+    click(&mut harness, bar, PointerButton::Primary);
+    assert!(harness.state().widget.box_over_field());
+    go_to(&mut harness, None);
+    assert!(
+        !harness.state().widget.box_over_field(),
+        "the field takes no keys"
+    );
+    go_to(&mut harness, Some(Place::Scheduled));
+    assert!(harness.query_by_label("Send 2 messages now?").is_none());
+    select(&mut harness);
+
+    // From the menu over the selection.
+    menu(&mut harness, OWN, "Send selected now");
+    answer(&mut harness, "Send 2 messages now?", "Send");
+    assert_eq!(shown(&harness), [PHOTO, FILE]);
+    assert_eq!(harness.state().widget.list().selected_count(), 0);
+    let sent = harness
+        .state()
+        .store
+        .load_slice_around(chat(), MsgId::SHOW_AT_END, 10, 0);
+    let sent: Vec<MsgId> = sent.messages.iter().map(|m| m.id).collect();
+    assert!(
+        sent.ends_with(&[LINK, OWN]),
+        "in the order of the list: {sent:?}"
+    );
+}
+
+#[test]
+fn selected_scheduled_messages_get_a_new_time_and_keep_their_order() {
+    let mut contents = scheduled_contents();
+    // An album is moved as one.
+    for m in contents.iter_mut().filter(|m| [FILE, LINK].contains(&m.id)) {
+        m.extra.grouped_id = Some(5);
+        m.media = contents_photo();
+    }
+    let store = store_with(Place::Scheduled, contents);
+    let mut harness = open_with(Place::Scheduled, store, SIZE, false, false);
+    {
+        let list = harness.state_mut().widget.list_mut();
+        for id in [OWN, LINK, FILE] {
+            list.toggle_select_message(id);
+        }
+    }
+    harness.step();
+    menu(&mut harness, OWN, "Reschedule Selected");
+    let opened = &mut harness.state_mut().widget.scheduled_section.schedule_box;
+    let opened = opened.as_mut().expect("the box");
+    opened.selected.minute = 59;
+    let at = opened.confirm_timestamp().expect("a time").to_time_id();
+    harness.step();
+    harness.get_by_label("Reschedule").click();
+    settle(&mut harness);
+    let store = &harness.state().store;
+    let time_of = |id: MsgId| {
+        let all = stored(store, Place::Scheduled).iter();
+        let mut found = all.filter(|m| m.id == id);
+        found.next().and_then(|m| m.extra.scheduled_date)
+    };
+    assert_eq!(time_of(FILE), Some(at));
+    assert_eq!(time_of(LINK), Some(at));
+    assert_eq!(time_of(OWN), Some(at + 1), "after the album, as before");
+    assert_eq!(harness.state().widget.list().selected_count(), 0);
+
+    // More than 20 are too many (`kRescheduleLimit`).
+    let mut many = many(21);
+    for (i, m) in many.iter_mut().enumerate() {
+        m.outgoing = true;
+        m.extra.scheduled_date = Some(1_795_400_000 + i as i32);
+    }
+    let ids: Vec<MsgId> = many.iter().map(|m| m.id).collect();
+    let store = store_with(Place::Scheduled, many);
+    let mut harness = open_with(Place::Scheduled, store, SIZE, false, false);
+    for &id in &ids {
+        harness
+            .state_mut()
+            .widget
+            .list_mut()
+            .toggle_select_message(id);
+    }
+    harness.step();
+    let last = bubble(&harness, ids[20]).center();
+    click(&mut harness, last, PointerButton::Secondary);
+    assert!(harness.query_by_label("Send selected now").is_some());
+    assert!(harness.query_by_label("Reschedule Selected").is_none());
+}
+
+/// The scheduled messages over their chat, as a person comes there.
+fn open_scheduled_over_chat(store: MockHistoryStore) -> Harness<'static, Stage> {
+    let mut harness = open_with(Place::Scheduled, store, SIZE, false, false);
+    harness.state_mut().widget.close_section();
+    settle(&mut harness);
+    let section = Place::Scheduled.section(chat());
+    harness.state_mut().widget.open_section(section);
+    settle(&mut harness);
+    harness
+}
+
+fn contents_photo() -> Option<HistoryMedia> {
+    let of_photo = contents().into_iter().find(|m| m.id == PHOTO);
+    of_photo.and_then(|m| m.media)
+}
+
+#[test]
+fn links_of_scheduled_messages_lead_somewhere() {
+    use super::backend::ReplyLink;
+    use tg_text::{EntityInText, EntityType};
+    let linked = |m: &mut HistoryMessage, kind, text: &str| {
+        let len = text.encode_utf16().count() as i32;
+        let entity = EntityInText::new(kind, 0, len);
+        m.text = TextWithEntities::with_entities(text, vec![entity]);
+    };
+    let opened = || {
+        let mut contents = scheduled_contents();
+        for m in &mut contents {
+            m.reply = None;
+            if m.id == LINK {
+                m.extra.link_preview = None;
+                linked(m, EntityType::BotCommand, "/water_the_garden");
+            }
+            if m.id == OWN {
+                linked(m, EntityType::Hashtag, "#water_the_garden");
+            }
+            if m.id == PHOTO {
+                m.media = None;
+                m.text = TextWithEntities::simple("What a view over the garden");
+                m.reply = contents_reply();
+                m.extra.reply_link = Some(ReplyLink::Story {
+                    peer_id: WROTE,
+                    story_id: 7,
+                });
+            }
+        }
+        let mut store = store_with(Place::Scheduled, contents);
+        store.push_message(chat(), message(ROOT.0, "The first bed"));
+        open_scheduled_over_chat(store)
+    };
+    let start = |harness: &Harness<'static, Stage>, id| {
+        bubble(harness, id).left_top() + Vec2::new(40.0, 18.0)
+    };
+
+    let mut harness = opened();
+    let at = start(&harness, OWN);
+    click(&mut harness, at, PointerButton::Primary);
+    settle(&mut harness);
+    let widget = &harness.state().widget;
+    let section = widget.active_section();
+    assert!(widget.is_chat_search_open(), "searched? {section:?}");
+    assert_eq!(widget.chat_search().query, "#water_the_garden");
+
+    let mut harness = opened();
+    let at = start(&harness, LINK);
+    click(&mut harness, at, PointerButton::Primary);
+    settle(&mut harness);
+    let widget = &harness.state().widget;
+    assert!(widget.schedule_box().is_some(), "the command gets a time");
+
+    let mut harness = opened();
+    let at = start(&harness, PHOTO);
+    click(&mut harness, at, PointerButton::Primary);
+    settle(&mut harness);
+    let actions = &harness.state().actions;
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            HistoryAction::OpenStory {
+                peer_id: WROTE,
+                story_id: 7
+            }
+        )),
+        "{actions:?}"
+    );
+}
+
+fn contents_reply() -> Option<ReplyHeader> {
+    contents().into_iter().find_map(|m| m.reply)
+}
+
+#[test]
+fn a_scheduled_answer_leads_to_the_message_in_the_chat() {
+    let mut contents = scheduled_contents();
+    for m in &mut contents {
+        m.reply = None;
+        if m.id == OWN {
+            let mut reply = contents_reply().expect("one has it");
+            // The number is also one of this list.
+            reply.reply_to_msg_id = FILE;
+            m.reply = Some(reply);
+        }
+    }
+    let mut store = store_with(Place::Scheduled, contents);
+    store.push_message(chat(), message(FILE.0, "It is about this"));
+    let mut harness = open_scheduled_over_chat(store);
+    let at = bubble(&harness, OWN).left_top() + Vec2::new(40.0, 18.0);
+    click(&mut harness, at, PointerButton::Primary);
+    settle(&mut harness);
+    let widget = &harness.state().widget;
+    assert!(widget.active_section().is_none(), "the chat is shown");
+    let texts: Vec<&str> = widget
+        .list()
+        .messages()
+        .iter()
+        .map(|m| m.text.text.as_str())
+        .collect();
+    assert!(texts.contains(&"It is about this"), "{texts:?}");
 }
 
 #[test]
@@ -2059,4 +2305,148 @@ fn a_tag_in_a_topic_is_searched_in_the_list_of_chats() {
     widget.set_searches_in_column(false);
     widget.start_search("#build");
     assert!(widget.is_chat_search_open() && widget.active_section().is_none());
+}
+
+/// Comments of a post whose discussion group the server restricts.
+fn restricted_comments() -> (MockHistoryStore, PeerId, String) {
+    let group = PeerId(-1_000_000_009_003);
+    let mut store = store_with(Place::Comments, contents());
+    store.ext.discussion_groups.insert(chat(), group);
+    (store, group, "This group can't be displayed.".to_owned())
+}
+
+#[test]
+fn comments_in_a_restricted_group_are_refused_with_the_reason() {
+    let (mut store, group, reason) = restricted_comments();
+    store.ext.unavailable.insert(group, reason.clone());
+    // The group is known only when the server has answered.
+    store.ext.groups_unknown = true;
+    let mut harness = open_with(Place::Comments, store, SIZE, false, false);
+    assert!(harness.state().actions.is_empty(), "still asked for");
+    harness.state_mut().store.ext.groups_unknown = false;
+    settle(&mut harness);
+    let refused = HistoryAction::CommentsUnavailable {
+        reason,
+        was_open: false,
+    };
+    assert_eq!(harness.state().actions, [refused], "told once");
+    assert_eq!(harness.state().widget.active_section(), None);
+    let ids = shown(&harness);
+    assert!(ids.contains(&MsgId(2000)), "the chat is there: {ids:?}");
+    assert!(!ids.contains(&PHOTO), "no comment is: {ids:?}");
+}
+
+#[test]
+fn open_comments_close_when_their_group_is_restricted() {
+    let (mut store, group, reason) = restricted_comments();
+    let mut info = store.peer_info(chat()).expect("the channel");
+    info.summary.id = group;
+    store.register_peer(info);
+    let mut harness = open_with(Place::Comments, store, SIZE, false, false);
+    assert!(shown(&harness).contains(&PHOTO), "{:?}", shown(&harness));
+    let unavailable = &mut harness.state_mut().store.ext.unavailable;
+    unavailable.insert(group, reason.clone());
+    settle(&mut harness);
+    let closed = HistoryAction::CommentsUnavailable {
+        reason,
+        was_open: true,
+    };
+    assert_eq!(harness.state().actions, [closed]);
+    assert_eq!(harness.state().widget.active_section(), None);
+    assert!(!shown(&harness).contains(&PHOTO));
+}
+
+#[test]
+fn an_own_restricted_message_is_edited_as_it_was_written() {
+    let mut all = contents();
+    let own = all.last_mut().expect("the own one");
+    let written = own.clone();
+    own.text = TextWithEntities::simple("This message can't be displayed.");
+    own.extra.restricted = true;
+    let mut store = store_with(Place::Topic, all);
+    store.ext.originals.insert(OWN, written);
+    let mut harness = open_with(Place::Topic, store, SIZE, false, false);
+    menu(&mut harness, OWN, "Edit");
+    let field = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+    assert_eq!(field.value().as_deref(), Some("Thanks, I read it"));
+
+    // The arrow key does the same.
+    let compose = harness.state_mut().widget.compose_mut();
+    compose.cancel_mode();
+    harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .click();
+    harness.step();
+    harness.key_press(egui::Key::ArrowUp);
+    settle(&mut harness);
+    let field = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+    assert_eq!(field.value().as_deref(), Some("Thanks, I read it"));
+}
+
+#[test]
+fn a_reply_to_a_restricted_message_has_its_reason_in_italics() {
+    let reason = "This message can't be displayed.";
+    let mut all = contents();
+    let answer = all.iter_mut().find(|m| m.id == ANSWER).expect("the answer");
+    let header = answer.reply.as_mut().expect("a header");
+    header.preview_text = reason.to_owned();
+    header.preview_italic = true;
+    let harness = open_with(
+        Place::Topic,
+        store_with(Place::Topic, all),
+        SIZE,
+        false,
+        false,
+    );
+    let shapes = &harness.output().shapes;
+    let font = shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == reason => {
+            Some(text.galley.job.sections[0].format.font_id.family.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(font, Some(tg_ui::fonts::family_italic()));
+}
+
+/// `removeIncremented` when the active chat changes (`MainWidget::showHistory`).
+#[test]
+fn posts_count_again_when_their_chat_is_opened_anew() {
+    let group = PeerId(-1_000_000_009_003);
+    let mut store = store_with(Place::Comments, contents());
+    store.ext.discussion_groups.insert(chat(), group);
+    let mut other = store.peer_info(chat()).expect("the chat");
+    other.summary.id = PeerId(-1_000_000_009_005);
+    let without_posts = other.summary.id;
+    store.register_peer(other);
+    let mut post = message(2001, "A post");
+    post.views = Some(5);
+    store.push_message(chat(), post);
+    let mut harness = open_with(Place::Comments, store, SIZE, false, false);
+    let opened = |harness: &Harness<'static, Stage>| {
+        let counted = &harness.state().store.ext.counted_views;
+        let anew = counted
+            .iter()
+            .filter(|(of, ids)| *of == chat() && ids.is_empty());
+        anew.count()
+    };
+    assert_eq!(opened(&harness), 0);
+    go_to(&mut harness, None);
+    assert_eq!(opened(&harness), 1);
+    // The topic is a part of the chat.
+    go_to(&mut harness, Some(Place::Topic));
+    go_to(&mut harness, None);
+    assert_eq!(opened(&harness), 1);
+    // The comments are another chat.
+    go_to(&mut harness, Some(Place::Comments));
+    go_to(&mut harness, None);
+    assert_eq!(opened(&harness), 2);
+    // So is one without posts.
+    harness.state_mut().peer = without_posts;
+    settle(&mut harness);
+    harness.state_mut().peer = chat();
+    settle(&mut harness);
+    assert_eq!(opened(&harness), 3);
+    harness.state_mut().widget.chat_closed();
+    settle(&mut harness);
+    assert_eq!(opened(&harness), 4);
 }

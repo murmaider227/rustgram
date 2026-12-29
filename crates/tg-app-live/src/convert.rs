@@ -1065,6 +1065,7 @@ pub fn dialog_item_from_session(
         last_message_id,
         last_message: last_message.text,
         last_message_spoilers: last_message.spoilers,
+        last_message_italic: top_msg.is_some_and(Message::is_restricted),
         last_sender,
         last_message_time,
         send_state,
@@ -1243,6 +1244,7 @@ pub fn story_reply_header(
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     };
     match state {
@@ -1283,6 +1285,7 @@ pub fn story_reply_header(
                 preview_thumb: preview_thumb.flatten(),
                 preview_colored_len: 0,
                 preview_spoilers: Vec::new(),
+                preview_italic: false,
                 quote_text: None,
             }
         }
@@ -1412,6 +1415,7 @@ pub fn reply_header_for(
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     };
     match target {
@@ -1452,7 +1456,9 @@ pub fn reply_header_for(
                 preview_thumb: preview_thumb.flatten(),
                 preview_colored_len: preview.colored_len,
                 preview_spoilers: preview.spoilers,
-                quote_text: quote,
+                preview_italic: orig.is_restricted(),
+                // `Reply::update`: a quote says what the reason stands for.
+                quote_text: quote.filter(|_| !orig.is_restricted()),
             })
         }
         ReplyTargetState::Loading => Some(state_header(tg_lang::tr::lng_profile_loading())),
@@ -1500,6 +1506,7 @@ pub fn reply_header_for(
                         preview_thumb: preview_thumb.flatten(),
                         preview_colored_len: colored_len,
                         preview_spoilers: Vec::new(),
+                        preview_italic: false,
                         quote_text: quote,
                     })
                 }
@@ -1860,6 +1867,7 @@ fn extended_media_to_album_item(
             stripped_thumb: thumb.clone(),
             fallback_rgb,
             video_duration_secs: duration.map(|d| d.max(0) as u32),
+            is_gif: false,
             label: format!("Paid media ({stars_amount} ⭐)"),
         },
         ExtendedMedia::Media(inner) => match inner.as_ref() {
@@ -1875,6 +1883,7 @@ fn extended_media_to_album_item(
                     stripped_thumb: photo.stripped_thumb.clone(),
                     fallback_rgb,
                     video_duration_secs: None,
+                    is_gif: false,
                     label: format!("photo_{}.jpg", photo.id.0),
                 }
             }
@@ -1885,6 +1894,7 @@ fn extended_media_to_album_item(
                 stripped_thumb: doc.stripped_thumb.clone(),
                 fallback_rgb,
                 video_duration_secs: doc.duration.map(|d| d.max(0.0).round() as u32),
+                is_gif: doc.kind == DocumentKind::Gif,
                 label: if doc.file_name.is_empty() {
                     format!("document_{}", doc.id.0)
                 } else {
@@ -1898,6 +1908,7 @@ fn extended_media_to_album_item(
                 stripped_thumb: None,
                 fallback_rgb,
                 video_duration_secs: None,
+                is_gif: false,
                 label: format!("Paid media item {}", index + 1),
             },
         },
@@ -2748,6 +2759,7 @@ pub fn message_to_incoming_notification(
         },
         reaction_emoji: None,
         poll_vote_option: None,
+        hides_reaction_sender: false,
         sender_blocked,
         am_in_chat,
     }

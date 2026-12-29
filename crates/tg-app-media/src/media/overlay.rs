@@ -475,6 +475,9 @@ pub struct MediaOverlayWidget {
     controls_fade: ControlsFade,
     /// Where videos play their sound (TGB-3041); `None` plays them silently.
     video_sound: Option<VideoSoundOutput>,
+    in_call: bool,
+    /// The video that a call paused: it goes on after the call (`Streamed::resumeOnCallEnd`).
+    paused_by_call: Option<MediaRef>,
     /// Mirrors the shared video volume into the saved settings (TGB-3050).
     volume_sync: crate::media::VideoVolumeSync,
     /// The view-once or timed item shown now, if it is one.
@@ -559,6 +562,8 @@ impl MediaOverlayWidget {
             playback_sponsored: PlaybackSponsoredOverlay::new(),
             controls_fade: ControlsFade::default(),
             video_sound: None,
+            in_call: false,
+            paused_by_call: None,
             volume_sync: crate::media::VideoVolumeSync::new(),
             disappearing: None,
             disappearing_events: Vec::new(),
@@ -2334,7 +2339,46 @@ impl MediaOverlayWidget {
         }
     }
 
+    /// A video with sound is open: Picture-in-Picture gives way to it
+    /// (`OverlayWidget::restartAtSeekPosition`).
+    #[must_use]
+    pub fn has_video_sound(&self) -> bool {
+        self.open
+            && matches!(&self.content, ActiveContent::Video { player, .. }
+                if player.has_audio_output())
+    }
+
+    /// A call begins or ends: the video that plays waits for its end (`playbackPauseOnCall`,
+    /// `playbackResumeOnCall`). Tell it as often as you like.
+    pub fn set_in_call(&mut self, in_call: bool) {
+        if std::mem::replace(&mut self.in_call, in_call) == in_call {
+            return;
+        }
+        let now_ms = self.last_world_ms;
+        let shown = self.gallery.current().map(MediaItem::media_ref);
+        let paused_before = self.paused_by_call.take();
+        let ActiveContent::Video { player, .. } = &mut self.content else {
+            return;
+        };
+        if !player.has_audio_output() || player.stage() == PlayerStage::Finished {
+            return;
+        }
+        let is_paused = player.is_paused_by_user();
+        // One that still loads is paused too: its sound would begin in the call.
+        if in_call && !is_paused {
+            player.pause(now_ms);
+            self.paused_by_call = shown;
+        } else if !in_call && is_paused && shown.is_some() && shown == paused_before {
+            player.resume(now_ms);
+        } else {
+            return;
+        }
+        self.controls.note_activity(now_ms);
+        let _ = self.playback_sponsored.set_paused(in_call, now_ms);
+    }
+
     fn toggle_video_play_pause(&mut self, world_now_ms: i64) {
+        self.paused_by_call = None;
         let mut now_paused = None;
         if let ActiveContent::Video { player, .. } = &mut self.content {
             if player.stage() == PlayerStage::Finished {

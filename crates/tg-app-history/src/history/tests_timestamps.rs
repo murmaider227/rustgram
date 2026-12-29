@@ -61,6 +61,7 @@ fn answer(id: i32, to: i32, text: &str) -> HistoryMessage {
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     });
     msg

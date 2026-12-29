@@ -254,6 +254,75 @@ fn a_restricted_chat_has_no_window_of_its_own() {
     assert!(ctrl.shell_extras.saved_windows.open_windows().is_empty());
 }
 
+/// The menu of a topic asks the window for its own window, the time to mute it for and its tone.
+#[test]
+fn the_menu_of_a_topic_reaches_that_topic() {
+    use tg_app_core::history::sections_model::TopicCommand;
+    let ctx = egui::Context::default();
+    let group = session_peers::GROUP_CORE;
+    let mut ctrl = controller(MockSession::new(true));
+    frame(&mut ctrl, &ctx);
+    let topics = HistoryBackend::forum_topics(&*ctrl.session_backend, group);
+    let (first, second) = (topics[1].clone(), topics[2].clone());
+    let ask = |ctrl: &mut WindowController, topic_root_id, command| {
+        let action = MainWidgetAction::TopicCommand {
+            peer_id: group,
+            topic_root_id,
+            command,
+        };
+        ctrl.handle_main_widget_action(action, &ctx);
+    };
+    // A window of its own; the chat has one, which goes over to the other topic.
+    for topic in [&first, &second] {
+        ask(&mut ctrl, topic.root_id, TopicCommand::NewWindow);
+        let open = ctrl.shell_extras.saved_windows.open_windows();
+        let shown: Vec<_> = open.iter().map(|w| (w.topic_root_id, &w.title)).collect();
+        assert_eq!(shown, [(topic.root_id.0, &topic.title)]);
+        frame(&mut ctrl, &ctx);
+    }
+
+    ask(&mut ctrl, first.root_id, TopicCommand::MuteFor);
+    let Some(BoxKind::MuteFor(asked)) = ctrl.box_host.top_kind() else {
+        panic!("no box asks how long");
+    };
+    let event = BoxEvent::MuteDialogFor {
+        peer_id: asked.peer_id,
+        topic: asked.topic,
+        seconds: asked.seconds(),
+    };
+    ctrl.handle_box_event(event, &ctx);
+    let silent = topic_menu(&ctrl, group, first.root_id).silent;
+    ask(
+        &mut ctrl,
+        first.root_id,
+        TopicCommand::SelectTone { silent },
+    );
+    let Some(BoxKind::SelectTone(asked)) = ctrl.box_host.top_kind() else {
+        panic!("no box asks for the tone");
+    };
+    assert_eq!((asked.topic, asked.silent), (Some(first.root_id), false));
+    let event = BoxEvent::DialogToneChosen {
+        peer_id: asked.peer_id,
+        topic: asked.topic,
+        silent: true,
+    };
+    ctrl.handle_box_event(event, &ctx);
+    let changed = topic_menu(&ctrl, group, first.root_id);
+    assert!(changed.mute_until.is_some() && changed.silent);
+    let other = topic_menu(&ctrl, group, second.root_id);
+    assert!(!other.silent, "only that topic");
+    let dialogs: &dyn tg_app_core::dialogs::backend::DialogsBackend = &*ctrl.session_backend;
+    assert!(!dialogs.dialog_notify_sound(group).none, "not the group");
+}
+
+fn topic_menu(
+    ctrl: &WindowController,
+    group: PeerId,
+    topic: MsgId,
+) -> tg_app_core::history::sections_model::TopicMenu {
+    HistoryBackend::topic_menu(&*ctrl.session_backend, group, topic).expect("the topic")
+}
+
 #[test]
 fn media_for_adults_is_shown_after_the_question() {
     let ctx = egui::Context::default();

@@ -687,6 +687,7 @@ fn reload_poll_results_applies_min_update_and_caches_poll_hash() {
     let data_peer = DataPeerId::from_channel(tg_data::ChannelId(group_peer.bare()));
     let msg_id = MsgId(555);
     let poll_id = 990_001_i64;
+    let voter = tl_enums::Peer::User(tl_types::PeerUser { user_id: 77 });
 
     // Seed session with a poll message where option 0 is already chosen.
     let session_arc = live.runtime().session().clone();
@@ -727,12 +728,14 @@ fn reload_poll_results_applies_min_update_and_caches_poll_hash() {
                             voters: 1,
                             chosen: true,
                             correct: false,
+                            recent_voters: Vec::new(),
                         },
                         DataPollAnswerVoters {
                             option: b"1".to_vec(),
                             voters: 0,
                             chosen: false,
                             correct: false,
+                            recent_voters: Vec::new(),
                         },
                     ],
                     total_voters: Some(1),
@@ -819,7 +822,7 @@ fn reload_poll_results_applies_min_update_and_caches_poll_hash() {
                         correct: false,
                         option: b"1".to_vec(),
                         voters: Some(2),
-                        recent_voters: Some(Vec::new()),
+                        recent_voters: Some(vec![voter.clone()]),
                     }),
                 ]),
                 total_voters: Some(6),
@@ -874,6 +877,56 @@ fn reload_poll_results_applies_min_update_and_caches_poll_hash() {
     assert_eq!(req1.msg_id, 555);
     assert_eq!(req1.poll_hash, 0);
     assert_eq!(req2.poll_hash, 0x55AA_1234);
+
+    // An answer that does not say who voted leaves them: nobody of them is new later.
+    let silent = tl_types::PollAnswerVoters {
+        chosen: false,
+        correct: false,
+        option: b"1".to_vec(),
+        voters: None,
+        recent_voters: None,
+    };
+    fake.enqueue_ok(
+        tl_fns::messages::GetPollResults::CONSTRUCTOR_ID,
+        &tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
+            update: tl_enums::Update::MessagePoll(tl_types::UpdateMessagePoll {
+                peer: None,
+                msg_id: None,
+                top_msg_id: None,
+                poll_id,
+                poll: None,
+                results: tl_enums::PollResults::PollResults(tl_types::PollResults {
+                    min: true,
+                    has_unread_votes: false,
+                    can_view_stats: true,
+                    results: Some(vec![tl_enums::PollAnswerVoters::PollAnswerVoters(silent)]),
+                    total_voters: None,
+                    recent_voters: None,
+                    solution: None,
+                    solution_entities: None,
+                    solution_media: None,
+                }),
+            }),
+            date: 1_750_000_130,
+        }),
+    );
+    let _ = live
+        .reload_poll_results(group_peer, msg_id)
+        .expect("third reload_poll_results");
+    let answer = live.read_session(|s| {
+        let poll = s.message(tg_data::FullMsgId::new(data_peer, DataMsgId(555)));
+        let poll = poll.and_then(|m| match m.media()? {
+            MessageMedia::Poll(poll) => Some(poll.clone()),
+            _ => None,
+        });
+        let answers = poll.expect("poll").results.results;
+        answers.into_iter().find(|a| a.option == b"1").expect("it")
+    });
+    assert_eq!(answer.voters, 2);
+    assert_eq!(
+        answer.recent_voters,
+        [DataPeerId::from_user(tg_data::UserId(77))]
+    );
 }
 
 #[test]

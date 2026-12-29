@@ -10,7 +10,8 @@ use tg_data::{
     ChatWallPaperFile, CollectibleId, ColorCollectibleAccent, ContactStatus, DialogKey, DocumentId,
     EmojiStatus, LastseenStatus, LoadedStatus, MsgId, PeerBarSettings, PeerBusinessBot, PeerCommon,
     PeerId, PeerNotifySettings, PeerUpdateFlags, PhotoId, ProfileTab, ReactionId, Session,
-    StarsRating, UnavailableReason, User, UserFlags, UserId, UserStatusInput, Username,
+    StarsRating, TranslationFlag, UnavailableReason, User, UserFlags, UserId, UserStatusInput,
+    Username,
 };
 use tg_tl::{enums as tl_enums, types as tl_types};
 
@@ -1073,6 +1074,7 @@ pub fn apply_tl_user_full(session: &mut Session, tl_full: &tl_enums::UserFull) -
     user.common.bar_settings = peer_bar_settings_from_tl(&f.settings);
     user.common.business_bot = peer_business_bot_from_tl(&f.settings);
     user.common.messages_ttl = f.ttl_period.unwrap_or(0);
+    user.common.translations = TranslationFlag::from_disabled(f.translations_disabled);
     user.common.theme_token = chat_theme_token_from_tl(f.theme.as_ref());
     user.common.wallpaper = f
         .wallpaper
@@ -1689,6 +1691,7 @@ pub fn apply_tl_chat_full(session: &mut Session, tl_full: &tl_enums::ChatFull) -
             chat.common.about = f.about.clone();
             let notify = peer_notify_settings_from_tl(&f.notify_settings);
             chat.common.messages_ttl = f.ttl_period.unwrap_or(0);
+            chat.common.translations = TranslationFlag::from_disabled(f.translations_disabled);
             chat.common.theme_token = f.theme_emoticon.clone().unwrap_or_default();
             chat.flags
                 .set(ChatFlags::CAN_SET_USERNAME, f.can_set_username);
@@ -1789,6 +1792,7 @@ pub fn apply_tl_chat_full(session: &mut Session, tl_full: &tl_enums::ChatFull) -
             ch.common.about = f.about.clone();
             let notify = peer_notify_settings_from_tl(&f.notify_settings);
             ch.common.messages_ttl = f.ttl_period.unwrap_or(0);
+            ch.common.translations = TranslationFlag::from_disabled(f.translations_disabled);
             ch.common.theme_token = f.theme_emoticon.clone().unwrap_or_default();
             ch.common.wallpaper = f
                 .wallpaper

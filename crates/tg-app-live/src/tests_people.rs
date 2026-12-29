@@ -312,6 +312,152 @@ fn the_bot_of_a_business_is_shown_in_a_chat_that_was_opened() {
     assert_eq!(rpc.calls::<tl_fns::users::GetFullUser>().len(), 1);
 }
 
+#[test]
+fn who_can_be_asked_who_read_a_message() {
+    use tg_app_core::core_types::dto::engagement::ReadersRules;
+    let (_rpc, live) = session();
+    let peer = to_data_peer(person());
+    assert_eq!(live.readers_rules(person()), ReadersRules::default());
+    let group = DataPeerId::from_channel(tg_data::ChannelId(909));
+    live.write_session(|s| {
+        let tg_data::Peer::User(user) = s.peer_mut(peer).expect("the person") else {
+            panic!("not a person");
+        };
+        user.bot_info = Some(tg_data::BotInfo::default());
+        user.flags.insert(tg_data::UserFlags::READ_DATES_PRIVATE);
+        let mut channel = tg_data::Channel::new(tg_data::ChannelId(909));
+        channel.flags = tg_data::ChannelFlags::MEGAGROUP;
+        channel.members_count = 7_000;
+        s.upsert_channel(channel, tg_data::PeerUpdateFlags::NAME);
+    });
+    let bot = live.readers_rules(person());
+    assert!(bot.is_bot && bot.read_dates_private);
+    let group = live.readers_rules(from_data_peer(group));
+    assert!(group.members == 7_000 && !group.is_monoforum);
+}
+
+/// It was forgotten with every restart: only channels were asked about.
+#[test]
+fn a_hidden_translation_is_known_in_every_kind_of_chat() {
+    use crate::open_chat_prefetch::{OpenChatRequest, start, wait_for_test};
+
+    const GROUP: i64 = 808;
+    let (rpc, mut live) = session();
+    let person_peer = to_data_peer(person());
+    let group_peer = DataPeerId::from_chat(tg_data::ChatId(GROUP as u64));
+    live.write_session(|s| {
+        let person = s.peer_mut(person_peer).expect("the person");
+        person.common_mut().loaded_status = tg_data::LoadedStatus::Normal;
+        let mut group = tg_data::Chat::new(tg_data::ChatId(GROUP as u64));
+        group.common.loaded_status = tg_data::LoadedStatus::Normal;
+        s.upsert_chat(group, tg_data::PeerUpdateFlags::NAME);
+    });
+    rpc.set_handler(|ctor, _| match ctor {
+        tl_fns::users::GetFullUser::CONSTRUCTOR_ID => {
+            let mut answer = super::tests_profile_info_extras::make_user_full_with_personal_channel(
+                PEER_ID, 5, "News", "news", 1,
+            );
+            let tl_enums::users::UserFull::UserFull(full) = &mut answer;
+            let tl_enums::UserFull::UserFull(person) = &mut full.full_user;
+            person.translations_disabled = true;
+            Some(answer.to_bytes())
+        }
+        tl_fns::messages::GetFullChat::CONSTRUCTOR_ID => Some(full_group(GROUP).to_bytes()),
+        tl_fns::messages::TogglePeerTranslations::CONSTRUCTOR_ID => Some(true.to_bytes()),
+        _ => None,
+    });
+    for (peer, request) in [
+        (person_peer, OpenChatRequest::PersonInfo),
+        (group_peer, OpenChatRequest::GroupInfo),
+    ] {
+        let id = from_data_peer(peer);
+        assert!(!live.peer_translations_known(id));
+        start(&live, peer);
+        wait_for_test(&live, peer, request);
+        assert!(live.peer_translations_known(id), "{request:?}");
+        assert!(live.peer_translations_disabled(id), "{request:?}");
+        while_drawing(|| live.toggle_peer_translations(id, false)).expect("clicked");
+        assert!(live.wait_chat_actions(SOON) && live.wait_box_work(SOON));
+        assert!(!live.peer_translations_disabled(id), "it is back");
+    }
+}
+
+/// No answer, or none is asked for: the bar is not missing for good.
+#[test]
+fn the_translation_bar_is_there_when_nobody_says_that_it_is_hidden() {
+    use crate::open_chat_prefetch::{OpenChatRequest, start, wait_for_test};
+    const GROUP: i64 = 808;
+    let (rpc, live) = session();
+    let person_peer = to_data_peer(person());
+    let left = DataPeerId::from_chat(tg_data::ChatId(GROUP as u64));
+    live.write_session(|s| {
+        let person = s.peer_mut(person_peer).expect("the person");
+        person.common_mut().loaded_status = tg_data::LoadedStatus::Normal;
+        let mut group = tg_data::Chat::new(tg_data::ChatId(GROUP as u64));
+        group.common.loaded_status = tg_data::LoadedStatus::Normal;
+        group.flags |= tg_data::ChatFlags::LEFT;
+        s.upsert_chat(group, tg_data::PeerUpdateFlags::NAME);
+    });
+    rpc.set_handler(|_, _| None);
+    for peer in [person_peer, left] {
+        let id = from_data_peer(peer);
+        assert!(!live.peer_translations_known(id));
+        start(&live, peer);
+        wait_for_test(&live, peer, OpenChatRequest::PersonInfo);
+        assert!(live.peer_translations_known(id), "{peer:?}");
+        assert!(!live.peer_translations_disabled(id));
+    }
+}
+
+fn full_group(id: i64) -> tl_enums::messages::ChatFull {
+    let notify = tl_types::PeerNotifySettings {
+        show_previews: None,
+        silent: None,
+        mute_until: None,
+        ios_sound: None,
+        android_sound: None,
+        other_sound: None,
+        stories_muted: None,
+        stories_hide_sender: None,
+        stories_ios_sound: None,
+        stories_android_sound: None,
+        stories_other_sound: None,
+    };
+    let people = tl_types::ChatParticipants {
+        chat_id: id,
+        participants: Vec::new(),
+        version: 1,
+    };
+    let full = tl_types::ChatFull {
+        can_set_username: false,
+        has_scheduled: false,
+        translations_disabled: true,
+        has_welcome_messages: false,
+        id,
+        about: String::new(),
+        participants: tl_enums::ChatParticipants::ChatParticipants(people),
+        chat_photo: None,
+        notify_settings: tl_enums::PeerNotifySettings::PeerNotifySettings(notify),
+        exported_invite: None,
+        bot_info: None,
+        pinned_msg_id: None,
+        folder_id: None,
+        call: None,
+        ttl_period: None,
+        groupcall_default_join_as: None,
+        theme_emoticon: None,
+        requests_pending: None,
+        recent_requesters: None,
+        available_reactions: None,
+        reactions_limit: None,
+    };
+    tl_enums::messages::ChatFull::ChatFull(tl_types::messages::ChatFull {
+        full_chat: tl_enums::ChatFull::ChatFull(full),
+        chats: Vec::new(),
+        users: Vec::new(),
+    })
+}
+
 /// What the first click showed was never on the server: nothing goes back to it.
 #[test]
 fn two_refused_clicks_end_where_they_began() {

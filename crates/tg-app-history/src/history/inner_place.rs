@@ -150,6 +150,19 @@ impl HistoryInnerWidget {
     }
 
     /// Whether the messages are scheduled ones: their numbers mean nothing outside their list.
+    /// The message `id`, if it is in the list.
+    pub(in crate::history) fn message(&self, id: MsgId) -> Option<&HistoryMessage> {
+        self.index_of(id).map(|index| &self.messages[index])
+    }
+
+    /// Whether all selected scheduled messages can be sent now (`SelectedItem::canSendNow`).
+    pub(in crate::history) fn selected_can_be_sent_now(&self) -> bool {
+        self.selected_msg_ids()
+            .iter()
+            .filter_map(|&id| self.message(id))
+            .all(|msg| !msg.id.is_local() && !msg.is_sending)
+    }
+
     pub(crate) fn is_scheduled(&self) -> bool {
         self.owner.is_some_and(|owner| owner.place.scheduled)
     }
@@ -425,7 +438,7 @@ impl HistoryInnerWidget {
             .copied()
             .filter(|id| !staying.contains(id))
             .collect();
-        self.media_runtime.stop_deleted(&gone);
+        self.media_runtime.stop_deleted(&gone, self.is_scheduled());
         for id in &gone {
             self.layout_cache.remove(id);
             self.last_painted_bubble_rects.remove(id);

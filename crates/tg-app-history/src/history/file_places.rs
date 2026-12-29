@@ -209,6 +209,7 @@ impl HistoryWidget {
             || self.cancel_edit_box
             || self.monoforum_section.suggest_box.is_some()
             || self.scheduled_section.schedule_box.is_some()
+            || self.scheduled_section.send_now.is_some()
             || self.location_box.is_some()
             || self.contact_box.is_some()
             || self.schedule_box.is_some()
@@ -350,7 +351,7 @@ impl HistoryWidget {
                     return;
                 }
                 match (done.refused, at) {
-                    (Some(error), _) => self.show_send_failure(&error, kind, now_secs),
+                    (Some(error), _) => self.show_send_failure(&error, kind, &*backend, now_secs),
                     (None, Some(at)) => self.show_toast(
                         crate::history::sections_model::format_schedule_badge(at),
                         now_secs,

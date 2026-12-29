@@ -140,6 +140,7 @@ fn an_album_has_one_tag_for_all_of_its_tiles() {
         stripped_thumb: None,
         fallback_rgb: ([90, 120, 160], [40, 60, 90]),
         video_duration_secs: None,
+        is_gif: false,
         label: label.to_owned(),
     };
     let mut album = paid(photo(PAID), true);

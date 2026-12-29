@@ -56,6 +56,7 @@ pub(crate) enum Thing {
     Tasks(DataFullMsgId, Vec<i32>),
     Muted(DataPeerId),
     TopicMuted(DataPeerId, MsgId),
+    TopicSound(DataPeerId, MsgId),
     Sound(DataPeerId),
     Archived(DataPeerId),
     ChatPinned(DataPeerId),

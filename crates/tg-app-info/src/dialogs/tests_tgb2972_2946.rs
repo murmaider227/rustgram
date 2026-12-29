@@ -337,6 +337,7 @@ fn found_chats_and_messages_have_the_status_and_the_shape_of_their_chat() {
         sender_name: Some("Ada".to_owned()),
         text: "The kettle is on".to_owned(),
         text_spoilers: Vec::new(),
+        text_italic: false,
         time: MOCK_NOW,
         send_state: tg_history::DialogSendState::None,
         archived: false,

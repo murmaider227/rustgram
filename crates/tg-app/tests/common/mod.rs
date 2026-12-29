@@ -182,7 +182,7 @@ impl AppTestState {
         let system = NotificationSystem::headless(prefs, store, userpic_dir);
         let mut focus = WindowFocusState::with_defaults(1);
         focus.window_focused = true;
-        focus.active_peer_id = state.controller.active_focused_peer();
+        focus.active_peer_id = state.controller.chat_read_now().map(|(peer, _)| peer);
         state.notifications = Some(HeadlessNotifyState {
             system,
             backend: handle,
@@ -225,7 +225,7 @@ impl AppTestState {
         }
 
         if let Some(ref mut notify) = self.notifications {
-            notify.focus.active_peer_id = self.controller.active_focused_peer();
+            notify.focus.active_peer_id = self.controller.chat_read_now().map(|(peer, _)| peer);
             let pal = self.controller.palette();
             notify.system.tick(
                 &mut notify.backend as &mut dyn NotifyBackend,

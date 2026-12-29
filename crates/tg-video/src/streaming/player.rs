@@ -73,6 +73,8 @@ pub struct StreamingPlayer<D: Decoder> {
     /// `paused_by_waiting` was set because the decoder ran dry (see [`STARVE_GRACE_MS`]).
     waiting_starved: bool,
     last_video_duration_ms: i64,
+    /// The sound stopped only because the player waits for data.
+    sound_waits: bool,
     /// Sound output (tdesktop's `AudioTrack`); its played position drives the clock.
     audio: Option<Box<dyn PlayerAudio>>,
     /// The attached output's sink ([`Self::fill_buffers`] forwards to it unless the decoder
@@ -146,6 +148,7 @@ impl<D: Decoder> StreamingPlayer<D> {
             audio_received_till_ms: initial_audio_recv,
             decoder_pending: false,
             waiting_starved: false,
+            sound_waits: false,
             last_video_duration_ms: 0,
             audio: None,
             audio_sink: None,
@@ -200,7 +203,12 @@ impl<D: Decoder> StreamingPlayer<D> {
             && playing != self.audio_playing
         {
             self.audio_playing = playing;
-            audio.set_playing(playing);
+            if playing && std::mem::take(&mut self.sound_waits) {
+                audio.go_on();
+            } else {
+                audio.set_playing(playing);
+            }
+            self.sound_waits = !playing && self.paused_by_waiting && !self.paused_by_user;
         }
     }
 
@@ -291,6 +299,7 @@ impl<D: Decoder> StreamingPlayer<D> {
     /// Pauses playback at `world_now_ms`.
     pub fn pause(&mut self, world_now_ms: i64) {
         self.paused_by_user = true;
+        self.sound_waits = false;
         self.clock.pause(world_now_ms);
         self.sync_audio_playing();
     }
@@ -324,6 +333,7 @@ impl<D: Decoder> StreamingPlayer<D> {
         if let Some(audio) = &mut self.audio {
             audio.reset();
         }
+        self.sound_waits = false;
         self.decoder.seek(position_ms)?;
         if !self.decoder_feeds_audio
             && let Some(sink) = &self.audio_sink
@@ -352,6 +362,7 @@ impl<D: Decoder> StreamingPlayer<D> {
             self.set_waiting_for_data(true, now);
         }
         self.sync_audio_playing();
+        self.sound_waits = false;
         Ok(())
     }
 
@@ -694,6 +705,12 @@ impl<D: Decoder> StreamingPlayer<D> {
     #[must_use]
     pub const fn is_waiting_for_data(&self) -> bool {
         self.paused_by_waiting
+    }
+
+    /// Whether [`Self::pause`] was called last, waiting for data or not.
+    #[must_use]
+    pub const fn is_paused_by_user(&self) -> bool {
+        self.paused_by_user
     }
 
     /// Sets waiting-for-data buffering pause state and emits [`StreamingUpdate::WaitingForData`].

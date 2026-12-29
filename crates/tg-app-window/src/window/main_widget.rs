@@ -125,6 +125,15 @@ pub enum MainWidgetAction {
         /// Optional album item index.
         album_index: Option<usize>,
     },
+    /// Something of the menu of a topic: its window, how long it is muted, its tone.
+    TopicCommand {
+        /// The group.
+        peer_id: PeerId,
+        /// The topic.
+        topic_root_id: MsgId,
+        /// What.
+        command: tg_app_core::history::sections_model::TopicCommand,
+    },
     /// Ask before a topic is deleted with its messages.
     AskDeleteTopic {
         /// The group.
@@ -2126,6 +2135,7 @@ impl MainWidget {
 
         if peer_id.is_zero() {
             self.chat_on_screen = PeerId::ZERO;
+            self.history.chat_closed();
             self.render_empty_chat_pane(ui, palette, strings);
             return;
         }
@@ -2448,6 +2458,9 @@ impl MainWidget {
                 session.show_peer_history(peer_id, SectionShow::forward(), MsgId::SHOW_AT_END);
                 self.history.open_section(section);
             }
+            HistoryAction::CommentsUnavailable { reason, was_open } => {
+                actions.push(MainWidgetAction::PeerUnavailable { reason, was_open });
+            }
             HistoryAction::OpenStickerSet(set) => {
                 actions.push(MainWidgetAction::OpenStickerSet(set));
             }
@@ -2504,6 +2517,17 @@ impl MainWidget {
                 actions.push(MainWidgetAction::OpenPayments {
                     screen: tg_app_info::payments::PaymentsScreen::Checkout,
                     slug: Some(invoice_id),
+                });
+            }
+            HistoryAction::TopicCommand {
+                peer_id,
+                topic_root_id,
+                command,
+            } => {
+                actions.push(MainWidgetAction::TopicCommand {
+                    peer_id,
+                    topic_root_id,
+                    command,
                 });
             }
             HistoryAction::AskDeleteTopic {

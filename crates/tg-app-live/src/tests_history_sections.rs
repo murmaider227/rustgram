@@ -103,7 +103,14 @@ impl RpcClient for FakeRpcClient {
         if is_background_request(ctor) || ctor == icons {
             return Err(InvocationError::Dropped);
         }
-        let next = self.responses.lock().expect("lock responses").pop_front();
+        let mut responses = self.responses.lock().expect("lock responses");
+        // What a message answers is asked for beside the test.
+        let answered = tl_fns::messages::GetMessages::CONSTRUCTOR_ID;
+        if ctor == answered && responses.front().is_none_or(|(next, _)| *next != answered) {
+            return Err(InvocationError::Dropped);
+        }
+        let next = responses.pop_front();
+        drop(responses);
         match next {
             Some((expected, res)) => {
                 assert_eq!(

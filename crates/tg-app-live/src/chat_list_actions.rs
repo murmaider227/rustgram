@@ -97,6 +97,25 @@ fn change_folder(now: &mut ChatFilter, from: &ChatFilter, to: &ChatFilter) {
     now.never = set(&from.never, &to.never, &now.never);
 }
 
+/// `account.updateNotifySettings` of a topic with one value changed and the others as they are.
+fn topic_settings_request(
+    session: &Session,
+    (peer, topic): (DataPeerId, MsgId),
+    mute_until: Option<i32>,
+    sound: Option<&NotifySound>,
+) -> tl_fns::account::UpdateNotifySettings {
+    let now = session.forum_topic(peer, to_data_msg(topic));
+    let now = now.map(|t| t.notify.clone()).unwrap_or_default();
+    let topic = tl_types::InputNotifyForumTopic {
+        peer: input_peer_for(session, peer),
+        top_msg_id: topic.0,
+    };
+    tl_fns::account::UpdateNotifySettings {
+        peer: tl_enums::InputNotifyPeer::InputNotifyForumTopic(topic),
+        settings: build_input_notify_settings(&now, mute_until, sound),
+    }
+}
+
 impl LiveSession {
     /// `ApiWrap::joinChannel`: the button goes when the server says that the account is in.
     pub(crate) fn join_in_background(&self, peer_id: PeerId) -> Result<(), String> {
@@ -218,19 +237,7 @@ impl LiveSession {
             move |live| async move {
                 let request = {
                     let session = live.runtime().session().read().await;
-                    let now = session.forum_topic(peer, root).map(|t| t.notify.clone());
-                    let topic = tl_types::InputNotifyForumTopic {
-                        peer: input_peer_for(&session, peer),
-                        top_msg_id: topic.0,
-                    };
-                    tl_fns::account::UpdateNotifySettings {
-                        peer: tl_enums::InputNotifyPeer::InputNotifyForumTopic(topic),
-                        settings: build_input_notify_settings(
-                            &now.unwrap_or_default(),
-                            Some(until),
-                            None,
-                        ),
-                    }
+                    topic_settings_request(&session, (peer, topic), Some(until), None)
                 };
                 ask(&live, request).await
             },
@@ -277,6 +284,42 @@ impl LiveSession {
             move |live| async move { live.ask_notify_settings(peer, None, Some(sound)).await },
         );
         self.act(change.of(Thing::Sound(peer)).shown_again());
+    }
+
+    /// Sets the sound of a topic.
+    pub(crate) fn set_topic_sound(&self, peer_id: PeerId, topic: MsgId, sound: NotifySound) {
+        let (peer, root) = (to_data_peer(peer_id), to_data_msg(topic));
+        let _click = self.chat_actions.click();
+        let state = move |s: &Session| {
+            let topic = s.forum_topic(peer, root);
+            topic.and_then(|t| t.notify.sound.clone())
+        };
+        let before = self.read_session(state);
+        let (_, after) = ui_sound_to_tl_and_token(&sound);
+        let shown = Some(after.clone());
+        let show = move |live: &Self, sound: Option<String>| {
+            live.write_session(|s| s.set_topic_sound(peer, root, sound));
+            live.topics_changed(peer_id);
+            live.notify_settings_changed();
+        };
+        let change = Change::new(
+            Lane::Chat(peer),
+            ChatAction::Sound,
+            move |live| show(live, Some(after.clone())),
+            move |live| {
+                if live.read_session(state) == shown {
+                    show(live, before.clone());
+                }
+            },
+            move |live| async move {
+                let request = {
+                    let session = live.runtime().session().read().await;
+                    topic_settings_request(&session, (peer, topic), None, Some(&sound))
+                };
+                ask(&live, request).await
+            },
+        );
+        self.act(change.of(Thing::TopicSound(peer, topic)).shown_again());
     }
 
     /// `account.updateNotifySettings` with one value changed and the others as they are now.

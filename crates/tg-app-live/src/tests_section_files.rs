@@ -295,6 +295,7 @@ fn a_photo_album_from_the_disk_keeps_its_order() {
             fallback_rgb: ([0; 3], [0; 3]),
             label: photo.file_name,
             video_duration_secs: None,
+            is_gif: false,
         }
     };
     live.send_message_extended(
@@ -339,6 +340,7 @@ fn one_picture_of_an_album_is_hidden_and_the_caption_goes_above() {
         fallback_rgb: ([0; 3], [0; 3]),
         label: label.clone(),
         video_duration_secs: None,
+        is_gif: false,
     };
     live.send_message_extended(
         user(),
@@ -611,4 +613,66 @@ fn a_cancelled_scheduled_file_goes_without_an_error() {
     assert_eq!(done[0].error, None, "the person cancelled it");
     assert_eq!(waiting(&live), 0);
     assert!(rpc.calls::<tl_fns::messages::SendMedia>().is_empty());
+}
+
+#[test]
+fn a_cancelled_part_of_a_scheduled_album_goes_at_once_and_leaves_its_text() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (rpc, _server, mut live) = chat();
+    uploads(&rpc);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let own = Arc::clone(&gate);
+    rpc.set_handler(move |ctor, _| {
+        (ctor == tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID).then(|| {
+            let open = own.0.lock().expect("gate");
+            let wait = own
+                .1
+                .wait_timeout_while(open, Duration::from_secs(10), |open| !*open);
+            drop(wait);
+            true.to_bytes()
+        })
+    });
+    let tile = |name: &str| {
+        let HistoryMedia::Photo(photo) = photo(dir.path(), name, (400, 300)) else {
+            unreachable!()
+        };
+        AlbumItem {
+            msg_id: MsgId(1),
+            width: 400,
+            height: 300,
+            stripped_thumb: None,
+            fallback_rgb: ([0; 3], [0; 3]),
+            label: photo.file_name,
+            video_duration_secs: None,
+            is_gif: false,
+        }
+    };
+    let album = ["one.jpg", "two.jpg", "three.jpg"].map(tile).to_vec();
+    live.send_message_extended(
+        user(),
+        SendMessageExtended {
+            text: TextWithEntities::simple("both days"),
+            media: Some(HistoryMedia::Album(album)),
+            schedule_date: Some(LATER),
+            ..SendMessageExtended::default()
+        },
+    )
+    .expect("scheduled");
+    let waiting = |live: &LiveSession| -> Vec<String> {
+        let list = live.scheduled_messages(user(), None);
+        let local = list.iter().filter(|m| m.id.is_local());
+        local.map(|m| m.text.text.clone()).collect()
+    };
+    assert_eq!(waiting(&live), ["both days", "", ""]);
+    let uploads = live.pending_media_uploads(user());
+    assert!(live.cancel_media_upload(uploads[0].upload_id));
+    assert_eq!(waiting(&live), ["both days", ""], "without the first one");
+    assert!(live.cancel_media_upload(uploads[1].upload_id));
+    assert!(live.cancel_media_upload(uploads[2].upload_id));
+    assert_eq!(waiting(&live), Vec::<String>::new());
+    *gate.0.lock().expect("gate") = true;
+    gate.1.notify_all();
+    assert!(wait_until(|| !live.take_finished_submits().is_empty()));
+    assert!(live.scheduled_messages(user(), None).is_empty());
+    assert!(rpc.calls::<tl_fns::messages::SendMultiMedia>().is_empty());
 }

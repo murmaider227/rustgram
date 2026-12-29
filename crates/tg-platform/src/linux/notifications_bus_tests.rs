@@ -36,10 +36,21 @@ const HIDDEN: &str = "a new message";
 struct Server {
     calls: Sender<Call>,
     last_id: u32,
+    inhibited: bool,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Server {
+    #[zbus(property)]
+    fn inhibited(&self) -> bool {
+        self.inhibited
+    }
+
+    #[zbus(property)]
+    fn set_inhibited(&mut self, inhibited: bool) {
+        self.inhibited = inhibited;
+    }
+
     fn get_capabilities(&self) -> Vec<String> {
         ["actions", "body-markup", ACTION_REPLY]
             .map(str::to_owned)
@@ -90,7 +101,14 @@ fn start_server() -> (Connection, Receiver<Call>) {
     let (calls, received) = channel();
     let connection = connection::Builder::session()
         .unwrap()
-        .serve_at(PATH, Server { calls, last_id: 0 })
+        .serve_at(
+            PATH,
+            Server {
+                calls,
+                last_id: 0,
+                inhibited: true,
+            },
+        )
         .unwrap()
         .name(SERVICE)
         .unwrap()
@@ -121,6 +139,19 @@ fn notifications_are_shown_replaced_answered_and_closed() {
         let _ = events.send(event);
     })
     .unwrap();
+
+    // "Do not disturb" is known from the start and followed.
+    let until = |wanted: bool| {
+        let started = std::time::Instant::now();
+        while toasts.is_inhibited() != wanted {
+            assert!(started.elapsed() < WAIT, "still {}", !wanted);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(true);
+    let properties = Proxy::new(&server, SERVICE, PATH, SERVICE).unwrap();
+    properties.set_property("Inhibited", false).unwrap();
+    until(false);
 
     let notify = |replaces, title: &str| Call::Notify {
         replaces,

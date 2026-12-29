@@ -1303,6 +1303,7 @@ impl LiveSession {
         let Some(peer) = input_peer(self, source.peer) else {
             return;
         };
+        let mut asks_count = None;
         let person = if let Some(top) = source.top {
             crate::engagement::discussion_read_locally(self, source.peer, top, max_id);
             None
@@ -1320,6 +1321,10 @@ impl LiveSession {
                 .ok()
                 .and_then(|guard| unread_after(&guard, place.thread, before, max_id));
             crate::layer233_extras::direct_read_locally(self, source.peer, saved, max_id, left);
+            // The server says it when it knows what was read.
+            asks_count = left
+                .is_none()
+                .then(|| (to_data_peer(source.peer), to_data_peer(saved)));
             Some(person)
         };
 
@@ -1337,6 +1342,7 @@ impl LiveSession {
         guard.pages.reading.insert(thread, max_id);
         drop(guard);
         let rpc = self.runtime().rpc().clone();
+        let session = Arc::clone(self.runtime().session());
         self.ui_rpc.push(async move {
             let mut till = max_id;
             loop {
@@ -1351,9 +1357,12 @@ impl LiveSession {
                     Some(&wanted) if wanted.0 > till.0 => till = wanted,
                     _ => {
                         guard.pages.reading.remove(&thread);
-                        return;
+                        break;
                     }
                 }
+            }
+            if let Some((direct, person)) = asks_count {
+                session.write().await.request_direct(direct, person);
             }
         });
     }

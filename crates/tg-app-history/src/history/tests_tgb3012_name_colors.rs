@@ -154,6 +154,7 @@ fn reply_author_name_takes_the_author_accent() {
         preview_thumb: None,
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     };
     let colors = day();

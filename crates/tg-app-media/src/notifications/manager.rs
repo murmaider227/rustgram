@@ -114,10 +114,12 @@ pub struct WindowFocusState {
     pub quitting: bool,
     /// Active account session ID in the foreground window.
     pub active_session_id: u64,
-    /// Currently open chat peer in the foreground window.
+    /// The chat of the main window whose new messages are seen at once.
     pub active_peer_id: Option<PeerId>,
     /// Currently open forum topic root ID (`MsgId(0)` for regular chat view).
     pub active_topic_root_id: MsgId,
+    /// The same for the chats, with their topics, in windows of their own.
+    pub read_in_windows: Vec<(PeerId, MsgId)>,
     /// Native Win32 `HWND` for `FlashWindowEx` (if available).
     pub hwnd: Option<isize>,
     /// Timestamp (Unix seconds) until which another Telegram client is reported online (`cOtherOnline`).
@@ -149,17 +151,25 @@ impl WindowFocusState {
         }
     }
 
-    /// Returns `true` if the user is actively viewing `(session_id, peer_id, topic_root_id)`
-    /// in a focused, unlocked, non-minimized window.
+    /// Returns `true` if a new message of `(session_id, peer_id, topic_root_id)` is seen at once,
+    /// in the focused main window or in one of the chat.
     #[must_use]
     pub fn is_viewing_chat(&self, session_id: u64, peer_id: PeerId, topic_root_id: MsgId) -> bool {
-        self.window_focused
-            && !self.window_minimized
-            && !self.passcode_locked
+        let shows = |(peer, topic): (PeerId, MsgId)| {
+            peer == peer_id && (topic.0 == 0 || topic == topic_root_id)
+        };
+        let main = self.active_peer_id.filter(|_| {
+            // It can be hidden since it was drawn.
+            self.window_focused && !self.window_minimized
+        });
+        let main = main.map(|peer| (peer, self.active_topic_root_id));
+        !self.passcode_locked
             && !self.screen_locked
             && self.active_session_id == session_id
-            && self.active_peer_id == Some(peer_id)
-            && (self.active_topic_root_id.0 == 0 || self.active_topic_root_id == topic_root_id)
+            && main
+                .into_iter()
+                .chain(self.read_in_windows.iter().copied())
+                .any(shows)
     }
 }
 
@@ -429,6 +439,11 @@ impl NativeToastBackend {
     pub fn hide_text(&self) {
         let text = tg_lang::tr::lng_notification_preview();
         self.manager.hide_text(strings::APP_NAME, &text);
+    }
+
+    /// Whether the system asks for no sound and no flash now.
+    pub fn is_inhibited(&self) -> bool {
+        self.manager.is_inhibited()
     }
 
     /// Clears a single toast.
@@ -914,8 +929,10 @@ impl NotificationSystem {
             ItemNotificationType::Message | ItemNotificationType::PinnedMessage
         );
 
-        // Skip if chat is currently open and window is focused & unlocked.
-        if focus.is_viewing_chat(notif.session_id, notif.peer_id, notif.topic_root_id) {
+        // A message that is seen at once is read and tells nothing (`History::newItemAdded`).
+        if is_message_like
+            && focus.is_viewing_chat(notif.session_id, notif.peer_id, notif.topic_root_id)
+        {
             return SkipDecision::Skip(SkipReason::ActiveChatFocused);
         }
 
@@ -1077,10 +1094,15 @@ impl NotificationSystem {
         now_unix: i64,
     ) -> SkipDecision {
         let decision = self.evaluate_skip(&notif, focus, now_ms, now_unix);
+        // "Do not disturb": it is not shown later either (`System::schedule`, `skipToast`).
+        let suppression = self.suppression.query(now_ms);
+        let skips_toast = self.skips_toast(suppression);
         match decision {
             SkipDecision::Skip(_) => return decision,
             SkipDecision::WaitForSettings => {
-                self.setting_waiters.push(notif);
+                if !skips_toast {
+                    self.setting_waiters.push(notif);
+                }
                 return decision;
             }
             SkipDecision::Notify { silent } => {
@@ -1129,7 +1151,7 @@ impl NotificationSystem {
                     }
                 }
 
-                if self.prefs.desktop_notify {
+                if self.prefs.desktop_notify && !skips_toast {
                     self.pending_by_thread
                         .entry(thread)
                         .or_default()
@@ -1141,6 +1163,13 @@ impl NotificationSystem {
             }
         }
         decision
+    }
+
+    /// Whether the program shows nothing of its own now (`Manager::doSkipToast`). What the system
+    /// shows is given to it: it keeps it in its list, without a word, while it is not to disturb.
+    fn skips_toast(&self, suppression: NotificationSuppressionState) -> bool {
+        self.manager_type == ManagerType::Default
+            && suppression.should_skip_toast(self.prefs.skip_in_focus_assist)
     }
 
     /// Re-evaluates notifications held in `setting_waiters` after settings arrive (`System::checkDelayed`).
@@ -1256,7 +1285,7 @@ impl NotificationSystem {
         // 7. Dispatch due desktop notifications (skipping if desktop_notify off or Focus Assist blocks).
         let skip_toast = !self.prefs.desktop_notify
             || self.manager_type == ManagerType::Dummy
-            || suppression.should_skip_toast(self.prefs.skip_in_focus_assist);
+            || self.skips_toast(suppression);
         if !skip_toast {
             self.process_due_notifications(backend, focus, suppression, now_ms);
         }
@@ -1822,15 +1851,20 @@ impl NotificationSystem {
         }
         self.pending_alerts.retain(|_, a| !a.is_empty());
 
+        let is_native = self.manager_type == ManagerType::Native;
+        let native = self.native_backend.as_ref().filter(|_| is_native);
+        if native.is_some_and(NativeToastBackend::is_inhibited) {
+            return;
+        }
         if let Some((session_id, alert)) = chosen_alert {
+            let skip_in_focus = self.prefs.skip_in_focus_assist;
             if self.prefs.flash_bounce_notify
-                && !suppression.should_skip_flash_bounce(self.prefs.skip_in_focus_assist)
+                && !suppression.should_skip_flash_bounce(skip_in_focus, is_native)
             {
                 self.flasher.flash(focus.hwnd);
             }
             if self.prefs.sound_notify
-                && !suppression
-                    .should_skip_sound(self.prefs.skip_in_focus_assist, focus.screen_locked)
+                && !suppression.should_skip_sound(skip_in_focus, focus.screen_locked, is_native)
             {
                 if self.sound_player.needs_ringtone(alert.sound_id)
                     && let Some(bytes) = backend.ringtone_bytes(session_id, alert.sound_id)
@@ -2035,7 +2069,10 @@ impl NotificationSystem {
         let subtitle = if options.hide_name_and_photo {
             None
         } else if is_reaction || is_poll_vote {
-            if self.prefs.reaction_show_previews && item.sender_id != item.peer_id {
+            if self.prefs.reaction_show_previews
+                && !item.hides_reaction_sender
+                && item.sender_id != item.peer_id
+            {
                 Some(item.sender_name.clone())
             } else {
                 None

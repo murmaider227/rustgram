@@ -1065,6 +1065,15 @@ impl MockStoriesBackend {
         );
     }
 
+    /// Gives `peer_id` another name.
+    #[cfg(test)]
+    pub(crate) fn rename_peer(&mut self, peer_id: PeerId, name: &str) {
+        if let Some(profile) = self.profiles.get_mut(&peer_id) {
+            profile.name = name.to_owned();
+            profile.short_name = name.to_owned();
+        }
+    }
+
     fn register_peer(&mut self, profile: PeerProfile, hidden: bool, is_contact: bool) {
         let peer_id = profile.peer_id;
         let is_channel = profile.is_broadcast || profile.is_megagroup;

@@ -85,6 +85,7 @@ pub mod profile_extras;
 pub mod profile_info_extras;
 mod profile_photos;
 pub mod proxy;
+mod reaction_notices;
 pub mod read_metrics;
 pub mod reply_preview;
 pub mod reply_targets;

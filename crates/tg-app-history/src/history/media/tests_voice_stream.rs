@@ -486,12 +486,23 @@ fn what_plays_stops_when_its_message_is_deleted() {
         rt.register_descriptor(id, song_not_cached());
     }
     rt.toggle_or_seek_music(PEER, FIRST, &song(), None);
-    rt.stop_deleted(&[SECOND]);
+    rt.stop_deleted(&[SECOND], false);
     assert!(
         rt.audio_item_state(FIRST, AudioType::Song).0,
         "another one goes on"
     );
-    rt.stop_deleted(&[FIRST]);
+    // A scheduled message has the same number, and its list has the player now.
+    let mut scheduled = HistoryMediaRuntime::new(false);
+    scheduled.enter_peer(PEER);
+    rt.hand_audio_to(&mut scheduled);
+    scheduled.stop_deleted(&[FIRST], true);
+    let playing = scheduled.audio_player_bar().player();
+    assert!(
+        playing.current(AudioType::Song).is_valid(),
+        "that is another message"
+    );
+    scheduled.hand_audio_to(&mut rt);
+    rt.stop_deleted(&[FIRST], false);
     assert!(!rt.audio_item_state(FIRST, AudioType::Song).0);
 }
 

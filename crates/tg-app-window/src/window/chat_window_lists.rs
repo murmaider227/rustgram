@@ -258,6 +258,16 @@ impl SavedWindowsManager {
         }
     }
 
+    /// The chats of the windows whose new messages are seen at once.
+    pub(super) fn chats_read_now(&self) -> Vec<(PeerId, MsgId)> {
+        let read = self.open.iter().filter(|window| {
+            let view = self.lists.views.get(&window.peer_id);
+            view.is_some_and(|view| view.list().reads_new_messages())
+        });
+        read.map(|window| (PeerId(window.peer_id), MsgId(window.topic_root_id)))
+            .collect()
+    }
+
     /// What was clicked in the lists and is done by the main window: links, media, profiles.
     pub fn take_asked(&mut self) -> Vec<HistoryAction> {
         std::mem::take(&mut self.lists.asked)
@@ -487,6 +497,7 @@ pub(super) mod tests {
             preview_thumb: None,
             preview_colored_len: 0,
             preview_spoilers: Vec::new(),
+            preview_italic: false,
             quote_text: None,
         });
         let mut own = message(peer_id, OWN.0, "Looks great!");
@@ -727,6 +738,35 @@ pub(super) mod tests {
             let view = windows.lists.get(peer.0).expect("the view");
             assert_eq!(view.is_caption_box_open(), refused);
         }
+    }
+
+    #[test]
+    fn a_window_stays_with_its_topic_while_an_edit_is_in_its_field() {
+        let peer = PeerId::from_user(77);
+        let mut harness = stage(peer, false);
+        let topic_of = |h: &Harness<'static, Stage>| h.state().0.open_windows()[0].topic_root_id;
+        let store = &mut harness.state_mut().1;
+        let topic = store.create_forum_topic(peer, "Finance".to_owned(), 0, None);
+        let topic = topic.expect("a topic").root_id;
+        let other = || SavedChatWindow::new(peer, "Finance").for_topic(topic);
+        menu(&mut harness, peer, OWN, "Edit");
+        harness.state_mut().0.open_window(other());
+        assert_eq!(topic_of(&harness), 0, "the edit would be lost");
+        let view = harness.state_mut().0.lists.get(peer.0).expect("the view");
+        assert!(view.escape_in_place());
+        harness.state_mut().0.open_window(other());
+        assert_eq!(topic_of(&harness), topic.0);
+
+        // Somebody deletes that topic: nothing is written to the chat instead of it.
+        settle(&mut harness);
+        assert_eq!(harness.state().0.open_windows().len(), 1);
+        harness
+            .state_mut()
+            .1
+            .delete_topic(peer, topic)
+            .expect("deleted");
+        settle(&mut harness);
+        assert!(harness.state().0.open_windows().is_empty());
     }
 
     #[test]

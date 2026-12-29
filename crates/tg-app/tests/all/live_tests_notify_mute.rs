@@ -52,6 +52,10 @@ struct NotifyFakeRpc {
     lose_peer_requests: Arc<AtomicUsize>,
     /// While set, a single-peer request stays unanswered.
     hold_peer_requests: Arc<AtomicBool>,
+    /// The answer to `account.getReactionsNotifySettings`.
+    reactions_from: Arc<Mutex<Option<tl_enums::ReactionsNotifySettings>>>,
+    /// Requests for the full info of a person.
+    full_users: Arc<AtomicUsize>,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
 }
 
@@ -65,6 +69,8 @@ impl NotifyFakeRpc {
             peer_requests: Arc::new(Mutex::new(0)),
             lose_peer_requests: Arc::new(AtomicUsize::new(0)),
             hold_peer_requests: Arc::new(AtomicBool::new(false)),
+            reactions_from: Arc::new(Mutex::new(None)),
+            full_users: Arc::default(),
             updates_tx,
         }
     }
@@ -102,6 +108,22 @@ impl RpcClient for NotifyFakeRpc {
     ) -> Result<R::Return, Self::Error> {
         let bytes = req.to_bytes();
         let ctor = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let answer = match ctor {
+            tl_fns::account::GetContactSignUpNotification::CONSTRUCTOR_ID => Some(false.to_bytes()),
+            tl_fns::account::GetReactionsNotifySettings::CONSTRUCTOR_ID => {
+                let chosen = self.reactions_from.lock().expect("reactions").clone();
+                chosen.map(|settings| settings.to_bytes())
+            }
+            tl_fns::users::GetFullUser::CONSTRUCTOR_ID => {
+                self.full_users.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            return R::Return::from_bytes(&answer)
+                .map_err(|e| InvocationError::Deserialize(e.to_string()));
+        }
         if ctor == tl_fns::account::GetNotifySettings::CONSTRUCTOR_ID
             && let Some(settings) = self.default_settings(&bytes)
         {
@@ -292,6 +314,17 @@ impl Fixture {
         self.runtime
             .apply_updates_blocking(updates)
             .expect("apply update");
+    }
+
+    /// A server push, as the connection hands it to everybody who listens.
+    fn push(&self, update: tl_enums::Update) {
+        let date = tg_app::live::convert::now_unix_i32();
+        let short = tl_types::UpdateShort { update, date };
+        let sent = self
+            .rpc
+            .updates_tx
+            .send(tl_enums::Updates::UpdateShort(short));
+        assert!(sent.is_ok(), "somebody listens");
     }
 
     /// A new incoming message delivered live (`NewMessageType::Unread`).
@@ -678,4 +711,249 @@ fn a_chat_of_a_muted_community_stays_silent() {
     f.receive(alice(), alice(), 902, false);
     f.pump_until_shown(902);
     assert_eq!(f.shown(), [900, 902]);
+}
+
+fn reactions_told(
+    from: Option<tl_enums::ReactionNotificationsFrom>,
+    show_previews: bool,
+) -> tl_enums::ReactionsNotifySettings {
+    tl_enums::ReactionsNotifySettings::ReactionsNotifySettings(tl_types::ReactionsNotifySettings {
+        messages_notify_from: from.clone(),
+        stories_notify_from: None,
+        poll_votes_notify_from: from,
+        sound: tl_enums::NotificationSound::Default,
+        show_previews,
+    })
+}
+
+/// `updateMessageReactions`: these people have reacted, and nobody has seen it yet.
+fn reactions(msg_id: i32, who: &[(u64, &str)]) -> tl_enums::Update {
+    let recent = who.iter().map(|(uid, emoji)| {
+        tl_enums::MessagePeerReaction::MessagePeerReaction(tl_types::MessagePeerReaction {
+            big: false,
+            unread: true,
+            my: false,
+            peer_id: tl_user_peer(*uid),
+            date: 1_800_000_000,
+            reaction: tl_enums::Reaction::Emoji(tl_types::ReactionEmoji {
+                emoticon: (*emoji).to_owned(),
+            }),
+        })
+    });
+    let count = i32::try_from(who.len()).expect("few");
+    tl_enums::Update::MessageReactions(tl_types::UpdateMessageReactions {
+        peer: tl_group_peer(),
+        msg_id,
+        top_msg_id: None,
+        saved_peer_id: None,
+        reactions: tl_enums::MessageReactions::MessageReactions(tl_types::MessageReactions {
+            min: false,
+            can_see_list: true,
+            reactions_as_tags: false,
+            results: vec![tl_enums::ReactionCount::ReactionCount(
+                tl_types::ReactionCount {
+                    chosen_order: None,
+                    reaction: tl_enums::Reaction::Emoji(tl_types::ReactionEmoji {
+                        emoticon: "🔥".to_owned(),
+                    }),
+                    count,
+                },
+            )],
+            recent_reactions: Some(recent.collect()),
+            top_reactors: None,
+        }),
+    })
+}
+
+impl Fixture {
+    /// An own message in the group, read by everybody.
+    fn sent(&self, id: i64, content: Option<tg_data::MessageContent>) {
+        let session = Arc::clone(self.runtime.session());
+        self.runtime.tokio_handle().block_on(async move {
+            let mut s = session.write().await;
+            for uid in [ALICE_UID, BOB_UID] {
+                let mut user = s.user(DataUserId(uid)).expect("known").clone();
+                user.common.block_status = tg_data::BlockStatus::NotBlocked;
+                user.common.name = if uid == ALICE_UID { "Alice" } else { "Bob" }.to_owned();
+                if uid == ALICE_UID {
+                    user.contact_status = tg_data::ContactStatus::Contact;
+                }
+                s.upsert_user(user, PeerUpdateFlags::empty());
+            }
+            let text = TextWithEntities::plain("my news".to_owned());
+            let me = DataPeerId::from_user(DataUserId(SELF_UID));
+            let mut msg = Message::new_text(group(), DataMsgId(id), Some(me), 1_800_000_000, text);
+            msg.flags.insert(MessageFlags::OUTGOING);
+            if let Some(content) = content {
+                msg.content = content;
+            }
+            s.insert_message(msg);
+        });
+    }
+
+    fn told(&self, msg_id: i32) -> Vec<(Option<String>, String)> {
+        let all = self.system.dispatched_notifications().iter();
+        all.filter(|n| n.id.msg_id == msg_id)
+            .map(|n| (n.subtitle.clone(), n.message.clone()))
+            .collect()
+    }
+}
+
+#[test]
+fn a_reaction_to_an_own_message_is_told_once_and_without_a_sound() {
+    use tl_enums::ReactionNotificationsFrom as From;
+    let mut f = Fixture::new(ALL_UNMUTED);
+    f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+    f.apply_dialog(tl_user_peer(BOB_UID), Some(0));
+    // The group itself is muted: only who reacts counts (`computeSkipState`).
+    f.apply_dialog(tl_group_peer(), Some(FOREVER));
+    *f.rpc.reactions_from.lock().expect("reactions") = Some(reactions_told(Some(From::All), true));
+    f.sent(301, None);
+    f.apply_update(reactions(301, &[(BOB_UID, "🔥")]));
+    f.pump_until_shown(301);
+    assert_eq!(f.told(301).len(), 1);
+    let (who, text) = f.told(301).remove(0);
+    assert_eq!(who.as_deref(), Some("Bob"));
+    assert!(text.contains("🔥") && text.contains("my news"), "{text}");
+    assert_eq!(f.sounds(), 0);
+
+    // Another one within the hour, and the same one again, are not told.
+    f.apply_update(reactions(301, &[(ALICE_UID, "🔥"), (BOB_UID, "🔥")]));
+    f.receive(alice(), alice(), 302, false);
+    f.pump_until_shown(302);
+    assert_eq!(f.told(301).len(), 1);
+}
+
+/// The server does not say whether the person is blocked: it is asked again after a pause.
+#[test]
+fn a_reaction_of_an_unknown_person_does_not_ask_without_an_end() {
+    use tl_enums::ReactionNotificationsFrom as From;
+    let mut f = Fixture::new(ALL_UNMUTED);
+    f.apply_dialog(tl_user_peer(BOB_UID), Some(0));
+    f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+    f.apply_dialog(tl_group_peer(), Some(FOREVER));
+    *f.rpc.reactions_from.lock().expect("reactions") = Some(reactions_told(Some(From::All), true));
+    f.sent(301, None);
+    f.live.write_session(|s| {
+        let bob = s.peer_mut(bob()).expect("Bob");
+        bob.common_mut().block_status = tg_data::BlockStatus::Unknown;
+    });
+    f.apply_update(reactions(301, &[(BOB_UID, "🔥")]));
+    let asked = |f: &Fixture| f.rpc.full_users.load(Ordering::Acquire);
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    while asked(&f) == 0 && Instant::now() < deadline {
+        f.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..40 {
+        f.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(asked(&f), 1);
+    assert!(f.told(301).is_empty());
+}
+
+#[test]
+fn the_settings_of_the_account_say_whose_reactions_and_votes_are_told() {
+    use tl_enums::ReactionNotificationsFrom as From;
+    // Nobody; contacts, without their names.
+    for (from, previews, expected) in [
+        (None, true, None),
+        (Some(From::Contacts), false, Some("🥰")),
+    ] {
+        let mut f = Fixture::new(ALL_UNMUTED);
+        f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+        f.apply_dialog(tl_user_peer(BOB_UID), Some(0));
+        *f.rpc.reactions_from.lock().expect("reactions") = Some(reactions_told(from, previews));
+        f.sent(301, None);
+        // Bob is no contact, Alice is one.
+        f.apply_update(reactions(301, &[(BOB_UID, "🔥"), (ALICE_UID, "🥰")]));
+        if expected.is_some() {
+            f.pump_until_shown(301);
+        } else {
+            let known = || {
+                use tg_app_core::settings::backend::SettingsBackend;
+                f.live.notification_events()
+            };
+            let deadline = Instant::now() + PUMP_TIMEOUT;
+            while known().reactions_enabled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            f.receive(alice(), alice(), 302, false);
+            f.pump_until_shown(302);
+        }
+        let told = f.told(301);
+        assert_eq!(told.len(), usize::from(expected.is_some()), "{told:?}");
+        if let (Some(emoji), Some((who, text))) = (expected, told.first()) {
+            assert!(text.contains(emoji), "{text}");
+            assert_eq!(*who, None, "the name is not shown");
+        }
+    }
+}
+
+#[test]
+fn a_vote_in_an_own_poll_is_told_and_one_in_another_poll_is_not() {
+    use tl_enums::ReactionNotificationsFrom as From;
+    let mut f = Fixture::new(ALL_UNMUTED);
+    f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+    f.apply_dialog(tl_user_peer(BOB_UID), Some(0));
+    f.apply_dialog(tl_group_peer(), Some(FOREVER));
+    *f.rpc.reactions_from.lock().expect("reactions") = Some(reactions_told(Some(From::All), true));
+    let poll = |id: u64, creator| {
+        let answer = |text: &str, option: u8| tg_data::PollAnswer {
+            text: TextWithEntities::plain(text.to_owned()),
+            option: vec![option],
+        };
+        let data = tg_data::PollData {
+            id: tg_data::PollId(id),
+            question: TextWithEntities::plain("Where to?".to_owned()),
+            answers: vec![answer("Mountains", 1), answer("Sea", 2)],
+            creator,
+            public_voters: true,
+            ..tg_data::PollData::default()
+        };
+        tg_data::MessageContent::Regular {
+            text: TextWithEntities::default(),
+            media: tg_data::MessageMedia::Poll(Box::new(data)),
+        }
+    };
+    f.sent(401, Some(poll(41, false)));
+    f.sent(402, Some(poll(42, true)));
+    let votes = |id: i64, msg_id| {
+        let voters = tl_types::PollAnswerVoters {
+            chosen: false,
+            correct: false,
+            option: vec![2],
+            voters: Some(1),
+            recent_voters: Some(vec![tl_user_peer(SELF_UID), tl_user_peer(BOB_UID)]),
+        };
+        tl_enums::Update::MessagePoll(tl_types::UpdateMessagePoll {
+            peer: Some(tl_group_peer()),
+            msg_id: Some(msg_id),
+            top_msg_id: None,
+            poll_id: id,
+            poll: None,
+            results: tl_enums::PollResults::PollResults(tl_types::PollResults {
+                min: true,
+                has_unread_votes: true,
+                can_view_stats: false,
+                results: Some(vec![tl_enums::PollAnswerVoters::PollAnswerVoters(voters)]),
+                total_voters: Some(1),
+                recent_voters: None,
+                solution: None,
+                solution_entities: None,
+                solution_media: None,
+            }),
+        })
+    };
+    // The client listens from its first frame on, without an open chat.
+    f.tick();
+    f.push(votes(41, 401));
+    f.push(votes(42, 402));
+    f.pump_until_shown(402);
+    assert!(f.told(401).is_empty(), "somebody else's poll");
+    let told = f.told(402);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0.as_deref(), Some("Bob"));
+    assert!(told[0].1.contains("Sea"), "{told:?}");
 }

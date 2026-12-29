@@ -363,6 +363,25 @@ fn saved_value<T>(events: &mut Vec<BoxEvent>, result: Result<T, String>) -> Opti
         .ok()
 }
 
+/// [`saved_value`] for people who were to be added to `chat`.
+fn added<T>(
+    events: &mut Vec<BoxEvent>,
+    result: Result<T, String>,
+    chat: PeerId,
+    backend: &dyn InfoBackend,
+) -> Option<T> {
+    result
+        .map_err(|raw| {
+            let chat = backend.peer_profile(chat);
+            let to_channel = chat
+                .is_some_and(|chat| chat.kind == tg_app_core::info::backend::InfoPeerKind::Channel);
+            events.push(BoxEvent::Refused(
+                tg_app_core::user_error::people_not_added(&raw, to_channel),
+            ));
+        })
+        .ok()
+}
+
 impl BoxKind {
     /// The group or channel whose settings the box edits.
     fn edited_peer_mut(&mut self) -> Option<&mut PeerId> {
@@ -439,6 +458,8 @@ pub enum BoxEvent {
     MuteDialogFor {
         /// The chat.
         peer_id: PeerId,
+        /// The topic of it that is meant.
+        topic: Option<MsgId>,
         /// Duration in seconds.
         seconds: i32,
     },
@@ -446,6 +467,8 @@ pub enum BoxEvent {
     DialogToneChosen {
         /// The chat.
         peer_id: PeerId,
+        /// The topic of it that is meant.
+        topic: Option<MsgId>,
         /// `true` for "No sound".
         silent: bool,
     },
@@ -1418,7 +1441,11 @@ fn act_on_box(
         }
         BoxKind::EditAdminRights(s) => {
             let pid = s.peer_id;
-            if action_id == "save" && saved(events, s.submit(backend)) {
+            // Who is no member is added with it.
+            if action_id == "save"
+                && let done = s.submit(backend)
+                && added(events, done, pid, backend).is_some()
+            {
                 events.push(BoxEvent::PeerUpdated(pid));
                 events.push(BoxEvent::Toast(strings::TOAST_ADMIN_UPDATED.to_owned()));
                 should_pop = true;
@@ -1462,8 +1489,8 @@ fn act_on_box(
         }
         BoxKind::PeerList(s) if action_id == "confirm" => match s.purpose.clone() {
             PeerListPurpose::AddMembers { group_id } => {
-                if let Some(added) = saved_value(events, backend.add_members(group_id, &s.selected))
-                {
+                let done = backend.add_members(group_id, &s.selected);
+                if let Some(added) = added(events, done, group_id, backend) {
                     events.push(BoxEvent::PeerUpdated(group_id));
                     events.push(BoxEvent::Toast(format!("Added {added} member(s)")));
                     should_pop = true;
@@ -1552,6 +1579,7 @@ fn act_on_box(
         BoxKind::MuteFor(s) if action_id == "mute" => {
             events.push(BoxEvent::MuteDialogFor {
                 peer_id: s.peer_id,
+                topic: s.topic,
                 seconds: s.seconds(),
             });
             should_pop = true;
@@ -1559,6 +1587,7 @@ fn act_on_box(
         BoxKind::SelectTone(s) if action_id == "save" => {
             events.push(BoxEvent::DialogToneChosen {
                 peer_id: s.peer_id,
+                topic: s.topic,
                 silent: s.silent,
             });
             should_pop = true;

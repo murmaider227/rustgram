@@ -68,6 +68,7 @@ pub use source::{
     MemoryAudioSource, PlaylistContext, PlaylistEntry, PlaylistProvider, ReadSeek,
     ResumePositionStore, StreamedInputOpener,
 };
+pub use stage::pause_music;
 pub use tg_data::{DocumentId, FullMsgId, MsgId, PeerId};
 pub use types::{
     AudioMsgId, AudioType, DEFAULT_FREQUENCY, FADE_DURATION_MS, MediaKind, OrderMode,

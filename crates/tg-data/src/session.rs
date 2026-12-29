@@ -50,6 +50,7 @@ pub const DEFAULT_MAIN_PINNED_LIMIT: usize = 5;
 /// Default pinned dialogs limit for the archive folder and custom filters.
 pub const DEFAULT_FOLDER_PINNED_LIMIT: usize = 100;
 
+mod direct_messages;
 mod history_pages;
 mod indices;
 mod notify_defaults;
@@ -96,6 +97,8 @@ pub struct Session {
     /// Histories read past what loaded messages can count; their dialog entries bring the
     /// server's unread count (`History::inboxRead`, `history/history.cpp:2291-2299`).
     unread_count_requests: BTreeSet<PeerId>,
+    /// Channels whose direct messages are to be asked for ([`Self::next_direct_request`]).
+    direct_requests: BTreeSet<PeerId>,
     /// Groups whose first topics, or single topics, the server is asked for.
     topic_requests: BTreeSet<PeerId>,
     random_id_map: FxHashMap<i64, FullMsgId>,
@@ -207,6 +210,7 @@ impl Session {
             non_channel_messages: FxHashMap::default(),
             dialog_entry_requests: BTreeSet::new(),
             unread_count_requests: BTreeSet::new(),
+            direct_requests: BTreeSet::new(),
             topic_requests: BTreeSet::new(),
             random_id_map: FxHashMap::default(),
             typing_actions: FxHashMap::default(),
@@ -1033,6 +1037,7 @@ impl Session {
                 // The server knows how many there are, not only what arrived here.
                 self.request_dialog_entry(peer_id);
             }
+            self.count_in_direct(full_id, 1);
         }
         let history = self.ensure_history(peer_id);
         history.in_chat_list = true;
@@ -1624,8 +1629,23 @@ impl Session {
             }
             return false;
         };
-        reactions.keep_own_stars(&msg.reactions.take().unwrap_or_default(), own);
         let had_unread = msg.has_unread_reaction();
+        if reactions.min && had_unread {
+            // It does not say what is unread (`HistoryItem::changeReactions`).
+            return false;
+        }
+        let was = msg.reactions.take().unwrap_or_default();
+        reactions.keep_own_stars(&was, own);
+        let was_unread = |peer: PeerId| {
+            let mut known = was.recent_reactors.iter();
+            had_unread && known.any(|r| r.unread && r.peer_id == peer)
+        };
+        let new: Vec<_> = reactions
+            .recent_reactors
+            .iter()
+            .filter(|r| r.unread && r.peer_id.is_user() && !was_unread(r.peer_id))
+            .map(|r| (r.peer_id, r.reaction.clone()))
+            .collect();
         msg.flags
             .set(MessageFlags::CAN_VIEW_REACTIONS, reactions.can_see_list);
         msg.flags.set(
@@ -1656,6 +1676,7 @@ impl Session {
             self.add_topic_things(id, 0, if has_unread { 1 } else { -1 });
             self.sync_dialog_lists(id.peer);
         }
+        self.changes.new_unread_reactions(id, new);
         true
     }
 
@@ -1749,6 +1770,7 @@ impl Session {
         for &msg_id in ids {
             let full_id = FullMsgId::new(peer_id, msg_id);
             self.count_in_topic(full_id, -1);
+            self.count_in_direct(full_id, -1);
             let removed = self.take_message(full_id);
             if removed.is_some() {
                 deleted += 1;
@@ -1858,6 +1880,7 @@ impl Session {
             let counts_as_unread = !message.is_outgoing() || message.is_post();
             self.insert_existing_message(message);
             self.count_in_topic(full_id, 1);
+            self.count_in_direct(full_id, 1);
             let history = self.ensure_history(peer_id);
             if history.loaded_ranges.contains_range_for(msg_id) {
                 history
@@ -2443,7 +2466,18 @@ impl Session {
             );
             return Some((state, IncludeInBadge::UnmutedOrAll));
         }
-        None
+        let people = self
+            .direct_messages(peer_id)
+            .filter(|people| people.is_counted)?;
+        let mut state = UnreadState {
+            known: true,
+            ..UnreadState::default()
+        };
+        for person in people.sublists.values() {
+            state += person.unread_state_in(muted);
+        }
+        state.known = true;
+        Some((state, IncludeInBadge::All))
     }
 
     /// What `peer_id` adds to the numbers of its folder, the archive and the app
@@ -2464,7 +2498,8 @@ impl Session {
     }
 
     /// The signs of `peer_id`'s row in a chat list (`History::chatListBadgesState`): a group with
-    /// topics shows how many topics have unread messages.
+    /// topics shows how many topics have unread messages, and the direct messages of an own channel
+    /// how many people wrote.
     #[must_use]
     pub fn chat_list_badges_state(&self, peer_id: PeerId) -> BadgesState {
         let Some(history) = self.histories.get(&peer_id) else {
@@ -2505,6 +2540,7 @@ impl Session {
                 }
             }
         }
+        self.preload_direct_messages(peer_id);
     }
 
     /// The topics of `peer_id` are loaded again from the first (`Forum::reloadTopics`).
@@ -2897,6 +2933,16 @@ impl Session {
         self.topics_counted(peer_id);
         self.changes
             .topic_updated(peer_id, root_id, TopicUpdateFlags::NOTIFICATIONS);
+    }
+
+    /// Sets the sound of a topic; `None`: it has that of its group.
+    pub fn set_topic_sound(&mut self, peer_id: PeerId, root_id: MsgId, sound: Option<String>) {
+        let forum = self.forums.get_mut(&peer_id);
+        if let Some(topic) = forum.and_then(|forum| forum.topics.get_mut(&root_id)) {
+            topic.notify.sound = sound;
+            self.changes
+                .topic_updated(peer_id, root_id, TopicUpdateFlags::NOTIFICATIONS);
+        }
     }
 
     /// Removes a deleted forum topic from `peer_id` and emits [`TopicUpdateFlags::DESTROYED`].

@@ -129,6 +129,21 @@ fn store_for(bridge: &Arc<LiveBridgeState>) -> Arc<Mutex<ReplyTargetsStore>> {
 /// "Loading..." and are queued for one batched `getMessages` per message box. When the answer
 /// arrives, every dependent message is reported as edited so the open history repaints it.
 pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage]) {
+    attach_targets_of(live, messages, |session, id| session.message(id));
+}
+
+/// [`attach_reply_targets`] for scheduled messages, which have numbers of their own.
+pub(crate) fn attach_scheduled_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage]) {
+    attach_targets_of(live, messages, |session, id| {
+        session.scheduled_messages().lookup_remote(id.peer, id.msg)
+    });
+}
+
+fn attach_targets_of(
+    live: &LiveSession,
+    messages: &mut [HistoryMessage],
+    holder_of: impl for<'a> Fn(&'a Session, FullMsgId) -> Option<&'a Message> + Send + Sync,
+) {
     if !messages
         .iter()
         .any(|m| m.reply.is_some() || m.service.is_some())
@@ -145,7 +160,7 @@ pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage])
                 continue;
             }
             let holder_id = FullMsgId::new(to_data_peer(hm.peer_id), to_data_msg(hm.id));
-            let Some(holder) = session.message(holder_id) else {
+            let Some(holder) = holder_of(session, holder_id) else {
                 continue;
             };
             if hm.reply.is_none() {
@@ -175,7 +190,7 @@ pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage])
                 .dependents
                 .entry(target)
                 .or_default()
-                .insert(holder_id);
+                .insert(holder.full_id());
             if let std::collections::hash_map::Entry::Vacant(slot) = guard.targets.entry(target) {
                 slot.insert(TargetEntry::Pending);
                 guard.queued.push(target);

@@ -95,6 +95,7 @@ fn every_view_of_a_restricted_message_shows_the_reason() {
     let reply = message_to_history_message(&s, s.message(id(6)).expect("loaded"));
     let header = reply.reply.expect("reply header");
     assert_eq!(header.preview_text, REASON);
+    assert!(header.preview_italic, "tr::italic of toPreview");
     assert!(header.preview_thumb.is_none());
 
     let notification = message_to_incoming_notification(&s, msg, 1);
@@ -126,4 +127,72 @@ fn an_ignored_reason_does_not_apply() {
     s.insert_message(restricted_text(5, "all"));
     let shown = message_to_history_message(&s, s.message(id(5)).expect("loaded"));
     assert_eq!(shown.text.text, SECRET);
+}
+
+#[test]
+fn a_quote_of_a_restricted_message_is_not_shown() {
+    let quote = |target: Message| {
+        let mut s = session();
+        s.insert_message(target);
+        let mut reply =
+            Message::new_text(peer(), MsgId(6), None, 1_800_000_000, Default::default());
+        reply.reply_to = Some(ReplyInfo {
+            reply_to_msg_id: Some(MsgId(5)),
+            quote_text: Some(TextWithEntities::plain(SECRET)),
+            quote: true,
+            ..ReplyInfo::default()
+        });
+        s.insert_message(reply);
+        let shown = message_to_history_message(&s, s.message(id(6)).expect("loaded"));
+        shown.reply.expect("reply header")
+    };
+    let other = quote(restricted_text(5, "ios"));
+    assert_eq!(other.quote_text.as_deref(), Some(SECRET));
+    assert!(!other.preview_italic);
+    let hidden = quote(restricted_text(5, "all"));
+    assert_eq!(hidden.quote_text, None);
+    assert_eq!(hidden.preview_text, REASON);
+}
+
+#[test]
+fn an_edit_of_an_own_restricted_message_starts_with_what_was_written() {
+    use crate::tests_reply_targets::{PEER_ID, build_live};
+    use tg_app_core::history::backend::HistoryBackend;
+    use tg_app_core::stand_in::types::MsgId as UiMsgId;
+    let chat = PeerId::from_user(UserId(PEER_ID as u64));
+    let user = tl_enums::Peer::User(tl_types::PeerUser { user_id: PEER_ID });
+    let first = synthetic_tl_message(1, user, 1, false, 1_700_000_000, "first", None, None);
+    let (_rpc, live) = build_live(chat, vec![first]);
+    let mut own = Message::new_text(chat, MsgId(5), None, 1_800_000_000, Default::default());
+    own.flags.insert(tg_data::MessageFlags::OUTGOING);
+    own.content = MessageContent::Regular {
+        text: TextWithEntities::plain(SECRET),
+        media: MessageMedia::Empty,
+    };
+    let plain = own.clone();
+    own.set_restrictions(vec![UnavailableReason {
+        platform: "all".to_owned(),
+        reason: "terms".to_owned(),
+        text: REASON.to_owned(),
+    }]);
+    let mut other = plain;
+    other.id = MsgId(6);
+    live.write_session(|s| {
+        s.insert_message(own);
+        s.insert_message(other);
+    });
+    let ui_chat = crate::convert::from_data_peer(chat);
+    let sent = live.message_to_edit(ui_chat, UiMsgId(5)).expect("hidden");
+    assert_eq!(sent.text.text, SECRET);
+    assert!(live.message_to_edit(ui_chat, UiMsgId(6)).is_none());
+
+    // What the server took is kept, and the reason still covers it.
+    let updates = tl_enums::Updates::TooLong;
+    let new_text = tg_text::TextWithEntities::simple("new words");
+    let shown = live
+        .show_edited_text(ui_chat, UiMsgId(5), &new_text, Some(&updates))
+        .expect("shown");
+    assert_eq!(shown.text.text, REASON);
+    let sent = live.message_to_edit(ui_chat, UiMsgId(5)).expect("hidden");
+    assert_eq!(sent.text.text, "new words");
 }

@@ -351,6 +351,11 @@ pub fn send_message(raw: &str, target: SendTarget) -> UserFacingError {
             referral: "premium_stickers".to_owned(),
         },
         "SCHEDULE_STATUS_PRIVATE" => inform(tr::lng_cant_do_this()),
+        "CHANNEL_PRIVATE" | "CHANNEL_INVALID" => toast(match target {
+            SendTarget::Channel => tr::lng_channel_not_accessible(),
+            SendTarget::Group => tr::lng_group_not_accessible(),
+            SendTarget::User => server_refusal(name),
+        }),
         "CHAT_FORWARDS_RESTRICTED" => toast(match target {
             SendTarget::Channel => tr::lng_error_noforwards_channel(),
             SendTarget::User => tr::lng_error_noforwards_user(),
@@ -364,6 +369,16 @@ pub fn send_message(raw: &str, target: SendTarget) -> UserFacingError {
             toast("Payment requirements changed. Please, try again.".to_owned())
         }
         _ => toast(server_refusal(name)),
+    }
+}
+
+/// [`send_message`] to the chat called `name`: who takes no voice messages is named.
+#[must_use]
+pub fn send_message_to(raw: &str, target: SendTarget, name: Option<&str>) -> UserFacingError {
+    let takes_none = ApiFailure::parse("messages.sendMedia", raw).is("VOICE_MESSAGES_FORBIDDEN");
+    match name.filter(|name| takes_none && target == SendTarget::User && !name.is_empty()) {
+        Some(name) => toast(tr::lng_restricted_send_voice_messages(name)),
+        None => send_message(raw, target),
     }
 }
 

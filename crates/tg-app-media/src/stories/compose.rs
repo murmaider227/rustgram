@@ -281,6 +281,8 @@ pub struct StoryPrivacyBox {
     just_opened: bool,
     /// The open list is being saved.
     pub(super) is_saving: bool,
+    /// A list of people was confirmed since the host looked.
+    pub(super) people_chosen: bool,
     /// Why the open list was not saved.
     pub(super) error: Option<String>,
 }
@@ -299,6 +301,7 @@ impl Default for StoryPrivacyBox {
             search: String::new(),
             just_opened: true,
             is_saving: false,
+            people_chosen: false,
             error: None,
         }
     }
@@ -780,6 +783,7 @@ impl StoryPrivacyBox {
                             self.blocked_peers.iter().copied().collect(),
                         );
                     }
+                    self.people_chosen |= list_kind != PrivacyPeerListKind::StoriesBlocklist;
                     self.editing_list = None;
                 }
             });

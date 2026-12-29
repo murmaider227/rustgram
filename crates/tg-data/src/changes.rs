@@ -346,6 +346,21 @@ pub enum ChangeEvent {
         /// Changed field flags.
         flags: MessageUpdateFlags,
     },
+    /// Other people reacted to a message of this account, who had no unread reaction to it before
+    /// (`CheckReactionNotificationSchedule`).
+    NewUnreadReactions {
+        /// The message.
+        id: FullMsgId,
+        /// Who, and with what, as the server orders them.
+        from: Vec<(PeerId, crate::peer::ReactionId)>,
+    },
+    /// Somebody voted in a poll of this account (`CheckPollVoteNotificationSchedule`).
+    NewPollVotes {
+        /// The message with the poll.
+        id: FullMsgId,
+        /// Who, and the text of the answer, in the order of the answers.
+        from: Vec<(PeerId, String)>,
+    },
     /// Dialog list entry changed.
     EntryUpdated {
         /// Affected dialog entry key.
@@ -451,6 +466,24 @@ impl Changes {
     pub fn message_updated(&self, id: FullMsgId, flags: MessageUpdateFlags) {
         if !flags.is_empty() {
             self.send(ChangeEvent::MessageUpdated { id, flags });
+        }
+    }
+
+    /// Broadcasts [`ChangeEvent::NewUnreadReactions`] unless `from` is empty.
+    pub fn new_unread_reactions(
+        &self,
+        id: FullMsgId,
+        from: Vec<(PeerId, crate::peer::ReactionId)>,
+    ) {
+        if !from.is_empty() {
+            self.send(ChangeEvent::NewUnreadReactions { id, from });
+        }
+    }
+
+    /// Broadcasts [`ChangeEvent::NewPollVotes`] unless `from` is empty.
+    pub fn new_poll_votes(&self, id: FullMsgId, from: Vec<(PeerId, String)>) {
+        if !from.is_empty() {
+            self.send(ChangeEvent::NewPollVotes { id, from });
         }
     }
 

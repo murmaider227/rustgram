@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::dialogs::UnreadState;
 use crate::history::{Draft, SparseIdsList};
 use crate::id::{ChannelId, MsgId, PeerId, TimeId};
 use crate::peer::ReactionId;
@@ -96,11 +97,36 @@ impl SavedSublistData {
         }
     }
 
-    /// Updates monoforum `read_inbox_max_id` monotonically (`SavedSublist::setInboxReadTill`).
-    pub fn apply_inbox_read_till(&mut self, max_id: MsgId, unread_count: Option<i32>) {
-        if max_id > self.read_inbox_max_id {
-            self.read_inbox_max_id = max_id;
+    /// What this person adds to the numbers of the channel (`SavedSublist::unreadStateFor`): one
+    /// chat. The channel is muted when `parent_muted`; a person alone cannot be.
+    #[must_use]
+    pub fn unread_state_in(&self, parent_muted: bool) -> UnreadState {
+        let messages = self.unread_count.unwrap_or(0).max(0);
+        let chats = i32::from(messages > 0);
+        let marks = i32::from(messages == 0 && self.unread_mark);
+        let reactions = i32::from(self.unread_reactions_count > 0);
+        let muted = |count: i32| if parent_muted { count } else { 0 };
+        UnreadState {
+            messages,
+            messages_muted: muted(messages),
+            chats,
+            chats_muted: muted(chats),
+            marks,
+            marks_muted: muted(marks),
+            reactions,
+            reactions_muted: muted(reactions),
+            known: self.unread_count.is_some(),
+            ..UnreadState::default()
         }
+    }
+
+    /// Updates monoforum `read_inbox_max_id` monotonically (`SavedSublist::setInboxReadTill`).
+    /// What was said before the last reading does not bring its count back.
+    pub fn apply_inbox_read_till(&mut self, max_id: MsgId, unread_count: Option<i32>) {
+        if max_id < self.read_inbox_max_id && self.unread_count.is_some() {
+            return;
+        }
+        self.read_inbox_max_id = self.read_inbox_max_id.max(max_id);
         if let Some(count) = unread_count {
             self.unread_count = Some(count.max(0));
         } else if self
@@ -139,6 +165,10 @@ pub struct SavedMessagesState {
     pub offset: SavedDialogsOffset,
     /// Stale sublist peer IDs queued for `messages.getSavedDialogsByID` (monoforum only).
     pub stale_peers: BTreeSet<PeerId>,
+    /// The first page was asked for because the row of the channel counts it (monoforum only).
+    pub preload_asked: bool,
+    /// The first page is here.
+    pub is_counted: bool,
 }
 
 impl SavedMessagesState {

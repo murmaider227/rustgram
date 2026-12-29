@@ -342,6 +342,71 @@ fn failed_upload_ring_fades_in_like_tdesktop() {
     assert_eq!(strip.fail_fade_progress(id, 11.0), 1.0);
 }
 
+/// Everything written in `shapes`.
+fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    fn of(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| of(shape, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|shape| of(&shape.shape, &mut out));
+    out
+}
+
+/// The demo account is called "My Story"; a real one is not.
+#[test]
+fn the_own_story_is_called_so_and_not_by_the_name_of_the_account() {
+    let (store, mut backend) = mock_store();
+    let me = backend.self_peer_id();
+    backend.rename_peer(me, "Dana Reed");
+    let palette = Palette::day();
+    for uploading in [false, true] {
+        if uploading {
+            backend.set_pending_uploads(vec![tg_stories::StoryUploadStatus {
+                id: 1,
+                peer_id: me,
+                peer_name: "Dana Reed".to_owned(),
+                progress: 0.4,
+                failed: false,
+            }]);
+        }
+        // Opened, and on its way there.
+        for progress in [1.0, 0.95] {
+            let ctx = Context::default();
+            let mut strip = StoriesStrip::expanded();
+            strip.set_anim_progress(progress);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                time: Some(10.0),
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                strip.show_in_search_row(
+                    ui,
+                    StoriesSearchSlot::for_field(field(), &palette),
+                    &store,
+                    &backend,
+                    &palette,
+                );
+            });
+            let written = texts(&output.shapes);
+            let mut deltas = output.textures_delta;
+            deltas.clear();
+            assert!(
+                written.contains(&tg_lang::tr::lng_stories_my_name()),
+                "{written:?}"
+            );
+            assert!(
+                !written.iter().any(|t| t.starts_with("Dana")),
+                "{written:?}"
+            );
+        }
+    }
+}
+
 /// TGB-3039 item 3: `List::computeTooltipText` with the names in semibold.
 #[test]
 fn click_tooltip_text_lists_the_names_like_tdesktop() {

@@ -229,6 +229,9 @@ pub struct DialogItem {
     /// Byte ranges of `last_message` under a spoiler, drawn hidden under the particle cover
     /// (`dialogsTextPalette.spoilerFg`).
     pub last_message_spoilers: Vec<std::ops::Range<usize>>,
+    /// Drawn in italics as a whole: the server's reason why the message is not shown
+    /// (`HistoryItem::toPreview`).
+    pub last_message_italic: bool,
     /// Optional sender name prefix for group chats.
     pub last_sender: Option<String>,
     /// Local timestamp of the latest message.
@@ -672,6 +675,9 @@ pub struct MessageSearchResult {
     pub text: String,
     /// Byte ranges of `text` under a spoiler, drawn hidden like in the chat list.
     pub text_spoilers: Vec<std::ops::Range<usize>>,
+    /// Drawn in italics as a whole: the server's reason why the message is not shown
+    /// (`HistoryItem::toPreview`).
+    pub text_italic: bool,
     /// Message timestamp.
     pub time: LocalDateTime,
     /// Delivery ticks drawn before the time for outgoing messages.

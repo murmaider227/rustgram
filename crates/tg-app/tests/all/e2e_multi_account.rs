@@ -1334,3 +1334,72 @@ fn the_song_goes_along_to_another_account_and_ends_with_its_own() {
     host.remove_account(1);
     assert_eq!(plays(&host, 0), (false, None));
 }
+
+/// `Instance::setSession` follows `itemRemoved` of the account of the track: no chat is open here.
+#[test]
+fn what_plays_stops_when_its_message_is_deleted_in_an_account_behind() {
+    use tg_app::stand_in::types::{MsgId, PeerId};
+
+    let rt = super::e2e_sec2a_lock::tokio_rt();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut host = super::e2e_sec2a_lock::two_account_host(&rt, dir.path());
+    let chat = tg_data::PeerId::from_user(tg_data::UserId(77));
+    let deleted_in = |host: &tg_app::live::MultiAccountWorkspaceHost, slot, id: i64| {
+        let entry = host.account(slot).expect("slot");
+        let mut session = entry.runtime.session().blocking_write();
+        let text = tg_data::TextWithEntities::default();
+        let id = tg_data::MsgId(id);
+        let message = tg_data::Message::new_text(chat, id, None, 1_800_000_000, text);
+        session.insert_message(message);
+        session.delete_messages(chat, &[id]);
+    };
+    let plays = |host: &tg_app::live::MultiAccountWorkspaceHost| {
+        let entry = host.account(1).expect("slot");
+        let history = entry.workspace.controller().main_widget().history();
+        history.has_track()
+    };
+    let ctx = egui::Context::default();
+    let frames = |host: &mut tg_app::live::MultiAccountWorkspaceHost, until: bool| {
+        for _ in 0..500 {
+            let _ = host.poll_background_only(&ctx);
+            if until && !plays(host) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(if until { 10 } else { 0 }));
+        }
+    };
+
+    let entry = host.account_mut(0).expect("slot");
+    let main = entry.workspace.controller_mut().main_widget_mut();
+    let song = tg_app::history::backend::DocumentAttachment {
+        file_name: "Synth Ensemble - Nocturne.wav".to_owned(),
+        size_bytes: 1_900_000,
+        mime_type: "audio/x-wav".to_owned(),
+        thumb_rgb: None,
+    };
+    let runtime = main.history_mut().media_runtime_mut();
+    runtime.toggle_or_seek_music(PeerId::from_user(77), MsgId(5), &song, None);
+    assert!(host.switch_to(1));
+    assert!(plays(&host), "it goes along to the other account");
+
+    // Another message, and one of the same number in the other account.
+    deleted_in(&host, 0, 6);
+    deleted_in(&host, 1, 5);
+    let heard = |host: &tg_app::live::MultiAccountWorkspaceHost, slot, id| {
+        let entry = host.account(slot).expect("slot");
+        let state = entry.workspace.live_session().bridge_state();
+        let deltas = state.history_deltas.lock().expect("deltas");
+        deltas
+            .get(&chat)
+            .is_some_and(|delta| delta.deleted.contains(&tg_data::MsgId(id)))
+    };
+    while !(heard(&host, 0, 6) && heard(&host, 1, 5)) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    frames(&mut host, false);
+    assert!(plays(&host));
+
+    deleted_in(&host, 0, 5);
+    frames(&mut host, true);
+    assert!(!plays(&host));
+}

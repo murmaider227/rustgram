@@ -181,6 +181,16 @@ pub fn family_italic() -> FontFamily {
     FontFamily::Name(Arc::from(FAMILY_NAME_ITALIC))
 }
 
+/// `font` in italics when `is_italic` (`tr::italic` around a whole line).
+#[must_use]
+pub fn italic_if(font: egui::FontId, is_italic: bool) -> egui::FontId {
+    if is_italic {
+        egui::FontId::new(font.size, family_italic())
+    } else {
+        font
+    }
+}
+
 /// Semibold/bold italic proportional font family (`OpenSans-SemiBoldItalic`).
 #[must_use]
 pub fn family_semibold_italic() -> FontFamily {

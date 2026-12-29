@@ -666,6 +666,7 @@ fn album_request(sub: &AttachFilesSubmission, group: &PreparedGroup) -> SendMess
                     stripped_thumb: video.stripped_thumb,
                     fallback_rgb,
                     video_duration_secs: Some(video.duration_secs),
+                    is_gif: false,
                     label: file.path.clone(),
                 }
             } else {
@@ -678,6 +679,7 @@ fn album_request(sub: &AttachFilesSubmission, group: &PreparedGroup) -> SendMess
                     stripped_thumb,
                     fallback_rgb,
                     video_duration_secs: None,
+                    is_gif: false,
                     label: file.path.clone(),
                 }
             }

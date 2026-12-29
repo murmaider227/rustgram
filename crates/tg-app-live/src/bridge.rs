@@ -390,7 +390,9 @@ impl ViewVersions {
 /// (peer names and statuses appear in every chat that mentions the peer, folders in the list).
 fn change_event_chat(event: &ChangeEvent) -> Option<DataPeerId> {
     match event {
-        ChangeEvent::MessageUpdated { id, .. } => Some(id.peer),
+        ChangeEvent::MessageUpdated { id, .. }
+        | ChangeEvent::NewUnreadReactions { id, .. }
+        | ChangeEvent::NewPollVotes { id, .. } => Some(id.peer),
         ChangeEvent::HistoryUpdated { peer_id, .. }
         | ChangeEvent::TopicUpdated { peer_id, .. }
         | ChangeEvent::ChatAdminChanged { peer_id, .. }
@@ -433,6 +435,8 @@ pub struct LiveBridgeState {
     /// Set when the change stream lagged or tracked too many unopened peers; forces next open
     /// history drain to emit `ReloadRequired`.
     pub history_deltas_lagged: AtomicBool,
+    /// Messages that were deleted since the player looked ([`Self::take_deleted`]).
+    deleted: Mutex<Vec<(tg_app_core::stand_in::types::PeerId, MsgId)>>,
     /// Current connection indicator state.
     pub connection_status: Mutex<ConnectionStatus>,
     /// Set once a live MTProto transport reports its own state into
@@ -448,6 +452,8 @@ pub struct LiveBridgeState {
     /// Peers whose own notification settings a notification waits for; see
     /// [`crate::notify_sync`].
     pub(crate) notify_peer_requests: Mutex<crate::notify_sync::PeerSettingsRequests>,
+    /// Reactions and votes that may be told ([`crate::reaction_notices`]).
+    pub(crate) reaction_notices: Mutex<Vec<crate::reaction_notices::Notice>>,
     /// Files of uploaded notification sounds.
     pub(crate) notify_sounds: Mutex<crate::notify_sounds::NotifySounds>,
     /// Topics that are not loaded and whose own settings a new notification needs.
@@ -484,12 +490,14 @@ impl LiveBridgeState {
             story_updates: Mutex::new(VecDeque::new()),
             history_deltas: Mutex::new(HashMap::new()),
             history_deltas_lagged: AtomicBool::new(false),
+            deleted: Mutex::default(),
             connection_status: Mutex::new(ConnectionStatus::Connecting),
             connection_from_transport: AtomicBool::new(false),
             last_error: Mutex::new(None),
             generation: AtomicU64::new(0),
             notify_settings_generation: AtomicU64::new(0),
             notify_peer_requests: Mutex::default(),
+            reaction_notices: Mutex::default(),
             notify_sounds: Mutex::default(),
             notify_topic_requests: Mutex::default(),
             versions: ViewVersions::default(),
@@ -568,6 +576,12 @@ impl LiveBridgeState {
                 delta.edited.push(msg_id);
             }
         });
+    }
+
+    /// The messages the server has or had that were deleted since the last call, in any chat.
+    pub fn take_deleted(&self) -> Vec<(tg_app_core::stand_in::types::PeerId, MsgId)> {
+        let deleted = self.deleted.lock();
+        deleted.map_or_else(|_| Vec::new(), |mut ids| std::mem::take(&mut *ids))
     }
 
     /// Records a deleted/destroyed message for `peer_id`.
@@ -1155,6 +1169,18 @@ async fn handle_change_event(
             }
         }
         ChangeEvent::NotifyDefaultsChanged => state.bump_notify_settings(),
+        ChangeEvent::NewUnreadReactions { id, from } => {
+            crate::reaction_notices::arrived(
+                state,
+                crate::reaction_notices::Notice::reactions(id, from),
+            );
+        }
+        ChangeEvent::NewPollVotes { id, from } => {
+            crate::reaction_notices::arrived(
+                state,
+                crate::reaction_notices::Notice::votes(id, from),
+            );
+        }
         ChangeEvent::MessageUpdated { id, flags } => {
             if flags.intersects(MessageUpdateFlags::NEW_ADDED | MessageUpdateFlags::EDITED)
                 && !flags.contains(MessageUpdateFlags::DESTROYED)
@@ -1163,6 +1189,13 @@ async fn handle_change_event(
             }
             if flags.contains(MessageUpdateFlags::DESTROYED) {
                 state.record_message_deleted(id.peer, id.msg);
+                // One that was being sent has another number now, and is there.
+                let message = from_data_msg(id.msg);
+                if message.is_regular()
+                    && let Ok(mut deleted) = state.deleted.lock()
+                {
+                    deleted.push((from_data_peer(id.peer), message));
+                }
                 state.push_notify_event(IncomingNotifyEvent::MessageDeleted {
                     session_id,
                     peer_id: from_data_peer(id.peer),

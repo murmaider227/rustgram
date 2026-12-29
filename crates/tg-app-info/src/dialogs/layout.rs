@@ -1452,7 +1452,7 @@ pub fn paint_message_search_row(
         }
     }
     let job = snippet.layout_job(
-        &preview_font,
+        &tg_ui::fonts::italic_if(preview_font.clone(), msg.text_italic),
         sub_fg,
         service_fg,
         (clip_rect.right() - x).max(1.0),

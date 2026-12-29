@@ -48,8 +48,72 @@ struct ItemJob {
     upload_id: u64,
     random_id: i64,
     cancel: CancelToken,
-    caption: (String, Vec<tl_enums::MessageEntity>),
 }
+
+/// The files of an album until it goes to the server (`SendingAlbum`).
+pub(super) struct SendingAlbum {
+    items: Mutex<Option<Vec<SendingItem>>>,
+}
+
+struct SendingItem {
+    local_id: DataMsgId,
+    cancel: CancelToken,
+    caption: TextWithEntities,
+}
+
+impl SendingAlbum {
+    /// `SendingAlbum::removeItem`: takes the file `local_id` out. Its caption goes to the next
+    /// file when it was the first one, which is returned with its new caption. An error when the
+    /// album is on its way to the server already.
+    fn remove_item(
+        &self,
+        local_id: DataMsgId,
+    ) -> Result<Option<(DataMsgId, TextWithEntities)>, AlbumSent> {
+        let mut items = self
+            .items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let items = items.as_mut().ok_or(AlbumSent)?;
+        let mut left = items.iter_mut().filter(|item| !item.cancel.is_cancelled());
+        let Some(first) = left.next() else {
+            return Ok(None);
+        };
+        if first.local_id != local_id {
+            if let Some(item) = left.find(|item| item.local_id == local_id) {
+                item.cancel.cancel();
+            }
+            return Ok(None);
+        }
+        first.cancel.cancel();
+        let caption = std::mem::take(&mut first.caption);
+        let Some(next) = left.next().filter(|_| !caption.text.is_empty()) else {
+            return Ok(None);
+        };
+        if !next.caption.text.is_empty() {
+            next.caption.append_char('\n');
+        }
+        next.caption.append(caption);
+        Ok(Some((next.local_id, next.caption.clone())))
+    }
+
+    /// The caption of each file that is left, `None` for a cancelled one. From here on nothing
+    /// can be taken out (`album->sent`).
+    fn close(&self) -> Vec<Option<TextWithEntities>> {
+        let items = self
+            .items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        items
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| (!item.cancel.is_cancelled()).then_some(item.caption))
+            .collect()
+    }
+}
+
+/// The album went to the server.
+struct AlbumSent;
 
 /// The parts of `messages.sendMultiMedia` / `messages.sendMedia` shared by every file.
 struct AlbumRequest {
@@ -67,10 +131,8 @@ struct AlbumRequest {
 
 /// What became of the album once its place in the queue came.
 struct AlbumRun {
-    /// Per file: its media went to the server.
-    sent: Vec<bool>,
-    /// Per file: it was cancelled before the album was sent.
-    cancelled: Vec<bool>,
+    /// Per file: its caption, `None` when it was cancelled before the album was sent.
+    captions: Vec<Option<TextWithEntities>>,
     /// The server's answer (`None` when every file was cancelled), or the error.
     result: Result<Option<tl_enums::Updates>, String>,
 }
@@ -83,7 +145,86 @@ struct LocalItem {
     shown: HistoryMedia,
 }
 
+/// Takes the file `upload_id` out of what is being sent: its message goes at once, whatever the
+/// other files do (`Session::cancelLocalItem`). `false` when it is not being uploaded any more.
+pub(super) fn cancel_upload(live: &LiveSession, upload_id: u64) -> bool {
+    let state = upload_state_for(live);
+    let (peer_id, local_id, next) = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.active_uploads.get_mut(&upload_id) else {
+            return false;
+        };
+        if entry.status.failed || entry.status.cancelled {
+            // Only its row in the uploads bar is left.
+            entry.status.cancelled = true;
+            live.bridge_state().notify_ui();
+            return true;
+        }
+        let local_id = entry.status.msg_id.map(to_data_msg);
+        let next = match (&entry.album, local_id) {
+            (Some(album), Some(local_id)) => match album.remove_item(local_id) {
+                Ok(next) => next,
+                Err(AlbumSent) => return false,
+            },
+            _ => None,
+        };
+        entry.cancel.cancel();
+        entry.status.cancelled = true;
+        (entry.status.peer_id, local_id, next)
+    };
+    if let Some(local_id) = local_id {
+        live.take_out_cancelled(peer_id, local_id, next);
+    }
+    live.bridge_state().mark_views_changed();
+    live.bridge_state().notify_ui();
+    true
+}
+
 impl LiveSession {
+    /// The message `local_id` of a cancelled file goes; `next` has the caption of the album now.
+    fn take_out_cancelled(
+        &self,
+        peer_id: PeerId,
+        local_id: DataMsgId,
+        next: Option<(DataMsgId, TextWithEntities)>,
+    ) {
+        let in_section = next.as_ref().map(|(id, text)| (from_data_msg(*id), text));
+        if self
+            .section_sends
+            .cancel_message(from_data_msg(local_id), in_section)
+        {
+            return;
+        }
+        let peer = to_data_peer(peer_id);
+        let next = next.map(|(id, text)| (id, ui_text_to_data_text(&text)));
+        self.write_session(move |s| {
+            s.delete_messages(peer, &[local_id]);
+            if let Some((id, text)) = next
+                && let Some(mut first) = s.message(DataFullMsgId::new(peer, id)).cloned()
+            {
+                if let tg_data::MessageContent::Regular { text: shown, .. } = &mut first.content {
+                    *shown = text;
+                }
+                s.edit_message(first);
+            }
+        });
+        self.sends
+            .take_local_media(DataFullMsgId::new(peer, local_id));
+        self.sends.push_resolution(SendResolution {
+            peer,
+            local_ids: vec![local_id],
+            article: false,
+            reported: false,
+            outcome: Err("upload cancelled".to_owned()),
+            sent_ids: vec![None],
+            effect_id: None,
+            fallback: Vec::new(),
+            cancelled: true,
+        });
+    }
+
     /// Sends an album the way tdesktop does: a pending bubble for every file at once (the
     /// first one is returned, the others come with the next history drain), the uploads and
     /// one `messages.sendMultiMedia` in the background, in order with the other media sends.
@@ -129,13 +270,17 @@ impl LiveSession {
                 None => TextWithEntities::default(),
             })
             .collect();
-        let tl_captions: Vec<(String, Vec<tl_enums::MessageEntity>)> =
-            read_session_sync(self, |s| {
-                captions
-                    .iter()
-                    .map(|c| (c.text.clone(), ui_text_to_tl_entities(c, s)))
-                    .collect()
-            });
+        let local_ids: Vec<DataMsgId> = items.iter().map(|_| self.sends.next_local_id()).collect();
+        let cancels: Vec<CancelToken> = items.iter().map(|_| CancelToken::new()).collect();
+        let sending = std::iter::zip(&local_ids, &cancels).zip(&captions);
+        let sending = sending.map(|((&local_id, cancel), caption)| SendingItem {
+            local_id,
+            cancel: cancel.clone(),
+            caption: caption.clone(),
+        });
+        let album = Arc::new(SendingAlbum {
+            items: Mutex::new(Some(sending.collect())),
+        });
 
         // Every file gets its own row in the uploads bar and its own cancel.
         let state = upload_state_for(self);
@@ -145,11 +290,10 @@ impl LiveSession {
             let mut guard = state
                 .lock()
                 .map_err(|_| "upload state lock poisoned".to_owned())?;
-            for (item, caption) in items.into_iter().zip(tl_captions) {
+            for ((item, &local_id), cancel) in items.into_iter().zip(&local_ids).zip(cancels) {
                 let upload_id = guard.next_upload_id;
                 guard.next_upload_id = guard.next_upload_id.wrapping_add(1);
                 let random_id = guard.next_random_id();
-                let cancel = CancelToken::new();
                 let total_bytes = item.media.total_upload_bytes();
                 if total_bytes > 0 {
                     guard.active_uploads.insert(
@@ -163,9 +307,10 @@ impl LiveSession {
                                 total_bytes,
                                 failed: false,
                                 cancelled: false,
-                                msg_id: None,
+                                msg_id: Some(from_data_msg(local_id)),
                             },
                             cancel: cancel.clone(),
+                            album: Some(Arc::clone(&album)),
                         },
                     );
                 }
@@ -175,7 +320,6 @@ impl LiveSession {
                     upload_id,
                     random_id,
                     cancel,
-                    caption,
                 });
             }
         }
@@ -183,18 +327,16 @@ impl LiveSession {
         let data_peer = to_data_peer(peer_id);
         let locals: Vec<LocalItem> = jobs
             .iter()
+            .zip(local_ids)
             .zip(captions)
             .zip(shown)
-            .map(|((job, caption), shown)| LocalItem {
-                local_id: self.sends.next_local_id(),
+            .map(|(((job, local_id), caption), shown)| LocalItem {
+                local_id,
                 random_id: job.random_id,
                 caption,
                 shown,
             })
             .collect();
-        for (job, local) in jobs.iter().zip(&locals) {
-            show_upload_in(&state, job.upload_id, local.local_id);
-        }
         let request = AlbumRequest {
             input_peer,
             reply_to,
@@ -210,7 +352,14 @@ impl LiveSession {
                 .map(crate::layer233_extras::suggest_options_to_tl),
         };
         if let Some(place) = section {
-            return self.queue_section_files(target, place, &options, locals, jobs, request);
+            return self.queue_section_files(
+                target,
+                place,
+                &options,
+                locals,
+                (jobs, album),
+                request,
+            );
         }
         let returned = match self.store_album_locals(data_peer, &locals, &options) {
             Some(pending) => pending,
@@ -224,7 +373,7 @@ impl LiveSession {
         self.bridge_state().notify_ui();
 
         let live = self.clone();
-        let rpc = self.runtime().rpc().clone();
+        let runtime = Arc::clone(self.runtime());
         let cfg = effective_upload_config(self);
         let bridge = Arc::clone(self.bridge_state());
         let effect_id = options.effect_id;
@@ -242,7 +391,9 @@ impl LiveSession {
         let mut in_flight = self.sends.begin_media_send();
         self.runtime().tokio_handle().spawn(async move {
             in_flight.previous().await;
-            let run = upload_and_send_album(&rpc, request, jobs, cfg, &progress_state, &bridge);
+            let files = (jobs, album.as_ref());
+            let run =
+                upload_and_send_album(&runtime, request, files, cfg, &progress_state, &bridge);
             let run = run.await;
             let done = tokio::task::spawn_blocking(move || finish(run));
             if done.await.is_err() {
@@ -261,7 +412,7 @@ impl LiveSession {
         place: SendPlace,
         options: &SendMediaOptions,
         locals: Vec<LocalItem>,
-        jobs: Vec<ItemJob>,
+        (jobs, album): (Vec<ItemJob>, Arc<SendingAlbum>),
         request: AlbumRequest,
     ) -> Result<HistoryMessage, String> {
         let random_ids: Vec<i64> = locals.iter().map(|local| local.random_id).collect();
@@ -285,7 +436,6 @@ impl LiveSession {
             })
             .collect();
         let runtime = Arc::clone(self.runtime());
-        let rpc = runtime.rpc().clone();
         let cfg = effective_upload_config(self);
         let state = upload_state_for(self);
         let bridge = Arc::clone(self.bridge_state());
@@ -295,7 +445,8 @@ impl LiveSession {
         let answer = async move {
             in_flight.previous().await;
             let upload_ids: Vec<u64> = jobs.iter().map(|job| job.upload_id).collect();
-            let run = upload_and_send_album(&rpc, request, jobs, cfg, &state, &bridge).await;
+            let files = (jobs, album.as_ref());
+            let run = upload_and_send_album(&runtime, request, files, cfg, &state, &bridge).await;
             finish_uploads(&state, &upload_ids, &run);
             drop(in_flight);
             // Without an answer every file was cancelled: the pending messages just go.
@@ -447,63 +598,36 @@ impl LiveSession {
         silent: bool,
         effect_id: Option<u64>,
     ) {
-        let cancelled: Vec<&LocalItem> = locals
-            .iter()
-            .zip(&run.cancelled)
-            .filter_map(|(l, &c)| c.then_some(l))
+        // Those of cancelled files went when they were cancelled ([`cancel_upload`]).
+        let gone: Vec<i64> = std::iter::zip(locals, &run.captions)
+            .filter_map(|(l, caption)| caption.is_none().then_some(l.random_id))
             .collect();
-        let others: Vec<&LocalItem> = locals
-            .iter()
-            .zip(&run.cancelled)
-            .filter_map(|(l, &c)| (!c).then_some(l))
-            .collect();
-
-        if !cancelled.is_empty() {
-            // tdesktop destroys the item of a cancelled upload.
-            let gone: Vec<(DataMsgId, i64)> = cancelled
-                .iter()
-                .map(|l| (l.local_id, l.random_id))
-                .collect();
+        if !gone.is_empty() {
             self.write_session(move |s| {
-                for (local_id, random_id) in gone {
+                for random_id in gone {
                     s.unregister_random_id(random_id);
-                    s.delete_messages(peer, &[local_id]);
                 }
             });
-            for local in &cancelled {
-                self.sends
-                    .take_local_media(DataFullMsgId::new(peer, local.local_id));
-            }
-            self.sends.push_resolution(SendResolution {
-                peer,
-                local_ids: cancelled.iter().map(|l| l.local_id).collect(),
-                article: false,
-                reported: false,
-                outcome: Err("upload cancelled".to_owned()),
-                sent_ids: vec![None; cancelled.len()],
-                effect_id: None,
-                fallback: Vec::new(),
-                cancelled: true,
-            });
         }
+        let others: Vec<(&LocalItem, &TextWithEntities)> = std::iter::zip(locals, &run.captions)
+            .filter_map(|(l, caption)| Some((l, caption.as_ref()?)))
+            .collect();
         if others.is_empty() {
             return;
         }
 
         match &run.result {
             Ok(Some(updates)) => {
-                let sent: Vec<&LocalItem> = locals
-                    .iter()
-                    .zip(&run.sent)
-                    .filter_map(|(l, &s)| s.then_some(l))
-                    .collect();
+                let sent = &others;
                 self.apply_updates_to_session(updates);
-                let random_ids: Vec<i64> = sent.iter().map(|l| l.random_id).collect();
+                let random_ids: Vec<i64> = sent.iter().map(|(l, _)| l.random_id).collect();
                 let sent_ids = server_ids_by_random_id(updates, &random_ids);
                 // A server message that did not replace its local one through
                 // `updateMessageID` still replaces it on screen.
-                let gone: Vec<(DataMsgId, i64)> =
-                    sent.iter().map(|l| (l.local_id, l.random_id)).collect();
+                let gone: Vec<(DataMsgId, i64)> = sent
+                    .iter()
+                    .map(|(l, _)| (l.local_id, l.random_id))
+                    .collect();
                 self.write_session(move |s| {
                     for (local_id, random_id) in gone {
                         s.unregister_random_id(random_id);
@@ -513,14 +637,14 @@ impl LiveSession {
                 let fallback = sent
                     .iter()
                     .zip(&sent_ids)
-                    .map(|(l, id)| {
+                    .map(|((l, caption), id)| {
                         self.sends
                             .take_local_media(DataFullMsgId::new(peer, l.local_id));
                         Some(fallback_sent_history_message(
                             self,
                             peer_id,
                             id.unwrap_or(DataMsgId(0)),
-                            &l.caption,
+                            caption,
                             Some(l.shown.clone()),
                             silent,
                             None,
@@ -529,7 +653,7 @@ impl LiveSession {
                     .collect();
                 self.sends.push_resolution(SendResolution {
                     peer,
-                    local_ids: sent.iter().map(|l| l.local_id).collect(),
+                    local_ids: sent.iter().map(|(l, _)| l.local_id).collect(),
                     outcome: Ok(SendMessageOutcome {
                         messages: Vec::new(),
                         updates: vec![updates.clone()],
@@ -545,8 +669,10 @@ impl LiveSession {
             // Every file was cancelled meanwhile (handled above).
             Ok(None) => {}
             Err(err) => {
-                let failed: Vec<(DataMsgId, i64)> =
-                    others.iter().map(|l| (l.local_id, l.random_id)).collect();
+                let failed: Vec<(DataMsgId, i64)> = others
+                    .iter()
+                    .map(|(l, _)| (l.local_id, l.random_id))
+                    .collect();
                 self.write_session(move |s| {
                     for (local_id, random_id) in failed {
                         s.unregister_random_id(random_id);
@@ -558,7 +684,7 @@ impl LiveSession {
                 });
                 self.sends.push_resolution(SendResolution {
                     peer,
-                    local_ids: others.iter().map(|l| l.local_id).collect(),
+                    local_ids: others.iter().map(|(l, _)| l.local_id).collect(),
                     outcome: Err(err.clone()),
                     sent_ids: vec![None; others.len()],
                     effect_id,
@@ -598,9 +724,9 @@ async fn take_answer(
 
 /// Takes the files of an album out of the uploads bar, the ones that did not go stay there.
 fn finish_uploads(state: &Mutex<UploadLiveState>, upload_ids: &[u64], run: &AlbumRun) {
-    for (upload_id, &cancelled) in upload_ids.iter().zip(&run.cancelled) {
+    for (upload_id, caption) in upload_ids.iter().zip(&run.captions) {
         let error = match &run.result {
-            _ if cancelled => Some("upload cancelled"),
+            _ if caption.is_none() => Some("upload cancelled"),
             Err(err) => Some(err.as_str()),
             Ok(_) => None,
         };
@@ -611,9 +737,9 @@ fn finish_uploads(state: &Mutex<UploadLiveState>, upload_ids: &[u64], run: &Albu
 /// Uploads the files in order (`upload.saveFilePart` + `messages.uploadMedia`), then sends what
 /// is left of the album (`sendAlbumIfReady`).
 async fn upload_and_send_album<C: RpcClient + Clone + 'static>(
-    rpc: &C,
+    runtime: &tg_session::SessionRuntime<C>,
     request: AlbumRequest,
-    jobs: Vec<ItemJob>,
+    (jobs, album): (Vec<ItemJob>, &SendingAlbum),
     cfg: LiveUploadConfig,
     state: &Arc<Mutex<UploadLiveState>>,
     bridge: &Arc<LiveBridgeState>,
@@ -621,7 +747,7 @@ async fn upload_and_send_album<C: RpcClient + Clone + 'static>(
 where
     C::Error: std::fmt::Display,
 {
-    let tokens: Vec<CancelToken> = jobs.iter().map(|j| j.cancel.clone()).collect();
+    let rpc = runtime.rpc();
     let mut ready: Vec<Option<tl_types::InputSingleMedia>> = Vec::with_capacity(jobs.len());
     let mut failure = None;
     for job in jobs {
@@ -640,25 +766,25 @@ where
         }
     }
     // A file cancelled after its upload, before the album went, leaves it too.
-    for (slot, token) in ready.iter_mut().zip(&tokens) {
-        if token.is_cancelled() {
-            *slot = None;
-        }
-    }
-    let cancelled: Vec<bool> = ready
-        .iter()
-        .zip(&tokens)
-        .map(|(slot, token)| slot.is_none() && token.is_cancelled())
-        .collect();
+    let captions = album.close();
     if let Some(err) = failure {
         return AlbumRun {
-            sent: vec![false; ready.len()],
-            cancelled,
+            captions,
             result: Err(err),
         };
     }
-    let sent: Vec<bool> = ready.iter().map(Option::is_some).collect();
-    let mut medias: Vec<tl_types::InputSingleMedia> = ready.into_iter().flatten().collect();
+    let mut medias: Vec<tl_types::InputSingleMedia> = {
+        let session = runtime.session().read().await;
+        std::iter::zip(ready, &captions)
+            .filter_map(|(media, caption)| {
+                let (mut media, caption) = (media?, caption.as_ref()?);
+                let entities = ui_text_to_tl_entities(caption, &session);
+                media.message = caption.text.clone();
+                media.entities = (!entities.is_empty()).then_some(entities);
+                Some(media)
+            })
+            .collect()
+    };
     // Once sent, the album can no longer be cancelled (`album->sent`).
     let no_cancel = CancelToken::new();
     let result = match medias.len() {
@@ -719,11 +845,7 @@ where
                 .map(Some)
         }
     };
-    AlbumRun {
-        sent,
-        cancelled,
-        result,
-    }
+    AlbumRun { captions, result }
 }
 
 /// Uploads one file and turns it into reusable album media (`uploadAlbumMedia`).
@@ -743,7 +865,6 @@ where
         upload_id,
         random_id,
         cancel,
-        caption: (message, entities),
     } = job;
     let spoiler = media.is_spoiler();
     let prepared = upload_outgoing_media_async(rpc, input_peer, media, cfg, &cancel, |step| {
@@ -761,8 +882,8 @@ where
     Ok(tl_types::InputSingleMedia {
         media: uploaded_message_media_to_input_media(uploaded, spoiler)?,
         random_id,
-        message,
-        entities: (!entities.is_empty()).then_some(entities),
+        message: String::new(),
+        entities: None,
     })
 }
 

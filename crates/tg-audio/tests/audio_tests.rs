@@ -1319,3 +1319,34 @@ fn a_file_that_does_not_open_ends_the_list_once_and_the_song_goes_on() {
     assert!(player.play_item(voices[1], None).is_err());
     assert!(song(&player).show_pause_icon());
 }
+
+/// `Instance::stopAndClear`: a deleted voice message brings back no song, and nothing plays it again.
+#[test]
+fn a_deleted_message_is_forgotten_by_the_player() {
+    let (mut one, _, song, _) = player_with(1);
+    let (mut two, _, _, voice) = player_with(11);
+    one.play_item(song, None).unwrap();
+    two.play_item(voice, None).unwrap();
+    assert!(!two.forget_deleted(|id| *id == song), "it plays elsewhere");
+    assert!(two.forget_deleted(|id| *id == voice));
+    let state = |player: &PlayerInstance, kind| player.get_state(kind).state;
+    assert!(state(&two, AudioType::Voice).is_stopped());
+    assert!(state(&one, AudioType::Song).is_paused_or_pausing());
+    let _ = two.play(AudioType::Voice);
+    assert!(!two.current(AudioType::Voice).is_valid());
+    assert!(state(&two, AudioType::Voice).is_stopped());
+
+    // The next song of the list is gone, too.
+    let mut list = playlist_player();
+    let [first, second, third] = list.songs;
+    list.player.play_item(first, None).unwrap();
+    list.player.set_repeat_mode(RepeatMode::All);
+    assert!(
+        !list
+            .player
+            .forget_deleted(|id| *id == second || *id == third)
+    );
+    let _ = list.player.next(AudioType::Song);
+    let now = list.player.current(AudioType::Song);
+    assert!(now != second && now != third, "{now:?}");
+}

@@ -220,6 +220,7 @@ fn media_kinds() -> Vec<(&'static str, HistoryMedia)> {
         stripped_thumb: None,
         fallback_rgb: rgb,
         video_duration_secs: None,
+        is_gif: false,
         label: format!("tile {id}"),
     };
     let photo = message("", Some((600, 400))).media.expect("photo");

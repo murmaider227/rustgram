@@ -18,6 +18,15 @@ pub const fn send_target(kind: PeerKind) -> SendTarget {
     }
 }
 
+fn send_refused(error: &str, to: PeerId, backend: &dyn HistoryBackend) -> UserFacingError {
+    let info = backend.peer_info(to);
+    let kind = info
+        .as_ref()
+        .map_or(PeerKind::User, |info| info.summary.kind);
+    let name = info.map(|info| info.summary.title);
+    user_error::send_message_to(error, send_target(kind), name.as_deref())
+}
+
 impl HistoryWidget {
     /// Shows a failed request: a toast in the chat, or a box/screen queued for the window.
     pub(crate) fn show_user_error(&mut self, error: UserFacingError, now_secs: f64) {
@@ -29,8 +38,18 @@ impl HistoryWidget {
     }
 
     /// A message send failed (`ApiWrap::sendMessageFail`, `apiwrap.cpp:561-663`).
-    pub(crate) fn show_send_failure(&mut self, error: &str, kind: PeerKind, now_secs: f64) {
-        self.show_user_error(user_error::send_message(error, send_target(kind)), now_secs);
+    pub(crate) fn show_send_failure(
+        &mut self,
+        error: &str,
+        kind: PeerKind,
+        backend: &dyn HistoryBackend,
+        now_secs: f64,
+    ) {
+        let info = self.field_info(backend);
+        let name = info.filter(|info| info.summary.kind == kind);
+        let name = name.map(|info| info.summary.title);
+        let told = user_error::send_message_to(error, send_target(kind), name.as_deref());
+        self.show_user_error(told, now_secs);
     }
 
     /// A send to `peer_id` failed synchronously: the chat kind comes from `backend`.
@@ -41,10 +60,7 @@ impl HistoryWidget {
         backend: &dyn HistoryBackend,
         now_secs: f64,
     ) {
-        let kind = backend
-            .peer_info(peer_id)
-            .map_or(PeerKind::User, |info| info.summary.kind);
-        self.show_send_failure(error, kind, now_secs);
+        self.show_user_error(send_refused(error, peer_id, backend), now_secs);
     }
 
     /// Something typed or chosen in a place was refused at once. An error without a reason of the
@@ -57,12 +73,7 @@ impl HistoryWidget {
         now_secs: f64,
     ) {
         let told = match sent_to {
-            Some(peer_id) => {
-                let kind = backend
-                    .peer_info(peer_id)
-                    .map_or(PeerKind::User, |info| info.summary.kind);
-                user_error::send_message(error, send_target(kind))
-            }
+            Some(peer_id) => send_refused(error, peer_id, backend),
             None => user_error::edit_message(error),
         };
         if told == UserFacingError::Silent {

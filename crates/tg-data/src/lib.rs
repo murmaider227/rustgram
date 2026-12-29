@@ -71,7 +71,7 @@ pub use peer::{
     ChatUpdateVersionStatus, ChatWallPaper, ChatWallPaperFile, ColorCollectibleAccent,
     ContactStatus, EmojiStatus, GeoPoint, LoadedStatus, MegagroupInfo, Peer, PeerBarSettings,
     PeerBusinessBot, PeerCommon, PeerNotifySettings, ProfileTab, ReactionId, StarsRating,
-    StoriesState, UnavailableReason, User, UserFlags, Username, UsernamesInfo,
+    StoriesState, TranslationFlag, UnavailableReason, User, UserFlags, Username, UsernamesInfo,
 };
 pub use rights::{
     ChatAdminRights, ChatBannedRights, ChatRestrictions, ChatRestrictionsInfo,

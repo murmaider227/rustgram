@@ -30,6 +30,9 @@ pub(crate) enum OpenChatRequest {
     /// `users.getFullUser` for a person: the bar of a Business bot and the one about a stranger
     /// (`ApiWrap::requestFullPeer`).
     PersonInfo,
+    /// `messages.getFullChat` for a basic group: whether its translation was hidden
+    /// (`ApiWrap::requestFullPeer`).
+    GroupInfo,
     /// `messages.search` with `inputMessagesFilterPinned` (the pinned bar).
     Pinned,
     /// `channels.getParticipants(channelParticipantsAdmins)` for a supergroup: the admin and
@@ -70,6 +73,8 @@ impl Done {
 #[derive(Default)]
 pub(crate) struct OpenChatRequests {
     started: HashSet<DataPeerId>,
+    /// Those whose requests are in [`Self::in_flight`] or were.
+    is_asked: HashSet<DataPeerId>,
     in_flight: HashMap<(DataPeerId, OpenChatRequest), Arc<Done>>,
 }
 
@@ -100,6 +105,24 @@ pub(crate) fn started_in_background(
         }
         None => false,
     }
+}
+
+/// Whether [`start`] was called for `peer`, a person or a basic group, and none of its requests for
+/// the full info runs.
+pub(crate) fn has_failed(live: &LiveSession, peer: DataPeerId) -> bool {
+    let infos = [
+        OpenChatRequest::BotInfo,
+        OpenChatRequest::PersonInfo,
+        OpenChatRequest::GroupInfo,
+    ];
+    peer.to_channel().is_none()
+        && live.cache.lock().is_ok_and(|c| {
+            let is_running = |req| {
+                let done = c.open_chat.in_flight.get(&(peer, req));
+                done.is_some_and(|done| !done.is_finished())
+            };
+            c.open_chat.is_asked.contains(&peer) && !infos.into_iter().any(is_running)
+        })
 }
 
 /// Whether [`start`] sent `needed` for `peer` and the answer is not there.
@@ -133,6 +156,9 @@ pub(crate) fn start(live: &LiveSession, peer: DataPeerId) {
     if crate::profile_info_extras::person_info_needed(live, peer) {
         list.push(OpenChatRequest::PersonInfo);
     }
+    if crate::profile_info_extras::group_info_needed(live, peer) {
+        list.push(OpenChatRequest::GroupInfo);
+    }
     if !crate::search_and_info::pinned_loaded(live, peer) {
         list.push(OpenChatRequest::Pinned);
     }
@@ -149,6 +175,7 @@ pub(crate) fn start(live: &LiveSession, peer: DataPeerId) {
             c.open_chat.in_flight.insert((peer, req), Arc::clone(&done));
             out.push((req, done));
         }
+        c.open_chat.is_asked.insert(peer);
         out
     };
     for (req, done) in requests {
@@ -159,10 +186,12 @@ pub(crate) fn start(live: &LiveSession, peer: DataPeerId) {
             .spawn(move || {
                 match req {
                     OpenChatRequest::BotInfo => session.load_bot_full_info_now(peer),
-                    OpenChatRequest::PersonInfo => crate::profile_info_extras::load_full_peer(
-                        &session,
-                        crate::convert::from_data_peer(peer),
-                    ),
+                    OpenChatRequest::PersonInfo | OpenChatRequest::GroupInfo => {
+                        crate::profile_info_extras::load_full_peer(
+                            &session,
+                            crate::convert::from_data_peer(peer),
+                        );
+                    }
                     OpenChatRequest::Pinned => {
                         crate::search_and_info::load_pinned_now(&session, peer)
                     }

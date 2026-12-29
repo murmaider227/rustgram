@@ -213,19 +213,29 @@ impl NotificationSuppressionState {
         ) || (self.focus_assist_blocks() && skip_in_focus)
     }
 
-    /// Mirrors `SkipSoundForCustom()` + `doMaybePlaySound()` in `notifications_manager_win.cpp`.
-    pub fn should_skip_sound(&self, skip_in_focus: bool, screen_locked: bool) -> bool {
+    /// `SkipSoundForCustom()`, and `Manager::doMaybePlaySound` of the system's own notifications
+    /// (`is_native`), in `notifications_manager_win.cpp`.
+    pub fn should_skip_sound(
+        &self,
+        skip_in_focus: bool,
+        screen_locked: bool,
+        is_native: bool,
+    ) -> bool {
         matches!(
             self.user_state,
             UserNotificationState::NotPresent | UserNotificationState::PresentationMode
         ) || (self.focus_assist_blocks() && skip_in_focus)
-            || self.quiet_hours_registry
             || screen_locked
+            || (is_native && self.is_quiet_for_native())
     }
 
-    /// Mirrors `SkipFlashBounceForCustom()` + `doMaybeFlashBounce()`.
-    pub fn should_skip_flash_bounce(&self, skip_in_focus: bool) -> bool {
-        self.should_skip_toast(skip_in_focus) || self.quiet_hours_registry
+    /// `SkipFlashBounceForCustom()`, and `Manager::doMaybeFlashBounce` when `is_native`.
+    pub fn should_skip_flash_bounce(&self, skip_in_focus: bool, is_native: bool) -> bool {
+        self.should_skip_toast(skip_in_focus) || (is_native && self.is_quiet_for_native())
+    }
+
+    fn is_quiet_for_native(&self) -> bool {
+        self.quiet_hours_registry || self.focus_assist_blocks()
     }
 
     /// Mirrors `WaitForInputForCustom()`.
@@ -733,6 +743,19 @@ impl ToastManager {
             if let Ok(mut map) = self.active.lock() {
                 map.clear();
             }
+        }
+    }
+
+    /// Whether the notification server is told not to disturb (`Inhibited`, only on Linux; on
+    /// Windows [`query_notification_suppression`] says so).
+    pub fn is_inhibited(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.is_inhibited()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
@@ -1467,6 +1490,11 @@ mod tests {
         assert!(alarms.focus_assist_blocks());
         assert!(alarms.should_skip_toast(true));
         assert!(!alarms.should_skip_toast(false));
+        // The system's own notifications are quiet whatever the setting for the program's says.
+        assert!(alarms.should_skip_sound(false, false, true));
+        assert!(alarms.should_skip_flash_bounce(false, true));
+        assert!(!alarms.should_skip_sound(false, false, false));
+        assert!(!alarms.should_skip_flash_bounce(false, false));
 
         let allowed = NotificationSuppressionState {
             user_state: UserNotificationState::AcceptsNotifications,

@@ -26,8 +26,8 @@ use crate::calls::theme::{
     CALL_PANEL_ANIM_DURATION_MS, CALL_WINDOW_HEIGHT, CALL_WINDOW_MIN_HEIGHT, CALL_WINDOW_MIN_WIDTH,
     CALL_WINDOW_WIDTH, CallPalette, lerp_color, paint_avatar, paint_camera_icon,
     paint_chevron_down_icon, paint_close_icon, paint_fingerprint_emoji_glyph, paint_mic_icon,
-    paint_minimize_icon, paint_phone_icon, paint_pin_icon, paint_radial_backdrop,
-    paint_screen_share_icon, paint_signal_bars, paint_star, with_alpha,
+    paint_minimize_icon, paint_peer_avatar, paint_phone_icon, paint_pin_icon,
+    paint_radial_backdrop, paint_screen_share_icon, paint_signal_bars, paint_star, with_alpha,
 };
 
 /// Which corner device popup menu is open inside the 1:1 call window.
@@ -1167,12 +1167,11 @@ fn paint_incoming_video_backdrop(
         ring_r,
         Stroke::new(2.0, with_alpha(Color32::WHITE, 0.18)),
     );
-    paint_avatar(
+    paint_peer_avatar(
         painter,
         Pos2::new(rect.center().x, rect.center().y - 18.0),
         62.0,
-        call.peer.avatar_color,
-        &call.peer.initials,
+        &call.peer,
         40.0,
     );
     painter.text(
@@ -1239,6 +1238,27 @@ mod tests_photo {
         out.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == call.peer.initials)
         })
+    }
+
+    /// The lists, the bar over the chats and the group call paint people with it.
+    #[test]
+    fn everybody_in_calls_has_a_photo_when_it_is_loaded() {
+        let ctx = egui::Context::default();
+        let peer = MockCallsBackend::PEER_AUDIO_LAB;
+        let mut backend = MockCallsBackend::new();
+        backend.setup_demo_active_call(peer, 60, 100_000);
+        let person = backend.active_call().expect("a call").peer.clone();
+        let written = || {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_peer_avatar(ui.painter(), Pos2::new(40.0, 40.0), 19.0, &person, 13.0);
+            });
+            out.textures_delta.clear();
+            let is_text = |c: &egui::epaint::ClippedShape| matches!(c.shape, egui::Shape::Text(_));
+            out.shapes.iter().any(is_text)
+        };
+        assert!(written(), "the initials until then");
+        install_userpic_source(&ctx, Arc::new(OnePhoto(peer.0)));
+        assert!(!written());
     }
 
     #[test]

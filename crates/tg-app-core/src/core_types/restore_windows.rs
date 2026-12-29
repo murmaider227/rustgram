@@ -94,6 +94,9 @@ pub struct SavedWindowEntry {
     pub account_index: usize,
     /// Optional peer ID of the separate chat window.
     pub peer_id: Option<i64>,
+    /// The topic of that chat it shows, or 0.
+    #[serde(default)]
+    pub topic_root_id: i32,
     /// Saved window geometry.
     pub position: SavedWindowGeometry,
 }
@@ -224,6 +227,8 @@ pub struct RestoreShell {
     pub title: String,
     /// Optional peer ID associated with this shell.
     pub peer_id: Option<i64>,
+    /// The topic of that chat it shows, or 0.
+    pub topic_root_id: i32,
     /// Current lifecycle state.
     pub status: RestoreShellStatus,
     /// Clamped normal (non-maximized) body geometry `(x, y, w, h)`.
@@ -258,6 +263,7 @@ impl RestoreShell {
             id,
             title,
             peer_id,
+            topic_root_id: 0,
             status: RestoreShellStatus::Loading,
             normal_body,
             maximized: position.maximized != 0,
@@ -415,13 +421,14 @@ impl RestoreWindowsManager {
     /// Spawns [`RestoreShell`] placeholders for `entries`.
     pub fn spawn_shells(&mut self, entries: &[SavedWindowEntry], screen: ScreenBounds) {
         for entry in entries {
-            let shell = RestoreShell::new(
+            let mut shell = RestoreShell::new(
                 entry.id,
                 entry.title.clone(),
                 entry.peer_id,
                 entry.position.into(),
                 screen,
             );
+            shell.topic_root_id = entry.topic_root_id;
             self.shells.push(shell);
         }
     }
@@ -497,6 +504,7 @@ impl RestoreWindowsManager {
                 title: s.title.clone(),
                 account_index: 0,
                 peer_id: s.peer_id,
+                topic_root_id: s.topic_root_id,
                 position: s
                     .count_position_for_save(scale, screen_origin, moncrc)
                     .into(),

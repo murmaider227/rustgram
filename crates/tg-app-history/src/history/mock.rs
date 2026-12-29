@@ -702,6 +702,7 @@ impl MockHistoryStore {
                         stripped_thumb: Some(synthetic_stripped_thumb(0x52)),
                         fallback_rgb: ([0x4E, 0x9A, 0xD4], [0x2A, 0x62, 0x92]),
                         video_duration_secs: None,
+                        is_gif: false,
                         label: "album_01_header.jpg".to_owned(),
                     },
                     AlbumItem {
@@ -711,6 +712,7 @@ impl MockHistoryStore {
                         stripped_thumb: Some(synthetic_stripped_thumb(0x64)),
                         fallback_rgb: ([0x5C, 0xB8, 0x7A], [0x2F, 0x7A, 0x4E]),
                         video_duration_secs: None,
+                        is_gif: false,
                         label: "album_02_bubbles.jpg".to_owned(),
                     },
                     AlbumItem {
@@ -720,6 +722,7 @@ impl MockHistoryStore {
                         stripped_thumb: Some(synthetic_stripped_thumb(0x78)),
                         fallback_rgb: ([0xE5, 0x97, 0x54], [0xB3, 0x63, 0x2B]),
                         video_duration_secs: Some(14),
+                        is_gif: false,
                         label: "album_03_scroll.mp4".to_owned(),
                     },
                     AlbumItem {
@@ -729,6 +732,7 @@ impl MockHistoryStore {
                         stripped_thumb: Some(synthetic_stripped_thumb(0x8A)),
                         fallback_rgb: ([0x8B, 0x7A, 0xD8], [0x54, 0x45, 0x9E]),
                         video_duration_secs: None,
+                        is_gif: false,
                         label: "album_04_compose.jpg".to_owned(),
                     },
                 ])),
@@ -891,6 +895,7 @@ impl MockHistoryStore {
                     preview_thumb: None,
                     preview_colored_len: 0,
                     preview_spoilers: Vec::new(),
+                    preview_italic: false,
                     quote_text: None,
                 }),
                 forward: None,
@@ -1000,6 +1005,7 @@ impl MockHistoryStore {
                         preview_thumb: None,
                         preview_colored_len: 0,
                         preview_spoilers: Vec::new(),
+                        preview_italic: false,
                         quote_text: None,
                     }),
                     forward: None,
@@ -1502,6 +1508,10 @@ impl HistoryBackend for MockHistoryStore {
         Loadable::Ready(self.load_slice_around(peer_id, around_id, limit_before, limit_after))
     }
 
+    fn peer_translations_known(&self, _peer_id: PeerId) -> bool {
+        !self.ext.translations_unknown
+    }
+
     fn peer_info(&self, peer_id: PeerId) -> Option<HistoryPeerInfo> {
         self.peers.get(&peer_id).cloned()
     }
@@ -1624,6 +1634,7 @@ impl HistoryBackend for MockHistoryStore {
                     preview_thumb: None,
                     preview_colored_len: 0,
                     preview_spoilers: Vec::new(),
+                    preview_italic: false,
                     quote_text: None,
                 })
         });
@@ -1914,6 +1925,7 @@ impl HistoryBackend for MockHistoryStore {
                         sender_name: m.sender_name.clone(),
                         preview: m.preview_snippet(),
                         preview_spoilers: Vec::new(),
+                        preview_italic: false,
                     })
             })
             .collect()
@@ -2099,6 +2111,7 @@ impl HistoryBackend for MockHistoryStore {
                 preview_thumb: None,
                 preview_colored_len: 0,
                 preview_spoilers: Vec::new(),
+                preview_italic: false,
                 quote_text: request.reply_quote.as_ref().map(|q| q.text.clone()),
             }
         });
@@ -2551,6 +2564,7 @@ impl HistoryBackend for MockHistoryStore {
             )),
             is_public: false,
             mute_until: topic.muted.then_some(i32::MAX),
+            silent: false,
             last_message: topic_root_id,
         })
     }
@@ -2567,11 +2581,22 @@ impl HistoryBackend for MockHistoryStore {
         Ok(())
     }
 
+    fn set_topic_sound_enabled(
+        &mut self,
+        _peer_id: PeerId,
+        topic_root_id: MsgId,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.ext.topic_sounds.push((topic_root_id, enabled));
+        Ok(())
+    }
+
     fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
         let topics = self.ext.forum_topics.get_mut(&peer_id);
         topics
             .ok_or("Forum not found.")?
             .retain(|t| t.root_id != topic_root_id);
+        self.ext.deleted_topics.insert((peer_id, topic_root_id));
         Ok(())
     }
 
@@ -2667,6 +2692,14 @@ impl HistoryBackend for MockHistoryStore {
             .get(&peer_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn peer_unavailable_reason(&self, peer_id: PeerId) -> Option<String> {
+        self.ext.unavailable.get(&peer_id).cloned()
+    }
+
+    fn message_to_edit(&self, _peer_id: PeerId, msg_id: MsgId) -> Option<HistoryMessage> {
+        self.ext.originals.get(&msg_id).cloned()
     }
 
     fn place_peer(&self, place: tg_app_core::history::backend::SendPlace) -> Option<PeerId> {

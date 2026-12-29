@@ -280,6 +280,7 @@ pub fn paint_preview_line(
     }
 
     let avail = (r.right() - x).max(0.0) as i32;
+    let font = &tg_ui::fonts::italic_if(font.clone(), item.last_message_italic);
     let body = elide_text(painter, text, avail, font);
     let split = if colored >= text.len() {
         body.len()

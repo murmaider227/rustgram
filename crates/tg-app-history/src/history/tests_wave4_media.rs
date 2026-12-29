@@ -227,6 +227,7 @@ fn reply(thumb: ReplyThumb) -> ReplyHeader {
         preview_thumb: Some(thumb),
         preview_colored_len: 0,
         preview_spoilers: Vec::new(),
+        preview_italic: false,
         quote_text: None,
     }
 }
@@ -463,6 +464,7 @@ fn wave4_media_snapshots() {
                 stripped_thumb: Some(synthetic_stripped_thumb(seed)),
                 fallback_rgb: ([0x4E, 0x9A, 0xD4], [0x2A, 0x62, 0x92]),
                 video_duration_secs: video,
+                is_gif: false,
                 label: "album.jpg".to_owned(),
             })
             .collect(),
@@ -566,6 +568,7 @@ fn wave4_media_snapshots() {
             preview_thumb: thumb,
             preview_colored_len: text.find(',').map_or(text.len(), |i| i + 1),
             preview_spoilers: Vec::new(),
+            preview_italic: false,
             quote_text: None,
         };
         let stripped = |seed| Some(synthetic_stripped_thumb(seed));

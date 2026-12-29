@@ -27,6 +27,8 @@ const MAX_DRAFTS: usize = 50;
 /// `kMaxIndexSize`.
 const MAX_INDEX_SIZE: u64 = 16 * 1024 * 1024;
 
+const AUDIENCE_FILE: &str = "audience.json";
+
 /// The folder with the story drafts of one account.
 #[derive(Debug, Clone)]
 pub(super) struct DraftsFolder(PathBuf);
@@ -98,6 +100,30 @@ impl DraftsFolder {
         replace(&self.0.join("index.json"), index.as_bytes())
     }
 
+    /// The audience of the last story (`RestoreStoryPrivacy`).
+    pub(super) fn load_audience(&self) -> Option<StoryPrivacyInput> {
+        let bytes = match std::fs::read(self.0.join(AUDIENCE_FILE)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(_) => Vec::new(),
+        };
+        let value = serde_json::from_slice(&bytes).ok();
+        Some(
+            value
+                .as_ref()
+                .and_then(parse_audience)
+                .unwrap_or_else(for_nobody),
+        )
+    }
+
+    /// Keeps the audience of a story for the next one (`SaveStoryPrivacy`).
+    pub(super) fn write_audience(&self, audience: &StoryPrivacyInput) -> io::Result<()> {
+        std::fs::create_dir_all(&self.0)?;
+        let mut value = json!({});
+        serialize_audience(audience, &mut value);
+        replace(&self.0.join(AUDIENCE_FILE), value.to_string().as_bytes())
+    }
+
     /// Removes the files of a draft (`StoryDrafts::removeFiles`).
     pub(super) fn remove_files(&self, draft: &StoryDraft) {
         if let Some(media) = &draft.media {
@@ -160,28 +186,18 @@ impl DraftsFolder {
             }
             Some(media)
         };
-        let peers = |key: &str| -> Vec<PeerId> {
-            let peers = value[key].as_array().into_iter().flatten();
-            peers
-                .filter_map(|peer| peer.as_str()?.parse().ok())
-                .map(PeerId::from_raw)
-                .collect()
-        };
         Some(StoryDraft {
             id,
             peer_id: PeerId::from_raw(value["peer"].as_str()?.parse().ok()?),
             created_at: int("date"),
             media,
             caption: parse_caption(&value["caption"]),
-            privacy: StoryPrivacyInput {
-                privacy: match value["privacy"].as_str() {
-                    Some("contacts") => StoryPrivacy::Contacts,
-                    Some("close_friends") => StoryPrivacy::CloseFriends,
-                    Some("selected") => StoryPrivacy::SelectedContacts,
-                    _ => StoryPrivacy::Public,
-                },
-                allow_peers: peers("allow"),
-                disallow_peers: peers("disallow"),
+            // A draft of Telegram Desktop has no audience. One that cannot be read is for nobody, and
+            // not for everybody.
+            privacy: match parse_audience(value) {
+                Some(audience) => audience,
+                None if value["privacy"].is_null() => StoryPrivacyInput::default(),
+                None => for_nobody(),
             },
             period: int("period"),
             pinned: flag("pinned"),
@@ -245,9 +261,6 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn serialize(draft: &StoryDraft) -> Value {
-    let peers = |list: &[PeerId]| -> Vec<String> {
-        list.iter().map(|peer| peer.raw().to_string()).collect()
-    };
     let mut value = json!({
         "id": draft.id.to_string(),
         "date": draft.created_at,
@@ -255,18 +268,11 @@ fn serialize(draft: &StoryDraft) -> Value {
         "video": false,
         "caption": serialize_caption(&draft.caption),
         "period": draft.period,
-        "privacy": match draft.privacy.privacy {
-            StoryPrivacy::Public => "everyone",
-            StoryPrivacy::Contacts => "contacts",
-            StoryPrivacy::CloseFriends => "close_friends",
-            StoryPrivacy::SelectedContacts | StoryPrivacy::Other => "selected",
-        },
-        "allow": peers(&draft.privacy.allow_peers),
-        "disallow": peers(&draft.privacy.disallow_peers),
         "pinned": draft.pinned,
         "noforwards": draft.noforwards,
         "areas": serialize_areas(&draft.areas),
     });
+    serialize_audience(&draft.privacy, &mut value);
     if let Some(media) = &draft.media {
         value["media"] = json!(media_name(draft.id, media));
         value["name"] = json!(media.file_name());
@@ -286,6 +292,49 @@ fn serialize(draft: &StoryDraft) -> Value {
         value["sound"] = json!(has_audio);
     }
     value
+}
+
+fn serialize_audience(audience: &StoryPrivacyInput, value: &mut Value) {
+    let peers = |list: &[PeerId]| -> Vec<String> {
+        list.iter().map(|peer| peer.raw().to_string()).collect()
+    };
+    value["privacy"] = json!(match audience.privacy {
+        StoryPrivacy::Public => "everyone",
+        StoryPrivacy::Contacts => "contacts",
+        StoryPrivacy::CloseFriends => "close_friends",
+        StoryPrivacy::SelectedContacts | StoryPrivacy::Other => "selected",
+    });
+    value["allow"] = json!(peers(&audience.allow_peers));
+    value["disallow"] = json!(peers(&audience.disallow_peers));
+}
+
+/// Chosen people, and none of them yet: nobody sees it before they are chosen.
+fn for_nobody() -> StoryPrivacyInput {
+    StoryPrivacyInput {
+        privacy: StoryPrivacy::SelectedContacts,
+        ..StoryPrivacyInput::default()
+    }
+}
+
+/// `None` when it does not say who: nobody is left out of a list in silence.
+fn parse_audience(value: &Value) -> Option<StoryPrivacyInput> {
+    let peers = |key: &str| -> Option<Vec<PeerId>> {
+        let peers = value[key].as_array()?.iter();
+        peers
+            .map(|peer| Some(PeerId::from_raw(peer.as_str()?.parse().ok()?)))
+            .collect()
+    };
+    Some(StoryPrivacyInput {
+        privacy: match value["privacy"].as_str()? {
+            "everyone" => StoryPrivacy::Public,
+            "contacts" => StoryPrivacy::Contacts,
+            "close_friends" => StoryPrivacy::CloseFriends,
+            "selected" => StoryPrivacy::SelectedContacts,
+            _ => return None,
+        },
+        allow_peers: peers("allow")?,
+        disallow_peers: peers("disallow")?,
+    })
 }
 
 fn serialize_caption(caption: &TextWithEntities) -> Value {

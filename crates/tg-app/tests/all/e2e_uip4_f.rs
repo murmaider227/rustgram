@@ -241,6 +241,7 @@ fn parity_search(rows: &[DialogItem]) -> SearchResults {
             sender_name: sender.map(str::to_owned),
             text: text.to_owned(),
             text_spoilers: Vec::new(),
+            text_italic: false,
             time,
             send_state: TICKS[usize::from(peer.special != SpecialRowKind::SavedMessages)], // after-only
             archived: false,

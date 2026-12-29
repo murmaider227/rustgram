@@ -103,7 +103,7 @@ impl StagePlace {
     /// (`Instance::pauseSongForVoice`).
     pub(crate) fn pause_song(&self) {
         STAGE.with_borrow_mut(|stage| {
-            if let Some(seat) = stage.seats.iter().find(|seat| seat.pause_song()) {
+            if let Some(seat) = stage.seats.iter().find(|seat| seat.pause(AudioType::Song)) {
                 stage.waiting = Some(seat.id);
             }
         });
@@ -114,6 +114,11 @@ impl StagePlace {
         STAGE.with_borrow_mut(|stage| {
             stage.waiting.take_if(|id| *id == self.id);
         });
+    }
+
+    /// No song waits any more, whoever plays it.
+    pub(crate) fn forget_all_waiting(&self) {
+        STAGE.with_borrow_mut(|stage| stage.waiting = None);
     }
 
     /// The voice message ended: the song that waited goes on (`Instance::resumeSong…`).
@@ -139,6 +144,17 @@ impl Drop for StagePlace {
     }
 }
 
+/// A video with sound starts: whatever sounds, in whichever chat, window or account, is paused
+/// (`OverlayWidget::playbackPauseMusic`). Nothing goes on by itself afterwards.
+pub fn pause_music() {
+    STAGE.with_borrow_mut(|stage| {
+        for seat in &stage.seats {
+            seat.pause(AudioType::Voice);
+            seat.pause(AudioType::Song);
+        }
+    });
+}
+
 impl Seat {
     fn stop(&self, audio_type: AudioType) {
         if let Some(taken) = self.taken.of(audio_type) {
@@ -157,14 +173,14 @@ impl Seat {
         }
     }
 
-    fn pause_song(&self) -> bool {
+    fn pause(&self, audio_type: AudioType) -> bool {
         let Some(mixer) = self.mixer.upgrade() else {
             return false;
         };
         let Ok(mut mixer) = mixer.lock() else {
             return false;
         };
-        let state = mixer.current_state(AudioType::Song);
+        let state = mixer.current_state(audio_type);
         let sounds = state.id.is_valid()
             && !state.state.is_stopped()
             && !state.state.is_paused()

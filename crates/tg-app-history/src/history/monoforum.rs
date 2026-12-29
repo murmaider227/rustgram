@@ -15,6 +15,7 @@ use egui::{
 };
 
 use crate::history::backend::{HistoryBackend, Layer233ExtrasBackend, ServerList};
+use crate::history::bars::{button_widths, paint_button_label};
 use crate::history::place_list::{PlaceList, PlaceLook};
 use crate::history::sections_ui::{list_end, list_note};
 use crate::history::theme::HistoryColors;
@@ -104,23 +105,29 @@ pub fn paint_suggested_post_card(
         let btn_h = 24.0;
         let btn_gap = 6.0;
         let avail = (rect.width() - 20.0).max(150.0);
-        let btn_w = ((avail - btn_gap * 2.0) / 3.0).max(46.0);
-
-        let accept_rect = Rect::from_min_size(Pos2::new(left, y), Vec2::new(btn_w, btn_h));
-        let decline_rect = Rect::from_min_size(
-            Pos2::new(accept_rect.right() + btn_gap, y),
-            Vec2::new(btn_w, btn_h),
-        );
-        let edit_rect = Rect::from_min_size(
-            Pos2::new(decline_rect.right() + btn_gap, y),
-            Vec2::new(btn_w, btn_h),
-        );
-
         let accept_label = if is_admin {
             "Approve"
         } else {
             &tg_lang::tr::lng_suggest_action_accept()
         };
+        let decline_label = tg_lang::tr::lng_suggest_action_decline();
+        let edit_label = tg_lang::tr::lng_auction_change_button();
+        let font = FontId::proportional(11.5);
+        let labels = [accept_label, &decline_label, &edit_label];
+        let widths = button_widths(ui.painter(), &labels, &font, 46.0, btn_gap, avail);
+        // What is left over goes to all of them.
+        let more = (avail - btn_gap * 2.0 - widths.iter().sum::<f32>()).max(0.0) / 3.0;
+        let mut x = left;
+        let mut next = |width: f32| {
+            let size = Vec2::new(width + more, btn_h);
+            let button = Rect::from_min_size(Pos2::new(x, y), size);
+            x = button.right() + btn_gap;
+            button
+        };
+        let accept_rect = next(widths[0]);
+        let decline_rect = next(widths[1]);
+        let edit_rect = next(widths[2]);
+
         let accept_resp = ui.interact(
             accept_rect,
             Id::unique(("tg_suggest_accept", msg_id.0)),
@@ -133,11 +140,11 @@ pub fn paint_suggested_post_card(
         }
         ui.painter()
             .rect_filled(accept_rect, CornerRadius::same(6), colors.accent);
-        ui.painter().text(
-            accept_rect.center(),
-            Align2::CENTER_CENTER,
+        paint_button_label(
+            ui.painter(),
+            accept_rect,
             accept_label,
-            FontId::proportional(11.5),
+            font.clone(),
             Color32::WHITE,
         );
         if accept_resp.clicked() {
@@ -161,11 +168,11 @@ pub fn paint_suggested_post_card(
         }
         ui.painter()
             .rect_filled(decline_rect, CornerRadius::same(6), colors.reaction_in_bg);
-        ui.painter().text(
-            decline_rect.center(),
-            Align2::CENTER_CENTER,
-            tg_lang::tr::lng_suggest_action_decline(),
-            FontId::proportional(11.5),
+        paint_button_label(
+            ui.painter(),
+            decline_rect,
+            &decline_label,
+            font.clone(),
             colors.attention_fg,
         );
         if decline_resp.clicked() {
@@ -189,11 +196,11 @@ pub fn paint_suggested_post_card(
         }
         ui.painter()
             .rect_filled(edit_rect, CornerRadius::same(6), colors.reaction_in_bg);
-        ui.painter().text(
-            edit_rect.center(),
-            Align2::CENTER_CENTER,
-            tg_lang::tr::lng_auction_change_button(),
-            FontId::proportional(11.5),
+        paint_button_label(
+            ui.painter(),
+            edit_rect,
+            &edit_label,
+            font.clone(),
             colors.text_fg,
         );
         if edit_resp.clicked() {

@@ -27,6 +27,10 @@ pub const MENU_ID_FORWARD_SELECTED: &str = "forward_selected";
 pub const MENU_ID_DELETE_SELECTED: &str = "delete_selected";
 /// See [`MENU_ID_FORWARD_SELECTED`].
 pub const MENU_ID_CLEAR_SELECTION: &str = "clear_selection";
+/// Menu id of "Send selected now".
+pub(super) const MENU_ID_SEND_NOW_SELECTED: &str = "send_now_selected";
+/// Menu id of "Reschedule Selected".
+pub(super) const MENU_ID_RESCHEDULE_SELECTED: &str = "reschedule_selected";
 
 /// `kSelectedCopyReplyPreviewLimit` (`history_item_text.cpp`).
 const REPLY_PREVIEW_LIMIT: usize = 64;
@@ -297,6 +301,37 @@ pub(super) fn menu_of_selected(
     items.push(MenuItem::action(MENU_ID_CLEAR_SELECTION, label));
 }
 
+/// `kRescheduleLimit` (`history_view_context_menu.cpp`).
+pub(super) const RESCHEDULE_LIMIT: usize = 20;
+
+/// "Send selected now" and "Reschedule Selected" of scheduled messages (`AddSendNowSelectedAction`,
+/// `AddRescheduleAction`): `can_send` and the number of those that can get a new time are about
+/// all that are selected.
+pub(super) fn add_scheduled_selected(
+    items: &mut Vec<MenuItem>,
+    can_send: bool,
+    can_move: Option<usize>,
+) {
+    let at = items
+        .iter()
+        .position(|item| {
+            matches!(item, MenuItem::Action { id, .. } if id == MENU_ID_DELETE_SELECTED || id == MENU_ID_CLEAR_SELECTION)
+        })
+        .unwrap_or(items.len());
+    if can_send {
+        let label = tg_lang::tr::lng_context_send_now_selected();
+        items.insert(at, MenuItem::action(MENU_ID_SEND_NOW_SELECTED, label));
+    }
+    if let Some(count) = can_move {
+        let label = if count == 1 {
+            tg_lang::tr::lng_context_reschedule()
+        } else {
+            tg_lang::tr::lng_context_reschedule_selected()
+        };
+        items.push(MenuItem::action(MENU_ID_RESCHEDULE_SELECTED, label));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tg_text::{EntityInText, EntityType};
@@ -372,6 +407,7 @@ mod tests {
             preview_thumb: None,
             preview_colored_len: 0,
             preview_spoilers: Vec::new(),
+            preview_italic: false,
             quote_text: None,
         });
         let mut b = msg(2, "Noor Ilves", "news");

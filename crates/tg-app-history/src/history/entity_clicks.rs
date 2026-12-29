@@ -183,7 +183,11 @@ impl HistoryWidget {
         use crate::history::backend::HistoryMedia;
         let msg = match self.find_loaded_message(msg_id) {
             // A message of another chat can have the number of one here.
-            Some(msg) if holder == msg_id || !self.answers_another_chat(holder, peer_id) => {
+            // So can one of the chat and a scheduled one.
+            Some(msg)
+                if !self.list().is_scheduled()
+                    && (holder == msg_id || !self.answers_another_chat(holder, peer_id)) =>
+            {
                 msg.clone()
             }
             _ => {
@@ -277,7 +281,7 @@ impl HistoryWidget {
                 Some(HistoryAction::SendMessage { peer_id, text })
             }
             Err(error) => {
-                self.show_send_failure(&error, peer_info.summary.kind, now_secs);
+                self.show_send_failure(&error, peer_info.summary.kind, &*backend, now_secs);
                 None
             }
         }

@@ -298,8 +298,19 @@ fn told(site: &str, done: Result<(), String>, success: &str) -> HistorySectionAc
 pub struct ScheduledSectionWidget {
     /// The box that asks for a new time of a message.
     pub schedule_box: Option<ScheduleBoxState>,
+    /// The messages that get it, in their order.
+    moving: Vec<MsgId>,
+    /// Asks whether these messages are to be sent now.
+    pub(crate) send_now: Option<Vec<MsgId>>,
     /// The chat that box is for.
     box_of: Option<(PeerId, Option<MsgId>)>,
+}
+
+impl ScheduledSectionWidget {
+    /// Another list is shown: what was asked about the messages of this one is not done.
+    pub(super) fn close_boxes(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Moves all parts of an album to the new time (`Api::RescheduleMessage` for each id); one
@@ -317,17 +328,97 @@ fn reschedule_album(
     answer
 }
 
+/// Gives `ids` the new time, each album once and everything after the first a second later than
+/// the one before, so that they keep their order (`AddRescheduleAction`).
+fn reschedule_all(
+    backend: &mut dyn HistoryBackend,
+    peer_id: PeerId,
+    ids: &[MsgId],
+    list: &mut PlaceList,
+    mut target: ScheduleTarget,
+) -> Result<HistoryMessage, String> {
+    let mut ids: Vec<MsgId> = ids.to_vec();
+    ids.retain(|&id| list.inner().message(id).is_some());
+    ids.sort_by_key(|&id| list.inner().index_of(id));
+    list.inner_mut().clear_selection();
+    let mut answer = Err("Scheduled message not found.".to_owned());
+    let mut done = Vec::new();
+    for id in ids {
+        if done.contains(&id) {
+            continue;
+        }
+        let album = list.inner().with_album(id);
+        answer = Ok(reschedule_album(backend, peer_id, &album, target)?);
+        done.extend(album);
+        if let ScheduleTarget::Timestamp(at) = &mut target {
+            *at += 1;
+        }
+    }
+    answer
+}
+
 /// Height of the field at a width.
 pub type FieldHeight<'a> = &'a dyn Fn(f32) -> f32;
 
 impl ScheduledSectionWidget {
-    /// Asks for a new time for `message` (`HistoryView::ShowReschedule`).
+    /// "Send messages now?" (`Window::ShowSendNowMessagesBox`).
+    pub(crate) fn ask_to_send_now(&mut self, ids: Vec<MsgId>) {
+        self.send_now = (!ids.is_empty()).then_some(ids);
+    }
+
+    fn show_send_now(
+        &mut self,
+        ui: &mut Ui,
+        peer_id: PeerId,
+        list: &mut PlaceList,
+        backend: &mut dyn HistoryBackend,
+        colors: &HistoryColors,
+    ) -> Option<HistorySectionAction> {
+        let ids = self.send_now.as_mut()?;
+        // What went out meanwhile, or was deleted, is not sent once more.
+        ids.retain(|&id| list.inner().message(id).is_some());
+        let text = match ids.len() {
+            0 => {
+                self.send_now = None;
+                return None;
+            }
+            1 => tg_lang::tr::lng_scheduled_send_now(),
+            count => tg_lang::tr::lng_scheduled_send_now_many(count as i64),
+        };
+        let (send, cancel) = (tg_lang::tr::lng_send_button(), tg_lang::tr::lng_cancel());
+        let answer =
+            crate::history::compose_boxes::show_question(ui, &text, (&send, &cancel), colors)?;
+        let mut ids = self.send_now.take()?;
+        if !answer {
+            return None;
+        }
+        // They go out in the order of the list.
+        ids.sort_by_key(|&id| list.inner().index_of(id));
+        list.inner_mut().clear_selection();
+        list.inner_mut().look_again();
+        match backend.send_scheduled_album_now(peer_id, &ids) {
+            // Still being sent: the note comes with the server's answer.
+            Ok(message) if message.is_sending => None,
+            Ok(_) => Some(HistorySectionAction::Toast(
+                "Scheduled message sent immediately".to_owned(),
+            )),
+            Err(error) => Some(HistorySectionAction::Refused {
+                sent_to: Some(peer_id),
+                error,
+            }),
+        }
+    }
+
+    /// Asks for a new time for `ids`, the first of which is `message`
+    /// (`HistoryView::ShowReschedule`).
     pub(crate) fn reschedule(
         &mut self,
         message: &HistoryMessage,
+        ids: Vec<MsgId>,
         peer: &PeerSummary,
         backend: &dyn HistoryBackend,
     ) {
+        self.moving = ids;
         self.schedule_box = Some(ScheduleBoxState::for_reschedule(
             message.id,
             message.extra.scheduled_date.unwrap_or(message.date_unix),
@@ -354,6 +445,7 @@ impl ScheduledSectionWidget {
         if self.box_of != Some((peer_id, topic_root_id)) {
             self.box_of = Some((peer_id, topic_root_id));
             self.schedule_box = None;
+            self.send_now = None;
         }
         let peer_info = backend.peer_info(peer_id);
         let is_saved = peer_info
@@ -407,14 +499,9 @@ impl ScheduledSectionWidget {
         {
             match ev {
                 ScheduleBoxAction::Confirmed {
-                    mode: ScheduleBoxMode::Reschedule(msg_id),
+                    mode: ScheduleBoxMode::Reschedule(_),
                     target,
-                } => match reschedule_album(
-                    backend,
-                    peer_id,
-                    &list.inner().with_album(msg_id),
-                    target,
-                ) {
+                } => match reschedule_all(backend, peer_id, &self.moving, list, target) {
                     Ok(message) if message.is_sending => {}
                     Ok(_) => {
                         action = Some(HistorySectionAction::Toast(
@@ -432,6 +519,9 @@ impl ScheduledSectionWidget {
             }
             self.schedule_box = None;
             list.inner_mut().look_again();
+        }
+        if let Some(sent) = self.show_send_now(ui, peer_id, list, backend, colors) {
+            action = Some(sent);
         }
 
         action

@@ -137,3 +137,28 @@ fn rows_picture() {
         frame.save_png(&path).expect("write the picture");
     }
 }
+
+/// The font of the painted text `wanted`.
+fn font_of(rows: &[DialogItem], wanted: &str) -> egui::FontFamily {
+    let ctx = context();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| paint(ui, rows));
+    output.textures_delta.clear();
+    let found = output.shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Text(text) if text.galley.text() == wanted => {
+            Some(text.galley.job.sections[0].format.font_id.family.clone())
+        }
+        _ => None,
+    });
+    found.expect("the text is painted")
+}
+
+#[test]
+fn the_reason_of_a_restriction_is_in_italics() {
+    let reason = "Not available";
+    let mut rows = [row("Sara", reason)];
+    let plain = font_of(&rows, reason);
+    assert_ne!(plain, tg_ui::fonts::family_italic());
+    rows[0].last_message_italic = true;
+    assert_eq!(font_of(&rows, reason), tg_ui::fonts::family_italic());
+    assert_ne!(font_of(&rows, "Sara"), tg_ui::fonts::family_italic());
+}

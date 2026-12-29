@@ -761,6 +761,17 @@ impl WindowController {
         &mut self.media_overlay
     }
 
+    /// Picture-in-Picture closes: another video with sound is shown, or its message is gone.
+    pub fn close_pip(&mut self) {
+        self.pip_window = None;
+    }
+
+    /// The message whose video plays in Picture-in-Picture.
+    pub(super) fn pip_message(&self) -> Option<(PeerId, MsgId)> {
+        let item = self.pip_window.as_ref()?.item();
+        Some((PeerId(item.peer_id), MsgId(item.msg_id)))
+    }
+
     /// Returns the currently focused active chat peer, if on `RootScreen::Main` viewing history.
     #[must_use]
     pub fn active_focused_peer(&self) -> Option<PeerId> {
@@ -786,6 +797,27 @@ impl WindowController {
             }
             Some(_) => None,
         }
+    }
+
+    /// The chat, with its topic, whose new messages are seen at once: it is at its end and somebody
+    /// looks at it. Everything else tells of a new message.
+    #[must_use]
+    pub fn chat_read_now(&self) -> Option<(PeerId, MsgId)> {
+        let place = self
+            .active_focused_peer()
+            .zip(self.active_focused_topic())?;
+        let history = self.main_widget.history();
+        // The people of the direct messages of a channel are not told apart.
+        (!history.is_monoforum_open() && history.list().reads_new_messages()).then_some(place)
+    }
+
+    /// The same for the separate windows.
+    #[must_use]
+    pub fn chats_read_in_windows(&self) -> Vec<(PeerId, MsgId)> {
+        if self.root_screen != RootScreen::Main {
+            return Vec::new();
+        }
+        self.shell_extras.saved_windows.chats_read_now()
     }
 
     /// Drains any outbound [`WebViewHostRequest`]s queued during the last frame.
@@ -1779,6 +1811,14 @@ impl WindowController {
                         let target_peer = peer_id.unwrap_or(bot_id);
                         self.main_widget
                             .notify_external_message(target_peer, &*self.session_backend);
+                    }
+                    // The bot was to be added to a group (`addParticipants`).
+                    Err(err) if let Some(chat) = peer_id => {
+                        let chat = InfoBackend::peer_profile(&*self.session_backend, chat);
+                        let channel = tg_app_core::info::backend::InfoPeerKind::Channel;
+                        let to_channel = chat.is_some_and(|chat| chat.kind == channel);
+                        let told = tg_app_core::user_error::people_not_added(&err, to_channel);
+                        self.show_user_error(told);
                     }
                     Err(err) => {
                         self.layer_stack
@@ -2969,6 +3009,9 @@ impl WindowController {
                 self.handle_overlay_event(ev, &ctx);
             }
         }
+        if self.media_overlay.has_video_sound() {
+            self.close_pip();
+        }
         self.show_viewer_delete_box(ui, &palette);
         self.show_video_ad_report(ui, &palette);
         if !locked && self.session_backend.current_user().is_some() {
@@ -3396,6 +3439,11 @@ impl WindowController {
                     self.switch_language(ctx, code);
                 }
             }
+            MainWidgetAction::TopicCommand {
+                peer_id,
+                topic_root_id,
+                command,
+            } => self.topic_command(ctx, peer_id, topic_root_id, command),
             MainWidgetAction::AskDeleteTopic {
                 peer_id,
                 topic_root_id,
@@ -4333,24 +4381,42 @@ impl WindowController {
                 }
             }
             BoxEvent::BlockUserConfirmed(choice) => self.block_user_confirmed(&choice),
-            BoxEvent::MuteDialogFor { peer_id, seconds } => {
-                if let Err(err) = tg_app_core::dialogs::backend::DialogsBackend::mute_dialog_for(
-                    &mut *self.session_backend,
-                    peer_id,
-                    seconds,
-                ) {
+            BoxEvent::MuteDialogFor {
+                peer_id,
+                topic,
+                seconds,
+            } => {
+                let backend = &mut *self.session_backend;
+                let muted = match topic {
+                    Some(topic) => HistoryBackend::mute_topic(backend, peer_id, topic, seconds),
+                    None => tg_app_core::dialogs::backend::DialogsBackend::mute_dialog_for(
+                        backend, peer_id, seconds,
+                    )
+                    .map(|_| ()),
+                };
+                if let Err(err) = muted {
                     self.layer_stack
                         .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                 }
             }
-            BoxEvent::DialogToneChosen { peer_id, silent } => {
-                if let Err(err) =
-                    tg_app_core::dialogs::backend::DialogsBackend::set_dialog_sound_enabled(
-                        &mut *self.session_backend,
-                        peer_id,
-                        !silent,
-                    )
-                {
+            BoxEvent::DialogToneChosen {
+                peer_id,
+                topic,
+                silent,
+            } => {
+                let backend = &mut *self.session_backend;
+                let set = match topic {
+                    Some(topic) => {
+                        HistoryBackend::set_topic_sound_enabled(backend, peer_id, topic, !silent)
+                    }
+                    None => {
+                        tg_app_core::dialogs::backend::DialogsBackend::set_dialog_sound_enabled(
+                            backend, peer_id, !silent,
+                        )
+                        .map(|_| ())
+                    }
+                };
+                if let Err(err) = set {
                     self.layer_stack
                         .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                 }
@@ -4720,6 +4786,54 @@ impl WindowController {
         for view in self.shell_extras.saved_windows.views_mut() {
             view.set_delete_for_everyone(by_default);
         }
+    }
+
+    /// What the menu of a topic leaves to the window.
+    fn topic_command(
+        &mut self,
+        ctx: &egui::Context,
+        peer_id: PeerId,
+        topic: MsgId,
+        command: tg_app_core::history::sections_model::TopicCommand,
+    ) {
+        use tg_app_core::history::sections_model::TopicCommand;
+        use tg_app_info::boxes::mute::{MuteForBoxState, SelectToneBoxState};
+        let kind = match command {
+            TopicCommand::NewWindow
+                if self
+                    .session_backend
+                    .peer_unavailable_reason(peer_id)
+                    .is_some() =>
+            {
+                // It says why.
+                self.handle_main_widget_action(MainWidgetAction::OpenInNewWindow(peer_id), ctx);
+                return;
+            }
+            TopicCommand::NewWindow => {
+                let topics = HistoryBackend::forum_topics(&*self.session_backend, peer_id);
+                let topic = topics.into_iter().find(|t| t.root_id == topic);
+                if let Some(topic) = topic {
+                    let window =
+                        crate::window::chat_preview::SavedChatWindow::new(peer_id, topic.title)
+                            .for_topic(topic.root_id);
+                    let windows = &mut self.shell_extras.saved_windows;
+                    windows.open_window(window);
+                    // It may have to stay with another topic.
+                    let mut open = windows.open_windows().iter();
+                    if let Some(open) = open.find(|open| open.peer_id == peer_id.0) {
+                        ctx.send_viewport_cmd_to(open.viewport_id(), ViewportCommand::Focus);
+                    }
+                }
+                return;
+            }
+            TopicCommand::MuteFor => {
+                BoxKind::MuteFor(MuteForBoxState::new(peer_id).for_topic(topic))
+            }
+            TopicCommand::SelectTone { silent } => {
+                BoxKind::SelectTone(SelectToneBoxState::new(peer_id, silent).for_topic(topic))
+            }
+        };
+        self.box_host.push(ctx, kind, &self.theme_manager);
     }
 
     /// `PeerMenuDeleteTopicWithConfirmation` (`window/window_peer_menu.cpp`).
@@ -5424,6 +5538,60 @@ mod tests {
         // In the list of topics no message is on the screen: its notifications are told.
         history.open_section(HistorySectionKind::ForumTopics { peer_id: forum });
         assert_eq!(ctrl.active_focused_topic(), None);
+    }
+
+    /// `HistoryWidget::newItemAdded`: only a chat at its end reads what arrives.
+    #[test]
+    fn an_open_chat_that_is_scrolled_up_tells_of_new_messages() {
+        let ctx = egui::Context::default();
+        let mut ctrl = make_signed_in_controller();
+        let chat = crate::mock_session::session_peers::USER_MIRA;
+        ctrl.open_chat_from_notification(chat, MsgId(0), MsgId::SHOW_AT_END, None, None);
+        let mut time = 0.0;
+        let mut frames = |ctrl: &mut WindowController, events: Vec<egui::Event>| {
+            let mut events = Some(events);
+            for _ in 0..12 {
+                time += 0.05;
+                let raw = egui::RawInput {
+                    time: Some(time),
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 500.0),
+                    )),
+                    events: events.take().unwrap_or_default(),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| ctrl.show(ui));
+                out.textures_delta.clear();
+            }
+        };
+        let wheel = |up: f32| {
+            vec![
+                egui::Event::PointerMoved(egui::pos2(700.0, 250.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: egui::vec2(0.0, up),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frames(&mut ctrl, Vec::new());
+        assert_eq!(ctrl.chat_read_now(), Some((chat, MsgId(0))));
+        frames(&mut ctrl, wheel(40.0));
+        assert_eq!(ctrl.active_focused_peer(), Some(chat));
+        assert_eq!(ctrl.chat_read_now(), None, "scrolled up a little");
+        frames(&mut ctrl, wheel(-400.0));
+        assert_eq!(ctrl.chat_read_now(), Some((chat, MsgId(0))));
+        // A box covers it.
+        ctrl.layer_stack.show_box(ModalBox::Inform {
+            title: String::new(),
+            body: "A question".to_owned(),
+        });
+        frames(&mut ctrl, Vec::new());
+        assert_eq!(ctrl.chat_read_now(), None);
     }
 
     fn backend_is_forum(ctrl: &WindowController, peer: PeerId) -> bool {

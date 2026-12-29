@@ -945,24 +945,48 @@ impl HistoryMediaRuntime {
         self.bump_media_revision(msg_id);
     }
 
-    /// Messages were deleted: what plays of them stops (`Instance::setSession`, `itemRemoved`).
-    pub fn stop_deleted(&mut self, ids: &[MsgId]) {
-        for id in ids {
-            let Some(audio_id) = self.registered_audio.get(id).copied() else {
-                continue;
-            };
-            let kind = audio_id.audio_type;
-            let player = self.audio_player_bar.player();
-            if player.current(kind) != audio_id
-                || player.get_state(kind).state.is_stopped_or_stopping()
-            {
-                continue;
-            }
-            self.audio_player_bar.player_mut().stop(kind, false);
-            if self.unmuted_round_msg == Some(*id) {
-                self.unmuted_round_msg = None;
-                self.round_sound_seen_active = false;
-            }
+    /// Messages of this list were deleted: what plays of them stops (`Instance::setSession`,
+    /// `itemRemoved`).
+    ///
+    /// Scheduled messages have numbers of their own: of them only what this list plays stops.
+    pub fn stop_deleted(&mut self, ids: &[MsgId], scheduled: bool) {
+        let player = self.audio_player_bar.player();
+        let playing = [AudioType::Song, AudioType::Voice].map(|kind| player.current(kind));
+        let is_here = |id: &MsgId| {
+            let track = self.registered_audio.get(id);
+            !scheduled || track.is_some_and(|track| playing.contains(track))
+        };
+        let ids: Vec<MsgId> = ids.iter().copied().filter(is_here).collect();
+        let peer = tg_audio::PeerId(self.active_peer.0);
+        self.stop_deleted_of(|_, id| {
+            id.peer == peer && ids.iter().any(|gone| i64::from(gone.0) == id.msg.0)
+        });
+    }
+
+    /// Stops what plays of the messages that `is_gone` names, by the account of a track that is
+    /// not of this one ([`Self::account_of`]) and its message.
+    pub fn stop_deleted_of(&mut self, is_gone: impl Fn(Option<i32>, tg_audio::FullMsgId) -> bool) {
+        let player = self.audio_player_bar.player();
+        let kinds = [AudioType::Song, AudioType::Voice];
+        let visiting: Vec<(AudioMsgId, i32)> = kinds
+            .iter()
+            .map(|&kind| player.current(kind))
+            .filter_map(|track| Some((track, self.account_of(track)?)))
+            .collect();
+        let round = self.unmuted_round_msg;
+        self.audio_player_bar.forget_deleted(|track| {
+            let of = visiting.iter().find(|(id, _)| id == track);
+            is_gone(of.map(|(_, account)| *account), track.context_id)
+        });
+        if round.is_some()
+            && !self
+                .audio_player_bar
+                .player()
+                .current(AudioType::Voice)
+                .is_valid()
+        {
+            self.unmuted_round_msg = None;
+            self.round_sound_seen_active = false;
         }
     }
 
@@ -1886,6 +1910,13 @@ impl HistoryMediaRuntime {
             target_size,
         };
         Some(self.inline.frame_for(ctx, &source, now_ms))
+    }
+
+    /// Whether the clip of `msg_id` was opened to be played in the list.
+    #[cfg(test)]
+    pub(crate) fn is_clip_open(&self, msg_id: MsgId) -> bool {
+        let item = media_item_id_for_msg(msg_id);
+        self.inline.item_position_ms(item).is_some()
     }
 
     /// The frame of a video sticker, coloured with `overlay` in a selected message.

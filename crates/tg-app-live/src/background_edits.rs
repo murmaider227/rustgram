@@ -331,7 +331,7 @@ impl LiveSession {
         };
         let entities = self.read_session(|s| ui_text_to_tl_entities(text, s));
         let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
-        let page = self.read_session(|s| s.message(id).map(|m| page_of_edit(m, text)));
+        let page = self.read_session(|s| s.message(id).map(|m| page_of_edit(&m.as_sent(), text)));
         let (no_webpage, invert_media, media) = page.unwrap_or_default();
         Ok(tl_fns::messages::EditMessage {
             no_webpage,
@@ -364,9 +364,7 @@ impl LiveSession {
                 let new_text = ui_text_to_data_text(text);
                 self.write_session(|s| {
                     if let Some(m) = s.message_mut(id) {
-                        if let MessageContent::Regular { text, .. } = &mut m.content {
-                            *text = new_text;
-                        }
+                        m.set_sent_text(new_text);
                         m.edit_date = Some(now_unix_i32());
                     }
                 });

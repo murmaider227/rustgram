@@ -410,8 +410,8 @@ pub fn paint_avatar(
     );
 }
 
-/// [`paint_avatar`] in the shape of `peer`: a rounded square for a group with topics
-/// (`PeerData::paintUserpic`).
+/// The photo of `peer`, or its initials while there is none, in its shape: a rounded square for a
+/// group with topics (`PeerData::paintUserpic`).
 pub fn paint_peer_avatar(
     painter: &Painter,
     center: Pos2,
@@ -420,6 +420,10 @@ pub fn paint_peer_avatar(
     font_size: f32,
 ) {
     let size = radius * 2.0;
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    if tg_ui::userpic_images::paint_userpic_image_in_shape(painter, rect, peer.id.0) {
+        return;
+    }
     let corner = tg_ui::userpic_images::userpic_corner(painter.ctx(), peer.id.0, size);
     let Some(corner) = corner else {
         paint_avatar(
@@ -432,7 +436,6 @@ pub fn paint_peer_avatar(
         );
         return;
     };
-    let rect = Rect::from_center_size(center, Vec2::splat(size));
     painter.rect_filled(rect, corner, peer.avatar_color);
     painter.text(
         center,

@@ -2457,10 +2457,7 @@ impl UpdatesHandler {
                 let ch_id = ChannelId::from_tl(u.channel_id);
                 let saved_peer = peer_id_from_tl(&u.saved_peer_id);
                 let read_max_id = MsgId(i64::from(u.read_max_id));
-                session
-                    .ensure_monoforum(ch_id)
-                    .ensure_sublist(saved_peer)
-                    .apply_inbox_read_till(read_max_id, None);
+                session.read_direct_messages(ch_id, saved_peer, read_max_id, None);
             }
             tl_enums::Update::ReadMonoForumOutbox(u) => {
                 let ch_id = ChannelId::from_tl(u.channel_id);

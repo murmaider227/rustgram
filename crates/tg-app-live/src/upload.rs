@@ -417,6 +417,8 @@ pub use source::FileSource;
 struct TrackedMediaUpload {
     status: MediaUploadStatus,
     cancel: CancelToken,
+    /// The album it goes with.
+    album: Option<Arc<album_queue::SendingAlbum>>,
 }
 
 /// A registered media upload with its not yet started request
@@ -2540,6 +2542,7 @@ impl LiveSession {
                             msg_id: None,
                         },
                         cancel: cancel.clone(),
+                        album: None,
                     },
                 );
             }
@@ -2703,6 +2706,7 @@ impl LiveSession {
                             msg_id: None,
                         },
                         cancel: cancel.clone(),
+                        album: None,
                     },
                 );
             }
@@ -3296,19 +3300,7 @@ pub(super) fn pending_media_uploads_for(
 
 /// Cancels an active media upload by `upload_id`.
 pub(super) fn cancel_media_upload_by_id(live: &LiveSession, upload_id: u64) -> bool {
-    let cancelled = if let Ok(mut guard) = upload_state_for(live).lock()
-        && let Some(entry) = guard.active_uploads.get_mut(&upload_id)
-    {
-        entry.cancel.cancel();
-        entry.status.cancelled = true;
-        true
-    } else {
-        false
-    };
-    if cancelled {
-        live.bridge_state().notify_ui();
-    }
-    cancelled
+    album_queue::cancel_upload(live, upload_id)
 }
 
 /// Registers an active synthetic upload entry on `live` for UI/cancellation tests.
@@ -3340,6 +3332,7 @@ pub fn register_test_upload_for(
                     msg_id: None,
                 },
                 cancel: cancel.clone(),
+                album: None,
             },
         );
         uid

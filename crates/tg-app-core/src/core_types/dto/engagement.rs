@@ -240,6 +240,23 @@ pub const fn who_read_exists_for_dm(
     msg_date_unix.saturating_add(expire_period_secs) > now_unix
 }
 
+/// What of a chat says whether it can be asked who read a message (`WhoReadExists`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadersRules {
+    /// A bot.
+    pub is_bot: bool,
+    /// Telegram itself (`UserData::isServiceUser`).
+    pub is_service_user: bool,
+    /// The person tells nobody (`UserData::readDatesPrivate`).
+    pub read_dates_private: bool,
+    /// The list of members is hidden (`ChannelDataFlag::ParticipantsHidden`).
+    pub participants_hidden: bool,
+    /// The direct messages of a channel.
+    pub is_monoforum: bool,
+    /// How many people are in the group.
+    pub members: i32,
+}
+
 /// Evaluates tdesktop's `WhoReadExists` eligibility for a basic group or megagroup outgoing message
 /// (`api/api_who_reacted.cpp:760-783`).
 #[must_use]

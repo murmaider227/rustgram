@@ -684,6 +684,7 @@ fn wp40_window_restore_shell_offer_geometry_and_persistence() {
                 title: "Engineering Chat".to_owned(),
                 account_index: 0,
                 peer_id: Some(42),
+                topic_root_id: 0,
                 position: SavedWindowGeometry {
                     moncrc: 1234,
                     maximized: 0,
@@ -699,6 +700,7 @@ fn wp40_window_restore_shell_offer_geometry_and_persistence() {
                 title: String::new(),
                 account_index: 0,
                 peer_id: Some(99),
+                topic_root_id: 0,
                 position: SavedWindowGeometry {
                     moncrc: 1234,
                     maximized: 1,
@@ -925,6 +927,7 @@ fn wp40_ui_panels_render_cleanly_in_egui_kittest() {
             title: "Project Chat".to_owned(),
             account_index: 0,
             peer_id: Some(77),
+            topic_root_id: 0,
             position: SavedWindowGeometry::default(),
         }],
     };

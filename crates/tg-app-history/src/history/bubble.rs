@@ -1820,7 +1820,7 @@ fn paint_reply_block(
             &snippet_text,
             colored_len,
             spoilers,
-            FontId::proportional(13.0),
+            tg_ui::fonts::italic_if(FontId::proportional(13.0), reply.preview_italic),
             look.name,
             look.text,
             text_max_w,

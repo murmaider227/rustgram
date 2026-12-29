@@ -374,6 +374,14 @@ impl StoryMediaCache {
         Self::default()
     }
 
+    /// The story on the screen is a video with sound.
+    #[must_use]
+    pub fn has_video_sound(&self) -> bool {
+        self.active_video
+            .as_ref()
+            .is_some_and(StoryVideoPlayback::has_sound_output)
+    }
+
     /// Sets where story videos play their sound (the app's mixer and output device, shared
     /// with the media viewer). A story video that is already playing starts its sound.
     pub fn set_video_sound_output(&mut self, output: Option<VideoSoundOutput>) {

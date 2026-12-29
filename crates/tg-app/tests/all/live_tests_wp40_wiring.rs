@@ -196,6 +196,7 @@ fn saved_snapshot(policy: RestoreWindowsPolicy) -> SavedWindowsSnapshot {
                 title: "Design Review".to_owned(),
                 account_index: 0,
                 peer_id: Some(PeerId::from_user(FRIEND_UID).0),
+                topic_root_id: 0,
                 position: SavedWindowGeometry {
                     w: 600,
                     h: 700,
@@ -207,6 +208,7 @@ fn saved_snapshot(policy: RestoreWindowsPolicy) -> SavedWindowsSnapshot {
                 title: "Release Notes".to_owned(),
                 account_index: 0,
                 peer_id: Some(PeerId::from_channel(77).0),
+                topic_root_id: 0,
                 position: SavedWindowGeometry::default(),
             },
         ],
@@ -250,6 +252,18 @@ fn wp40_wiring_restore_windows_policies_and_persistence() {
     host2.install(dir.path(), &mut saved2);
     assert!(!host2.has_pending_offer());
     assert_eq!(saved2.open_windows().len(), 1);
+    // The window of a topic does not come back as one of the whole group.
+    let topic = SavedChatWindow::new(PeerId::from_channel(78), "Finance").for_topic(MsgId(5));
+    saved2.open_window(topic);
+    host2.save_if_changed(&saved2);
+    let (mut saved2, mut host2) = (SavedWindowsManager::new(), RestoreWindowsHost::default());
+    host2.install(dir.path(), &mut saved2);
+    let topics: Vec<i32> = saved2
+        .open_windows()
+        .iter()
+        .map(|w| w.topic_root_id)
+        .collect();
+    assert_eq!(topics, [0, 5]);
 
     // `Never`: nothing restored.
     let dir3 = tempfile::tempdir().expect("tempdir");

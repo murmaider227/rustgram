@@ -163,26 +163,27 @@ fn apply_tl_poll_update_to_data(
         });
     }
     if let Some(ref voters_list) = res.results {
-        let prev_chosen: HashMap<Vec<u8>, bool> = poll
-            .results
-            .results
-            .iter()
-            .map(|r| (r.option.clone(), r.chosen))
-            .collect();
+        // The numbers and the voters come together, or stay as they were
+        // (`PollData::applyResultToAnswers`).
+        let before = std::mem::take(&mut poll.results.results);
         poll.results.results = voters_list
             .iter()
             .map(|v| {
                 let tl_enums::PollAnswerVoters::PollAnswerVoters(av) = v;
+                let prev = before.iter().find(|p| p.option == av.option);
                 let chosen = if res.min {
-                    prev_chosen.get(&av.option).copied().unwrap_or(av.chosen)
+                    prev.map_or(av.chosen, |p| p.chosen)
                 } else {
                     av.chosen
                 };
                 DataPollAnswerVoters {
                     option: av.option.clone(),
-                    voters: av.voters.unwrap_or(0),
+                    voters: av.voters.or_else(|| prev.map(|p| p.voters)).unwrap_or(0),
                     chosen,
                     correct: av.correct,
+                    recent_voters: tg_api::convert::poll_voters_from_tl(av)
+                        .or_else(|| prev.map(|p| p.recent_voters.clone()))
+                        .unwrap_or_default(),
                 }
             })
             .collect();

@@ -39,6 +39,11 @@ pub trait PlayerAudio: Send {
     /// Plays (`true`) or pauses (`false`) the sound.
     fn set_playing(&mut self, playing: bool);
 
+    /// Plays again after the player waited for data: nobody started it anew.
+    fn go_on(&mut self) {
+        self.set_playing(true);
+    }
+
     /// Playback speed multiplier.
     fn set_speed(&mut self, speed: f64);
 

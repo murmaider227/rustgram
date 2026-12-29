@@ -53,7 +53,7 @@ fn grouped_mode(msg: &HistoryMessage) -> Option<GroupedMode> {
     }
     match &msg.media {
         Some(HistoryMedia::Photo(_)) => Some(GroupedMode::Grid),
-        Some(HistoryMedia::Video(video)) if !video.is_gif => Some(GroupedMode::Grid),
+        Some(HistoryMedia::Video(_)) => Some(GroupedMode::Grid),
         Some(HistoryMedia::Document(_)) => Some(GroupedMode::Column),
         _ => None,
     }
@@ -69,6 +69,7 @@ fn tile_of(msg: &HistoryMessage) -> Option<AlbumItem> {
             stripped_thumb: photo.stripped_thumb.clone(),
             fallback_rgb: photo.fallback_rgb,
             video_duration_secs: None,
+            is_gif: false,
             label: photo.file_name.clone(),
         }),
         Some(HistoryMedia::Video(video)) => Some(AlbumItem {
@@ -78,6 +79,7 @@ fn tile_of(msg: &HistoryMessage) -> Option<AlbumItem> {
             stripped_thumb: video.stripped_thumb.clone(),
             fallback_rgb: video.fallback_rgb,
             video_duration_secs: Some(video.duration_secs),
+            is_gif: video.is_gif,
             label: video.file_name.clone(),
         }),
         _ => None,

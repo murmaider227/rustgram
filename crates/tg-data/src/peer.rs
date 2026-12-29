@@ -268,6 +268,30 @@ pub enum BlockStatus {
     NotBlocked,
 }
 
+/// Whether the translation of a chat was hidden, on any device (`PeerData::TranslationFlag`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum TranslationFlag {
+    /// Not yet fetched.
+    #[default]
+    Unknown,
+    /// It was hidden.
+    Disabled,
+    /// It is offered.
+    Enabled,
+}
+
+impl TranslationFlag {
+    /// What `translations_disabled` of the full info says.
+    #[must_use]
+    pub const fn from_disabled(disabled: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
 /// Active stories state ring on a peer avatar (`PeerData::StoriesState`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum StoriesState {
@@ -749,6 +773,8 @@ pub struct PeerCommon {
     pub business_bot: Option<PeerBusinessBot>,
     /// Block status.
     pub block_status: BlockStatus,
+    /// Whether the translation of the chat was hidden.
+    pub translations: TranslationFlag,
     /// Loaded status.
     pub loaded_status: LoadedStatus,
     /// Auto-delete TTL period in seconds (`0` = disabled).
@@ -834,6 +860,7 @@ impl PeerCommon {
             bar_settings: PeerBarSettings::UNKNOWN,
             business_bot: None,
             block_status: BlockStatus::Unknown,
+            translations: TranslationFlag::Unknown,
             loaded_status: LoadedStatus::Not,
             messages_ttl: 0,
             theme_token: String::new(),

@@ -158,6 +158,7 @@ impl HistoryWidget {
             || self.monoforum_section.suggest_box.take().is_some()
             || self.monoforum_section.decline_box.take().is_some()
             || self.scheduled_section.schedule_box.take().is_some()
+            || self.scheduled_section.send_now.take().is_some()
     }
 
     /// Whether a box is over the field: the keys are for the box.
@@ -177,6 +178,7 @@ impl HistoryWidget {
             || self.monoforum_section.suggest_box.is_some()
             || self.monoforum_section.decline_box.is_some()
             || self.scheduled_section.schedule_box.is_some()
+            || self.scheduled_section.send_now.is_some()
             || self.has_message_box()
     }
 
@@ -223,6 +225,14 @@ impl HistoryWidget {
                 self.compose.send_as.selected = Some(chosen);
             }
         }
+    }
+
+    /// Whether something in the field on screen is lost when its place is left: files that are not
+    /// sent yet, or an edit that is not kept.
+    #[must_use]
+    pub fn has_unkept_work(&self) -> bool {
+        let edits = self.compose.edit_draft().is_some();
+        self.attach_box.is_some() || edits && !self.keeps_edits(self.field_place())
     }
 
     /// Stores the draft and the unfinished edit in the field on screen, which is that of `place`.
@@ -418,7 +428,7 @@ impl HistoryWidget {
             match event {
                 ComposeEvent::JoinChat => {
                     if let Err(error) = backend.join_chat(peer_id) {
-                        self.show_send_failure(&error, info.summary.kind, now_secs);
+                        self.show_send_failure(&error, info.summary.kind, &*backend, now_secs);
                     }
                 }
                 ComposeEvent::ToggleMute => {

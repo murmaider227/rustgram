@@ -143,6 +143,7 @@ fn album_item(path: &str, video_duration_secs: Option<u32>) -> AlbumItem {
         stripped_thumb: None,
         fallback_rgb: ([0; 3], [0; 3]),
         video_duration_secs,
+        is_gif: false,
         label: path.to_owned(),
     }
 }

@@ -1161,6 +1161,59 @@ fn story_replies_load_per_owner_and_show_story_or_deleted_story() {
     }
 }
 
+/// Scheduled messages are in no history: their answers waited at "Loading…" for ever.
+#[test]
+fn scheduled_answers_show_the_story_and_the_message_they_answer() {
+    let peer = user_peer();
+    let tl_peer = tl_user_peer(PEER_ID);
+    let (rpc, live) = build_live(
+        DataPeerId(peer.0),
+        vec![
+            tl_message(600, tl_peer.clone(), PEER_ID, "shall we go", None),
+            // It has the number of a scheduled one.
+            tl_message(702, tl_peer.clone(), PEER_ID, "another one", None),
+        ],
+    );
+    let answer = Reply {
+        to: 600,
+        ..Reply::default()
+    };
+    let scheduled = vec![
+        story_reply(701, tl_peer.clone(), PEER_ID, 5),
+        tl_message(702, tl_peer.clone(), SELF_ID, "yes", Some(answer)),
+    ];
+    rpc.set_handler(move |ctor, _| match ctor {
+        tl_fns::messages::GetScheduledHistory::CONSTRUCTOR_ID => {
+            let messages = tl_types::messages::Messages {
+                messages: scheduled.clone(),
+                topics: Vec::new(),
+                chats: Vec::new(),
+                users: Vec::new(),
+            };
+            Some(tl_enums::messages::Messages::Messages(messages).to_bytes())
+        }
+        tl_fns::stories::GetStoriesByID::CONSTRUCTOR_ID => {
+            let stories = tl_types::stories::Stories {
+                count: 1,
+                stories: vec![tl_story(5, "sunset")],
+                pinned_to_top: None,
+                chats: Vec::new(),
+                users: Vec::new(),
+            };
+            Some(tl_enums::stories::Stories::Stories(stories).to_bytes())
+        }
+        _ => None,
+    });
+    let list = || live.scheduled_messages(peer, None);
+    assert!(wait_until(|| list().len() == 2));
+    let before = live.chat_version(peer);
+    assert!(wait_until(|| reply_of(&list(), 701).1 == "Story, sunset"));
+    let list = list();
+    assert_eq!(reply_of(&list, 701).0, "Peer Two");
+    assert_eq!(reply_of(&list, 702).1, "shall we go");
+    assert!(live.chat_version(peer) > before, "the list looks again");
+}
+
 #[test]
 fn deleted_or_edited_cached_target_repaints_its_replies() {
     let peer = group_peer();

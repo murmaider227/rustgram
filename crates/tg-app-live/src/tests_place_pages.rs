@@ -1602,6 +1602,52 @@ fn a_topic_is_muted_with_its_group_or_alone() {
     assert!(wait_until(|| !muted(&live, TOP)), "refused: as before");
 }
 
+/// "Disable sound" and "Enable sound" in the menu of a topic.
+#[test]
+fn a_topic_loses_its_sound_alone_and_gets_its_tone_back() {
+    use tg_app_core::history::backend::HistoryBackend;
+    let (rpc, mut live) = live();
+    let is_change = |ctor| ctor == tl_fns::account::UpdateNotifySettings::CONSTRUCTOR_ID;
+    rpc.set_handler(move |ctor, _| is_change(ctor).then(|| true.to_bytes()));
+    group_with_two_unread_topics(&live);
+    let peer = DataPeerId(group().0);
+    let tone = "ringtone:55".to_owned();
+    live.write_session(|s| {
+        s.set_topic_muted(peer, to_data_msg(MsgId(TOP)), Some(77), false);
+        s.set_topic_sound(peer, to_data_msg(MsgId(TOP)), Some(tone.clone()));
+    });
+    let silent = |live: &LiveSession, id: i32| {
+        let menu = HistoryBackend::topic_menu(live, group(), MsgId(id));
+        menu.expect("the topic").silent
+    };
+    assert!(!silent(&live, TOP));
+    live.set_topic_sound_enabled(group(), MsgId(TOP), false)
+        .expect("off");
+    assert!(silent(&live, TOP) && !silent(&live, 6), "only this one");
+    let calls = || rpc.calls::<tl_fns::account::UpdateNotifySettings>();
+    assert!(wait_until(|| calls().len() == 1));
+    let sent = calls().remove(0);
+    let tl_enums::InputNotifyPeer::InputNotifyForumTopic(topic) = &sent.peer else {
+        panic!("not about a topic: {:?}", sent.peer);
+    };
+    assert_eq!(topic.top_msg_id, TOP);
+    let tl_enums::InputPeerNotifySettings::InputPeerNotifySettings(settings) = &sent.settings;
+    assert!(matches!(
+        settings.sound,
+        Some(tl_enums::NotificationSound::None)
+    ));
+    assert_eq!(settings.mute_until, Some(77), "the rest stays");
+
+    live.set_topic_sound_enabled(group(), MsgId(TOP), true)
+        .expect("on");
+    assert!(!silent(&live, TOP));
+    let now = live.read_session(|s| {
+        let topic = s.forum_topic(peer, to_data_msg(MsgId(TOP)));
+        topic.and_then(|t| t.notify.sound.clone())
+    });
+    assert_eq!(now, Some(tone));
+}
+
 /// `CalculateModerateOptions`, `ChannelData::canRestrictParticipant`.
 #[test]
 fn only_those_can_be_banned_whom_the_rights_reach() {

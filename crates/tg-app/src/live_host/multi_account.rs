@@ -1248,6 +1248,7 @@ impl MultiAccountWorkspaceHost {
             }
         }
 
+        self.stop_what_was_deleted();
         // A call of any account: what sounds waits for its end.
         for (slot, entry) in &mut self.accounts {
             if *slot != self.active_slot {
@@ -1257,7 +1258,7 @@ impl MultiAccountWorkspaceHost {
         let mut entries = self.accounts.values();
         let in_call = entries.any(|entry| entry.workspace.calls_host().is_in_call());
         for entry in self.accounts.values_mut() {
-            entry.workspace.controller_mut().set_in_call(in_call);
+            entry.workspace.set_in_call(in_call);
         }
 
         // 2. Sync MainMenu accounts list, tray accounts menu, and summed unread counters.
@@ -1267,7 +1268,7 @@ impl MultiAccountWorkspaceHost {
         let mut action = MultiAccountFrameAction::None;
         let mut active_palette = crate::stand_in::theme::Palette::day();
         let mut active_passcode_locked = false;
-        let mut active_focused_peer = None;
+        let mut read_chats = (None, Vec::new());
         let mut active_session_id = 1u64;
 
         let mut updated_badge_prefs: Option<(bool, bool)> = None;
@@ -1293,9 +1294,10 @@ impl MultiAccountWorkspaceHost {
             active_passcode_locked =
                 entry.workspace.controller().root_screen() == RootScreen::PasscodeLock;
             let controller = entry.workspace.controller();
-            active_focused_peer = controller
-                .active_focused_peer()
-                .zip(controller.active_focused_topic());
+            read_chats = (
+                controller.chat_read_now(),
+                controller.chats_read_in_windows(),
+            );
             active_session_id = entry.session_id;
 
             if let Some(prefs) = entry.workspace.controller_mut().notification_badge_prefs() {
@@ -1337,7 +1339,7 @@ impl MultiAccountWorkspaceHost {
         let mut tray_switch_slot: Option<i32> = None;
         if let Some(notify_tray) = self.notify_tray.as_mut() {
             notify_tray.set_active_session_id(active_session_id);
-            notify_tray.set_active_chat(active_focused_peer);
+            notify_tray.set_read_chats(read_chats.0, read_chats.1);
             notify_tray.update_and_render(ctx, &active_palette, active_passcode_locked);
             if let Some(slot) = notify_tray
                 .take_account_switch_requests()
@@ -1425,6 +1427,25 @@ impl MultiAccountWorkspaceHost {
         comes
     }
 
+    /// What plays stops when its message is deleted, in a chat that is not open and in an account
+    /// behind the one on screen too (`Instance::setSession`, `itemRemoved`).
+    fn stop_what_was_deleted(&mut self) {
+        let accounts = self.accounts.iter();
+        let deleted: Vec<_> = accounts
+            .map(|(&slot, entry)| {
+                let state = entry.workspace.live_session().bridge_state();
+                (slot, state.take_deleted())
+            })
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        for (account, ids) in deleted {
+            for (&own, entry) in &mut self.accounts {
+                let controller = entry.workspace.controller_mut();
+                controller.stop_deleted(own, account, &ids);
+            }
+        }
+    }
+
     /// Polls all running accounts, tray updates, and cross-account notifications while the UI is
     /// temporarily showing the `"Add Account"` login intro screen.
     ///
@@ -1469,6 +1490,7 @@ impl MultiAccountWorkspaceHost {
             }
         }
 
+        self.stop_what_was_deleted();
         self.sync_tray_and_menus();
 
         let mut switch_target = self.show_windows_behind(ctx, None);
@@ -1478,7 +1500,7 @@ impl MultiAccountWorkspaceHost {
             .map(|e| e.workspace.controller().palette())
             .unwrap_or_else(crate::stand_in::theme::Palette::day);
         if let Some(notify_tray) = self.notify_tray.as_mut() {
-            notify_tray.set_active_chat(None);
+            notify_tray.set_read_chats(None, Vec::new());
             notify_tray.update_and_render(ctx, &active_palette, false);
             if let Some(slot) = notify_tray
                 .take_account_switch_requests()

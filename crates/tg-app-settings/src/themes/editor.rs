@@ -994,7 +994,9 @@ impl ThemeEditorState {
     /// The server did not take the theme.
     pub(super) fn cloud_not_saved(&mut self, raw: &str) {
         self.cloud_save.saving = None;
-        self.cloud_save.status_message = Some(tg_app_core::user_error::box_error("editor", raw));
+        let told = tg_app_core::user_error::save_cloud_theme(raw).into_text();
+        self.cloud_save.status_message =
+            Some(told.unwrap_or_else(|| tg_app_core::user_error::box_error("editor", raw)));
     }
 
     /// Publishes the edited theme and waits for the answer: for tools. The studio asks away from

@@ -68,6 +68,7 @@ fn poll(quiz: bool, chosen: Option<u8>) -> MessageMedia {
                     voters: 5,
                     chosen: chosen == Some(at),
                     correct: false,
+                    recent_voters: Vec::new(),
                 })
                 .collect(),
             total_voters: Some(15),

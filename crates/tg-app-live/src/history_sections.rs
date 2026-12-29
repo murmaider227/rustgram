@@ -282,6 +282,11 @@ fn sections_registry() -> &'static Mutex<HashMap<usize, RegistryEntry>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Follows the updates of polls, topics and scheduled messages from now on.
+pub(crate) fn hear_updates(live: &LiveSession) {
+    let _ = sections_state_for(live);
+}
+
 fn sections_state_for(live: &LiveSession) -> Arc<Mutex<LiveHistorySectionsState>> {
     let session_arc = live.runtime().session();
     let key = Arc::as_ptr(session_arc) as usize;
@@ -1030,6 +1035,11 @@ impl LiveSession {
                 }),
                 is_public: username.is_some(),
                 mute_until: own.map_or_else(group, |until| (until > now).then_some(until)),
+                silent: {
+                    let own = data.notify.sound.as_deref();
+                    let sound = own.or(peer.common().notify.sound.as_deref());
+                    crate::dialogs_actions::data_sound_to_ui(sound).none
+                },
                 last_message: from_data_msg(data.last_known_server_msg_id),
             })
         })
@@ -2061,6 +2071,7 @@ impl LiveSession {
         for message in &mut all {
             message.is_sending |= self.submits.is_scheduled_in_work(peer_id, message.id);
         }
+        crate::reply_targets::attach_scheduled_reply_targets(self, &mut all);
         let pending = self.pending_scheduled(peer_id);
         if !pending.is_empty() {
             all.extend(pending);
@@ -4476,6 +4487,9 @@ fn apply_update_message_poll(
 
     let mut updated_any = false;
     let mut updated_attachments: Vec<(DataPeerId, DataMsgId, HistoryMessage)> = Vec::new();
+    let own = session.self_peer_id();
+    // The poll is told of once, in the message that is named (`findItemForPoll`).
+    let mut may_tell = true;
     for (pid, mid) in targets {
         let full_id = DataFullMsgId::new(pid, mid);
         if let Some(msg) = session.message_mut(full_id)
@@ -4484,7 +4498,12 @@ fn apply_update_message_poll(
                 ..
             } = msg.content
         {
+            let before = poll_data.known_voters();
             apply_poll_update_to_data(poll_data, u.poll.as_ref(), &u.results);
+            let new = poll_data.new_voters(&before, own);
+            if std::mem::take(&mut may_tell) {
+                session.changes().new_poll_votes(full_id, new);
+            }
             updated_any = true;
             session
                 .changes()
@@ -4530,6 +4549,7 @@ fn apply_poll_update_to_data(
         poll_data.public_voters = p.public_voters;
         poll_data.multiple_choice = p.multiple_choice;
         poll_data.quiz = p.quiz;
+        poll_data.creator = p.creator;
         poll_data.close_period = p.close_period;
         poll_data.close_date = p.close_date;
         poll_data.answers = p
@@ -4586,6 +4606,9 @@ fn apply_poll_update_to_data(
                 voters,
                 chosen,
                 correct,
+                recent_voters: tg_api::convert::poll_voters_from_tl(av)
+                    .or_else(|| prev.map(|p| p.recent_voters.clone()))
+                    .unwrap_or_default(),
             });
         }
         poll_data.results.results = next_results;
@@ -5282,11 +5305,13 @@ fn channel_participant_to_admin(
 fn tl_message_text_preview(session: &Session, msg: &tl_enums::Message) -> Option<String> {
     match msg {
         tl_enums::Message::Message(m) => {
-            if !m.message.is_empty() && m.restriction_reason.is_none() {
-                Some(m.message.clone())
-            } else {
+            // `PrepareLogMessage` takes the restriction off: who runs the group sees what was
+            // written.
+            if m.message.is_empty() {
                 message_from_tl(msg, session.self_user_id())
-                    .map(|dm| message_to_history_message(session, &dm).preview_snippet())
+                    .map(|dm| message_to_history_message(session, &dm.as_sent()).preview_snippet())
+            } else {
+                Some(m.message.clone())
             }
         }
         tl_enums::Message::Service(_) => message_from_tl(msg, session.self_user_id())

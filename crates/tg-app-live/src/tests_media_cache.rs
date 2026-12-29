@@ -1379,6 +1379,7 @@ fn convert_all_message_media_variants() {
                     voters: 10,
                     chosen: true,
                     correct: true,
+                    recent_voters: Vec::new(),
                 }],
                 total_voters: Some(10),
                 recent_voters: Vec::new(),

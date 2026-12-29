@@ -3191,3 +3191,95 @@ async fn dialog_entries_that_did_not_come_are_asked_for_again() {
         "asked once more, not for ever"
     );
 }
+
+/// The direct messages of an own channel: `count` unread ones of the person `uid`.
+fn direct_dialogs(uid: i64, count: i32) -> tl_enums::messages::SavedDialogs {
+    let top = 9 + uid as i32;
+    let channel = tl_enums::Peer::Channel(tl_types::PeerChannel { channel_id: 811 });
+    let dialog = tl_types::MonoForumDialog {
+        unread_mark: false,
+        nopaid_messages_exception: false,
+        peer: user_peer(uid),
+        top_message: top,
+        read_inbox_max_id: top - count,
+        read_outbox_max_id: 0,
+        unread_count: count,
+        unread_reactions_count: 0,
+        draft: None,
+    };
+    tl_enums::messages::SavedDialogs::SavedDialogs(tl_types::messages::SavedDialogs {
+        dialogs: vec![tl_enums::SavedDialog::MonoForumDialog(dialog)],
+        messages: vec![synthetic_msg(channel, top, 1_750_000_000, "hello")],
+        chats: Vec::new(),
+        users: vec![tl_enums::User::User(synthetic_user(uid, "Someone", false))],
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn people_of_direct_messages_are_asked_for_until_they_come() {
+    use tl_fns::messages::{GetSavedDialogs, GetSavedDialogsByID};
+    let (rpc, rt) = start(None).await;
+    rpc.enqueue_err::<GetSavedDialogs>(420, "FLOOD_WAIT_90");
+    rpc.enqueue_ok::<GetSavedDialogs>(&direct_dialogs(41, 3));
+    let direct = tg_data::ChannelId(811);
+    let direct_peer = PeerId::from_channel(direct);
+    {
+        let mut session = rt.session().write().await;
+        let mut channel = tg_data::Channel::new(tg_data::ChannelId(810));
+        channel.flags |= tg_data::ChannelFlags::CREATOR | tg_data::ChannelFlags::BROADCAST;
+        channel.monoforum_link = Some(direct);
+        session.upsert_channel(channel, tg_data::PeerUpdateFlags::NAME);
+        let mut messages = tg_data::Channel::new(direct);
+        messages.flags |= tg_data::ChannelFlags::MEGAGROUP | tg_data::ChannelFlags::MONOFORUM;
+        messages.monoforum_link = Some(tg_data::ChannelId(810));
+        messages.common.loaded_status = tg_data::LoadedStatus::Normal;
+        messages.access_hash = 811;
+        session.upsert_channel(messages, tg_data::PeerUpdateFlags::NAME);
+        session.set_history_folder(direct_peer, None);
+    }
+    // Who writes while the server asks to wait makes no request.
+    wait_until("the first try", Duration::from_secs(5), async || {
+        rpc.count::<GetSavedDialogs>() == 1
+    })
+    .await;
+    rt.session()
+        .write()
+        .await
+        .request_direct(direct_peer, peer(41));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(rpc.count::<GetSavedDialogs>(), 1);
+    wait_until("the second try", Duration::from_secs(120), async || {
+        unread_groups(&rt).await == 1
+    })
+    .await;
+    assert_eq!(rpc.count::<GetSavedDialogs>(), 2);
+
+    // Somebody who is not in the first page writes: only that person is asked about.
+    rpc.enqueue_err::<GetSavedDialogsByID>(500, "INTERNAL");
+    rpc.enqueue_ok::<GetSavedDialogsByID>(&direct_dialogs(42, 1));
+    {
+        let mut session = rt.session().write().await;
+        let user = synthetic_user(42, "New", false);
+        tg_api::convert::apply_tl_user(&mut session, &tl_enums::User::User(user));
+        session.read_direct_messages(direct, peer(42), MsgId(5), None);
+    }
+    wait_until("both people", Duration::from_secs(120), async || {
+        rpc.count::<GetSavedDialogsByID>() == 2 && unread_groups(&rt).await == 1
+    })
+    .await;
+    let messages = async || {
+        rt.session()
+            .read()
+            .await
+            .main_list()
+            .unread_state()
+            .messages
+    };
+    wait_until("the messages of both", Duration::from_secs(5), async || {
+        messages().await == 4
+    })
+    .await;
+    for request in rpc.requests::<GetSavedDialogsByID>() {
+        assert_eq!(request.ids.len(), 1);
+    }
+}

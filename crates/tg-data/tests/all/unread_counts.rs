@@ -623,3 +623,114 @@ fn chats_of_a_community_are_muted_with_it() {
     session.set_peer_notify(community, until(None), 50);
     assert!(session.history(group()).is_some_and(|h| !h.muted));
 }
+
+const DIRECT: ChannelId = ChannelId(700);
+
+fn person(id: u64) -> PeerId {
+    PeerId::from_user(UserId(id))
+}
+
+fn direct() -> PeerId {
+    PeerId::from_channel(DIRECT)
+}
+
+/// The direct messages of a channel, whose own numbers say `own` unread.
+fn session_with_direct_messages(runs_channel: bool, own: i32) -> Session {
+    let mut session = Session::new(UserId(1));
+    let mut channel = Channel::new(ChannelId(701));
+    channel.flags |= ChannelFlags::BROADCAST;
+    channel.monoforum_link = Some(DIRECT);
+    if runs_channel {
+        channel.flags |= ChannelFlags::CREATOR;
+    }
+    session.upsert_channel(channel, PeerUpdateFlags::NAME);
+    let mut messages = Channel::new(DIRECT);
+    messages.flags |= ChannelFlags::MEGAGROUP | ChannelFlags::MONOFORUM;
+    messages.monoforum_link = Some(ChannelId(701));
+    session.upsert_channel(messages, PeerUpdateFlags::NAME);
+    let history = session.ensure_history(direct());
+    history.in_chat_list = true;
+    history.folder = Some(None);
+    history.unread_count = Some(own);
+    session.sync_dialog_lists(direct());
+    session
+}
+
+fn direct_message(id: i64, from: u64) -> Message {
+    let text = TextWithEntities::plain("hello".to_owned());
+    let mut message =
+        Message::new_text(direct(), MsgId(id), Some(person(from)), 1_700_000_000, text);
+    message.saved_peer_id = Some(person(from));
+    message
+}
+
+#[test]
+fn direct_messages_of_an_own_channel_count_people_and_not_messages() {
+    let mut session = session_with_direct_messages(true, 40);
+    assert_eq!(
+        session.next_direct_request(&Default::default()),
+        Some(direct())
+    );
+    assert!(
+        session.take_direct_request(direct()).is_empty(),
+        "the first page"
+    );
+    for (id, unread) in [(11, 30), (12, 9), (13, 0)] {
+        let sublist = session.ensure_monoforum(DIRECT).ensure_sublist(person(id));
+        sublist.unread_count = Some(unread);
+        sublist.read_inbox_max_id = MsgId(100);
+        sublist.top_message_id = Some(MsgId(100 + id as i64));
+    }
+    session.direct_messages_loaded(direct());
+    let badge = |session: &Session| session.chat_list_badges_state(direct()).unread_counter;
+    assert_eq!(badge(&session), 2);
+    // For folders and the tray it is one chat with the messages of all.
+    let all = session.main_list().unread_state();
+    assert_eq!((all.chats, all.messages), (1, 39));
+
+    // A third person writes, twice; the second one is read; the first one in part.
+    session.insert_new_unread_message(direct_message(201, 13));
+    session.insert_new_unread_message(direct_message(202, 13));
+    assert_eq!(badge(&session), 3);
+    session.read_direct_messages(DIRECT, person(12), MsgId(112), None);
+    assert_eq!(badge(&session), 2);
+    assert_eq!(session.main_list().unread_state().messages, 32);
+    session.read_direct_messages(DIRECT, person(11), MsgId(105), None);
+    assert_eq!(
+        session.take_direct_request(direct()),
+        [person(11)],
+        "how many are left?"
+    );
+    // What the server said before it knew of the reading changes nothing.
+    let first = session.ensure_monoforum(DIRECT).ensure_sublist(person(11));
+    first.unread_count = Some(4);
+    first.apply_inbox_read_till(MsgId(100), Some(30));
+    assert_eq!(
+        (first.unread_count, first.read_inbox_max_id),
+        (Some(4), MsgId(105))
+    );
+    session.delete_messages(direct(), &[MsgId(201), MsgId(202)]);
+    assert_eq!(badge(&session), 1);
+
+    // Somebody new is asked about.
+    session.insert_new_unread_message(direct_message(203, 14));
+    assert_eq!(session.take_direct_request(direct()), [person(14)]);
+}
+
+#[test]
+fn a_muted_channel_mutes_its_direct_messages_and_a_reader_has_one_chat() {
+    let mut session = session_with_direct_messages(true, 1);
+    session.take_direct_request(direct());
+    let sublist = session.ensure_monoforum(DIRECT).ensure_sublist(person(11));
+    sublist.unread_count = Some(3);
+    session.ensure_history(direct()).muted = true;
+    session.direct_messages_loaded(direct());
+    let badges = session.chat_list_badges_state(direct());
+    assert_eq!((badges.unread_counter, badges.unread_muted), (1, true));
+    let all = session.main_list().unread_state();
+    assert_eq!((all.chats_muted, all.messages_muted), (1, 3));
+
+    let session = session_with_direct_messages(false, 5);
+    assert_eq!(session.next_direct_request(&Default::default()), None);
+    assert_eq!(session.chat_list_badges_state(direct()).unread_counter, 5);
+}

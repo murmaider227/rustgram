@@ -173,7 +173,20 @@ impl PersonalChannelSection {
                 .paint_circle_or_photo(ui.painter(), av_rect, ch.peer_id.0);
 
             let text_x = rect.left() + 56.0;
-            let right_reserve = if is_self_editable { 116.0 } else { 26.0 };
+            // "Change" is as wide as its word, up to a third of the row.
+            let change = tg_lang::tr::lng_auction_change_button();
+            let change_font = FontId::new(11.0, family_semibold());
+            let change_w = ui
+                .painter()
+                .layout_no_wrap(change.clone(), change_font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let change_w = (change_w + 20.0).ceil().min(rect.width() / 3.0).max(56.0);
+            let right_reserve = if is_self_editable {
+                60.0 + change_w
+            } else {
+                26.0
+            };
             let max_text_w = (rect.right() - right_reserve - text_x).max(60.0);
             let title_font = font_id_from_style(st::semibold_font);
             let sub_font = FontId::new(11.5, family_regular());
@@ -213,8 +226,8 @@ impl PersonalChannelSection {
             let mut button_hit = false;
             if is_self_editable {
                 let change_rect = Rect::from_center_size(
-                    Pos2::new(rect.right() - 78.0, rect.center().y),
-                    Vec2::new(56.0, 26.0),
+                    Pos2::new(rect.right() - 50.0 - change_w / 2.0, rect.center().y),
+                    Vec2::new(change_w, 26.0),
                 );
                 let ch_resp = ui.interact(
                     change_rect,
@@ -235,8 +248,8 @@ impl PersonalChannelSection {
                 ui.painter().text(
                     change_rect.center(),
                     Align2::CENTER_CENTER,
-                    tg_lang::tr::lng_auction_change_button(),
-                    FontId::new(11.0, family_semibold()),
+                    ellipsize_to_width(ui, &change, &change_font, change_w - 12.0),
+                    change_font,
                     colors.color("windowActiveTextFg"),
                 );
                 if ch_resp.clicked() {

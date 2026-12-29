@@ -28,7 +28,7 @@ use tg_api::convert::{
 use tg_api::{RpcClient, SendOptions};
 use tg_data::{
     DocumentId, FullMsgId as DataFullMsgId, MessageMedia, MsgId as DataMsgId, Peer,
-    PeerId as DataPeerId, ReactionId, Session, WebPageId,
+    PeerId as DataPeerId, ReactionId, Session, TranslationFlag, WebPageId,
 };
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 use tracing::debug;
@@ -91,7 +91,6 @@ struct ComposeExtrasLiveState {
 
     // Translation (`messages.translateText`, `messages.togglePeerTranslations`)
     translated_messages: HashMap<(PeerId, MsgId), (String, String)>,
-    peer_translations_disabled: HashMap<PeerId, bool>,
     do_not_translate_languages: Vec<String>,
     target_translation_language: String,
     // Platform translation (`CoreSettings::use_platform_translation` + `Platform::CreateTranslateProvider`)
@@ -146,7 +145,6 @@ impl Default for ComposeExtrasLiveState {
             slow_mode: HashMap::new(),
             link_pages: HashMap::new(),
             translated_messages: HashMap::new(),
-            peer_translations_disabled: HashMap::new(),
             do_not_translate_languages: vec!["en".to_owned()],
             target_translation_language: "en".to_owned(),
             use_platform_translation: false,
@@ -410,9 +408,16 @@ impl LiveSession {
         peer_id: PeerId,
         full: &tl_types::messages::ChatFull,
     ) {
+        // What was clicked while the answer was on its way stays.
+        let clicked = self.translation_flag(peer_id);
         write_session(self, |session| {
             apply_tl_users_and_chats(session, &full.users, &full.chats);
             apply_tl_chat_full(session, &full.full_chat);
+            if clicked != TranslationFlag::Unknown
+                && let Some(peer) = session.peer_mut(to_data_peer(peer_id))
+            {
+                peer.common_mut().translations = clicked;
+            }
         });
         if let tl_enums::ChatFull::ChannelFull(cf) = &full.full_chat {
             let slow_secs = cf.slowmode_seconds.unwrap_or(0).max(0) as u32;
@@ -421,7 +426,6 @@ impl LiveSession {
                 .default_send_as
                 .as_ref()
                 .map(|p| from_data_peer(peer_id_from_tl(p)));
-            let tr_disabled = cf.translations_disabled;
 
             with_compose_extras(self, |st| {
                 st.channel_full_loaded.insert(peer_id);
@@ -435,9 +439,6 @@ impl LiveSession {
                 if let Some(sa) = default_sa {
                     st.default_send_as.entry(peer_id).or_insert(sa);
                 }
-                st.peer_translations_disabled
-                    .entry(peer_id)
-                    .or_insert(tr_disabled);
             });
             // `ChannelData::setAllowedReactions`: known before the first click on the star.
             let takes_stars = read_session(self, |s| {
@@ -1098,11 +1099,25 @@ impl LiveSession {
         if to_data_peer(peer_id).is_channel() {
             self.ensure_channel_full_loaded(peer_id);
         }
-        with_compose_extras(self, |st| {
-            st.peer_translations_disabled
-                .get(&peer_id)
-                .copied()
-                .unwrap_or(false)
+        self.translation_flag(peer_id) == TranslationFlag::Disabled
+    }
+
+    /// The full info of the chat came, which says it (`PeerData::translationFlag`). That of the
+    /// own chat and of Telegram's is not asked for: nothing is hidden there. When it was asked for
+    /// and did not come, or is not asked for in a group that was left, the bar is there.
+    pub(crate) fn peer_translations_known_live(&self, peer_id: PeerId) -> bool {
+        self.translation_flag(peer_id) != TranslationFlag::Unknown
+            || crate::open_chat_prefetch::has_failed(self, to_data_peer(peer_id))
+            || read_session(self, |s| {
+                let user = to_data_peer(peer_id).to_user().and_then(|id| s.user(id));
+                user.is_some_and(|user| user.is_self() || user.is_service_user())
+            })
+    }
+
+    fn translation_flag(&self, peer_id: PeerId) -> TranslationFlag {
+        read_session(self, |s| {
+            let peer = s.peer(to_data_peer(peer_id));
+            peer.map_or(TranslationFlag::Unknown, |peer| peer.common().translations)
         })
     }
 
@@ -1116,16 +1131,14 @@ impl LiveSession {
             return Err("Peer not found in session.".to_owned());
         };
         let show = move |live: &Self, disabled: bool| {
-            with_compose_extras(live, |st| {
-                st.peer_translations_disabled.insert(peer_id, disabled);
+            write_session(live, |s| {
+                if let Some(peer) = s.peer_mut(to_data_peer(peer_id)) {
+                    peer.common_mut().translations = TranslationFlag::from_disabled(disabled);
+                }
             });
         };
         let _click = self.chat_actions.click();
-        let shown = move |live: &Self| {
-            with_compose_extras(live, |st| {
-                st.peer_translations_disabled.get(&peer_id) == Some(&true)
-            })
-        };
+        let shown = move |live: &Self| live.translation_flag(peer_id) == TranslationFlag::Disabled;
         let before = shown(self);
         let data_peer = to_data_peer(peer_id);
         let change = Change::new(

@@ -25,7 +25,7 @@ use tg_ui::tg_style::st;
 use super::chat_window_lists::{PreviewList, WindowLists};
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::stand_in::theme::Palette;
-use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_history::history::place_list::PlaceLook;
 
 /// Delay in seconds before a hovered dialog row triggers [`ChatPreviewManager`].
@@ -683,6 +683,15 @@ impl SavedChatWindow {
         }
     }
 
+    /// The same for a topic of the chat.
+    #[must_use]
+    pub fn for_topic(self, topic: MsgId) -> Self {
+        Self {
+            topic_root_id: topic.0,
+            ..self
+        }
+    }
+
     /// Returns the deterministic [`ViewportId`] for this separate chat window.
     #[must_use]
     pub fn viewport_id(&self) -> ViewportId {
@@ -750,9 +759,19 @@ impl SavedWindowsManager {
         &self.open
     }
 
-    /// Opens (or focuses if already open) a separate chat window for `window`.
+    /// Opens (or focuses if already open) a separate chat window for `window`. A chat has one
+    /// window: that of another topic of it goes over to the new one, unless something is in its
+    /// field that would be lost. A recording is asked about, for files and an edit it stays.
     pub fn open_window(&mut self, window: SavedChatWindow) {
-        if self.open.iter().any(|w| w.peer_id == window.peer_id) {
+        if let Some(open) = self.open.iter_mut().find(|w| w.peer_id == window.peer_id) {
+            let view = self.lists.of(open);
+            if open.topic_root_id != window.topic_root_id
+                && !view.has_unkept_work()
+                && !view.ask_to_discard()
+            {
+                open.topic_root_id = window.topic_root_id;
+                open.title = window.title;
+            }
             return;
         }
         if self.open.len() >= MAX_SAVED_WINDOWS {
@@ -849,9 +868,9 @@ impl SavedWindowsManager {
     ) -> Vec<SeparateWindowAction> {
         // `SeparateId`: a chat that cannot be shown has no window, also not a remembered one.
         self.open.retain(|win| {
-            backend
-                .peer_unavailable_reason(PeerId(win.peer_id))
-                .is_none()
+            let (peer, topic) = (PeerId(win.peer_id), MsgId(win.topic_root_id));
+            let is_topic_gone = topic.0 != 0 && backend.is_topic_deleted(peer, topic);
+            !is_topic_gone && backend.peer_unavailable_reason(peer).is_none()
         });
         self.lists.keep_only(&self.open, backend);
         let mut actions = Vec::new();
@@ -1237,7 +1256,7 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
 pub struct RestoreWindowsHost {
     working_dir: Option<std::path::PathBuf>,
     manager: tg_app_core::core_types::restore_windows::RestoreWindowsManager,
-    last_saved: Vec<(i64, String)>,
+    last_saved: Vec<(i64, i32, String)>,
 }
 
 impl RestoreWindowsHost {
@@ -1361,6 +1380,7 @@ impl RestoreWindowsHost {
                 title: w.title.clone(),
                 account_index: 0,
                 peer_id: Some(w.peer_id),
+                topic_root_id: w.topic_root_id,
                 position: SavedWindowGeometry {
                     w: w.width.round() as i32,
                     h: w.height.round() as i32,
@@ -1373,11 +1393,11 @@ impl RestoreWindowsHost {
         }
     }
 
-    fn open_keys(saved: &SavedWindowsManager) -> Vec<(i64, String)> {
+    fn open_keys(saved: &SavedWindowsManager) -> Vec<(i64, i32, String)> {
         saved
             .open_windows()
             .iter()
-            .map(|w| (w.peer_id, w.title.clone()))
+            .map(|w| (w.peer_id, w.topic_root_id, w.title.clone()))
             .collect()
     }
 
@@ -1389,7 +1409,8 @@ impl RestoreWindowsHost {
         for mut shell in std::mem::take(&mut self.manager.shells) {
             match shell.peer_id {
                 Some(peer) => {
-                    let mut window = SavedChatWindow::new(PeerId(peer), shell.title.clone());
+                    let mut window = SavedChatWindow::new(PeerId(peer), shell.title.clone())
+                        .for_topic(MsgId(shell.topic_root_id));
                     let (_, _, w, h) = shell.normal_body;
                     window.width = w.max(WINDOW_SHELL_MIN_WIDTH) as f32;
                     window.height = h.max(WINDOW_SHELL_MIN_HEIGHT) as f32;

@@ -136,6 +136,8 @@ pub struct IncomingMessageNotification {
     pub reaction_emoji: Option<String>,
     /// Poll option answer text when `notification_type == PollVote`.
     pub poll_vote_option: Option<String>,
+    /// Who reacted or voted is not named (`ReactionsNotifySettings::showPreviewsCurrent`).
+    pub hides_reaction_sender: bool,
     /// Whether the sender is blocked (`notifyBy->isBlocked()`).
     pub sender_blocked: bool,
     /// Whether the current user is a member of the channel (`channel->amIn()`).
@@ -179,6 +181,7 @@ impl Default for IncomingMessageNotification {
             stars_per_message: 0,
             reaction_emoji: None,
             poll_vote_option: None,
+            hides_reaction_sender: false,
             sender_blocked: false,
             am_in_chat: true,
         }

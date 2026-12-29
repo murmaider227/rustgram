@@ -911,13 +911,9 @@ impl StoriesStrip {
             let profile = backend.peer_profile(PeerId(elem.id as i64));
             paint_avatar_circle_faded(&faded, center, radius, &profile, lerp(9.0, 14.5), 1.0);
             if name_opacity > 0.0 {
-                faded.text(
-                    Pos2::new(full_center.x, full.top() + m.full_name_top + 6.0),
-                    Align2::CENTER_CENTER,
-                    truncate_short_name(&elem.name, 9),
-                    FontId::proportional(11.0),
-                    palette.window_bold_fg.gamma_multiply(name_opacity),
-                );
+                let color = palette.window_bold_fg.gamma_multiply(name_opacity);
+                let at = Pos2::new(full_center.x, full.top() + m.full_name_top + 6.0);
+                paint_name_under_userpic(&faded, at, name_under_userpic(&faded, m, elem, color));
             }
         }
     }
@@ -1041,13 +1037,8 @@ impl StoriesStrip {
             } else {
                 palette.window_sub_text_fg
             };
-            painter.text(
-                Pos2::new(center.x, name_y + 6.0),
-                Align2::CENTER_CENTER,
-                truncate_short_name(&elem.name, 9),
-                FontId::proportional(11.0),
-                name_color,
-            );
+            let name = name_under_userpic(painter, &self.metrics, elem, name_color);
+            paint_name_under_userpic(painter, Pos2::new(center.x, name_y + 6.0), name);
 
             let item_resp = item_resp.on_hover_text(profile.name.clone());
             // The place for an own story that is not there yet (`Stories::List::clicks`).
@@ -1468,12 +1459,36 @@ pub fn format_tooltip_summary(summary: &TooltipSummary) -> String {
     }
 }
 
-fn truncate_short_name(name: &str, max_chars: usize) -> String {
-    let count = name.chars().count();
-    if count <= max_chars {
-        name.to_owned()
-    } else {
-        let prefix: String = name.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{prefix}…")
+/// The name under a userpic of the expanded strip (`List::validateName`): "My Story" for the own
+/// one, or its name where that does not fit.
+pub(crate) fn name_under_userpic(
+    painter: &Painter,
+    metrics: &StoriesStripMetrics,
+    elem: &DialogStoryElement,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let font = FontId::proportional(11.0);
+    let space = painter
+        .layout_no_wrap(" ".to_owned(), font.clone(), color)
+        .size()
+        .x;
+    // `AvailableNameWidth`
+    let width = metrics.single_full_width() - 2.0 * space;
+    if elem.mine {
+        let my = tg_lang::tr::lng_stories_my_name();
+        let my = painter.layout_no_wrap(my, font.clone(), color);
+        if my.size().x <= width {
+            return my;
+        }
     }
+    let mut job = egui::text::LayoutJob::simple_singleline(elem.name.clone(), font, color);
+    job.wrap.max_width = width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
+}
+
+fn paint_name_under_userpic(painter: &Painter, center: Pos2, name: std::sync::Arc<egui::Galley>) {
+    let at = center - name.size() / 2.0;
+    painter.galley(at, name, Color32::PLACEHOLDER);
 }

@@ -203,6 +203,7 @@ impl Build for HistoryMessage {
             preview_thumb: None,
             preview_colored_len: 0,
             preview_spoilers: Vec::new(),
+            preview_italic: false,
             quote_text: None,
         });
         self
@@ -225,6 +226,7 @@ fn album(first_id: i32, photos: &[Photo]) -> HistoryMedia {
                 stripped_thumb: None,
                 fallback_rgb: ([0x55, 0x66, 0x77], [0x22, 0x2A, 0x33]),
                 video_duration_secs: None,
+                is_gif: false,
                 label: file.to_owned(),
             })
             .collect(),

@@ -358,6 +358,40 @@ fn a_video_starts_with_the_volume_and_speed_of_now() {
     assert_eq!(player.speed(), 2.0);
 }
 
+/// Its sound would begin in the call when its data comes.
+#[test]
+fn a_video_that_waits_for_data_is_paused_by_a_call() {
+    use tg_audio::MixerCore;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    generate_test_mp4(&path, 160, 90, 1, true).expect("mp4");
+    let video = std::fs::read(&path).expect("mp4");
+    let window = Window::new(vec![item(1, MediaItemKind::Video)], video);
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    let mixer = Arc::new(Mutex::new(MixerCore::new()));
+    let output = crate::media::video_sound::VideoSoundOutput::new(mixer, None);
+    let overlay = &mut harness.state_mut().overlay;
+    overlay.set_video_sound_output(Some(output));
+    step_until(&mut harness, "the video", |v| v.overlay.has_video_sound());
+    let overlay = &mut harness.state_mut().overlay;
+    let state = |overlay: &mut MediaOverlayWidget| {
+        let super::ActiveContent::Video { player, .. } = &mut overlay.content else {
+            panic!("no video");
+        };
+        (player.is_paused(), player.is_paused_by_user())
+    };
+    if let super::ActiveContent::Video { player, .. } = &mut overlay.content {
+        player.seek(0, Some(100)).expect("the start");
+        player.start(100);
+    }
+    assert_eq!(state(overlay), (true, false), "it waits");
+    overlay.set_in_call(true);
+    assert!(state(overlay).1, "it does not begin in the call");
+    overlay.set_in_call(false);
+    assert!(!state(overlay).1, "and goes on after it");
+}
+
 /// The small pictures go with the viewer, and one that did not come is asked for the next time.
 #[test]
 fn a_closed_viewer_keeps_no_pictures_of_the_album() {

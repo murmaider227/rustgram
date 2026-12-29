@@ -602,10 +602,10 @@ fn a_failed_voice_send_is_shown_not_swallowed() {
         1,
         "the voice message was sent once"
     );
-    // `sendMessageFail`'s fallback shows the error type; a sentence says what it means.
+    // `sendMessageFail`'s fallback shows the error type; a sentence says whom it is about.
     assert_eq!(
         harness.state().widget.active_toast(),
-        Some("This person doesn't accept voice messages.")
+        Some("Account B doesn't accept voice messages.")
     );
     // The bubble stays in the chat marked failed (tdesktop keeps a failed item for a resend).
     let st = harness.state();

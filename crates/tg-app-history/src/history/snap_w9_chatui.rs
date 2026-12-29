@@ -190,6 +190,7 @@ fn tgb3136_previews() {
         sender_name: None,
         text: text.to_owned(),
         text_spoilers: spoilers.clone(),
+        text_italic: false,
         time: row.last_message_time,
         send_state: row.send_state,
         archived: false,
@@ -204,6 +205,7 @@ fn tgb3136_previews() {
         sender_name: String::new(),
         preview: text.to_owned(),
         preview_spoilers: spoilers,
+        preview_italic: false,
     };
     let now = row.last_message_time;
     let mut harness = builder(Vec2::new(420.0, 200.0)).build_ui(move |ui| {

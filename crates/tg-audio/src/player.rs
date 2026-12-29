@@ -935,6 +935,40 @@ impl PlayerInstance {
         }
     }
 
+    /// The messages that `is_gone` names were deleted: what plays of them stops and is forgotten
+    /// (`Instance::stopAndClear`), a song that waited for it stays silent, and no playlist leads to
+    /// one of them. Returns whether something stopped.
+    pub fn forget_deleted(&mut self, is_gone: impl Fn(&AudioMsgId) -> bool) -> bool {
+        let mut stopped = false;
+        for audio_type in [AudioType::Voice, AudioType::Song] {
+            let current = self.current(audio_type);
+            let order = self.order_mode;
+            let Some(slot) = self.slot_mut(audio_type) else {
+                continue;
+            };
+            if !current.is_valid() || !is_gone(&current) {
+                let count = slot.navigator.entries.len();
+                let mut entries = std::mem::take(&mut slot.navigator.entries);
+                entries.retain(|entry| !is_gone(&entry.id));
+                if entries.len() == count {
+                    slot.navigator.entries = entries;
+                } else {
+                    slot.navigator.set_entries(entries, &slot.current, order);
+                }
+                continue;
+            }
+            *slot = SlotData::new(audio_type);
+            if let Ok(mut mixer) = self.mixer.lock() {
+                mixer.stop_with_state(current, PlaybackState::Stopped);
+            }
+            self.place.forget_all_waiting();
+            self.events.push(PlayerEvent::Stopped(audio_type));
+            self.events.push(PlayerEvent::TracksFinished(audio_type));
+            stopped = true;
+        }
+        stopped
+    }
+
     /// Stops both Song and Voice playback (`Instance::stopAndClose`).
     pub fn stop_and_close(&mut self) {
         self.stop(AudioType::Song, false);

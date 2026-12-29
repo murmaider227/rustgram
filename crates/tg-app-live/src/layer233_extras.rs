@@ -559,6 +559,12 @@ pub(crate) fn direct_read_locally(
     max_id: MsgId,
     left: Option<i32>,
 ) {
+    if let Some(channel) = to_data_peer(monoforum_peer_id).to_channel() {
+        let person = to_data_peer(sublist_peer_id);
+        write_session(live, |s| {
+            s.read_direct_messages(channel, person, to_data_msg(max_id), left);
+        });
+    }
     with_state(live, |st| {
         if let Some(sub) = st
             .monoforum_sublists
@@ -718,6 +724,12 @@ impl LiveSession {
         monoforum_peer_id: PeerId,
         resp: tl_enums::messages::SavedDialogs,
     ) -> Result<Vec<MonoforumSublist>, String> {
+        // The row of the channel and the badge count the same people.
+        let channel = to_data_peer(monoforum_peer_id);
+        write_session(self, |s| {
+            tg_api::saved::apply_tl_saved_dialogs(s, channel.to_channel(), &resp, false);
+            s.topics_counted(channel);
+        });
         let (dialogs, messages, chats, users) = match resp {
             tl_enums::messages::SavedDialogs::SavedDialogs(d) => {
                 (d.dialogs, d.messages, d.chats, d.users)
