@@ -1025,6 +1025,7 @@ impl HistoryWidget {
                     self.show_slow_mode_note(remaining, now_secs);
                 }
                 ComposeEvent::PlaceNotReady => self.show_toast(STILL_LOADING, now_secs),
+                ComposeEvent::RecordingForbidden(note) => self.show_toast(note, now_secs),
                 ComposeEvent::VoiceCaptureUnavailable => {
                     self.show_toast(tg_lang::tr::lng_record_audio_problem(), now_secs);
                 }

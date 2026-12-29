@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod file;
+mod gift_offer;
 pub mod html;
 pub mod html_and_json;
 pub mod json;

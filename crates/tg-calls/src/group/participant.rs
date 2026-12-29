@@ -4,6 +4,7 @@
 //! (`GroupCallParticipant`, `LastSpokeTimes`, `enqueueUpdate`, `processQueuedUpdates`,
 //! `applyParticipantsSlice`, `applyLastSpoke`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::group::video::ParticipantVideoParams;
@@ -12,6 +13,10 @@ use crate::types::{
     CallId, GroupCallInfo, GroupCallObject, GroupCallParticipantData, PeerId, UnixTime,
     UpdateGroupCallParticipants,
 };
+
+/// How long the server is not asked again for a speaker it did not name (0b3294db stops there
+/// only the endless loop; every sound of the speaker would ask again).
+const ASK_UNKNOWN_SPEAKER_AGAIN_MS: u64 = 10_000;
 
 /// Timestamps (in monotonic milliseconds) of a participant's most recent audio activity.
 ///
@@ -190,6 +195,8 @@ pub struct ParticipantsList {
     can_change_messages_enabled: bool,
     invite_link: String,
     unknown_spoken_ssrcs: HashMap<u32, LastSpokeTimes>,
+    /// Who the server was asked for, and when.
+    asked_ssrcs: HashMap<u32, u64>,
 }
 
 impl ParticipantsList {
@@ -221,6 +228,7 @@ impl ParticipantsList {
             can_change_messages_enabled: true,
             invite_link: String::new(),
             unknown_spoken_ssrcs: HashMap::new(),
+            asked_ssrcs: HashMap::new(),
         }
     }
 
@@ -469,7 +477,13 @@ impl ParticipantsList {
         let mut events = ParticipantsListEvents::default();
         let Some(&peer_id) = self.peer_by_audio_ssrc.get(&ssrc) else {
             self.unknown_spoken_ssrcs.insert(ssrc, when);
-            events.unknown_ssrcs_to_resolve.push(ssrc);
+            self.asked_ssrcs.retain(|_, asked_ms| {
+                asked_ms.saturating_add(ASK_UNKNOWN_SPEAKER_AGAIN_MS) > now_ms
+            });
+            if let Entry::Vacant(ask) = self.asked_ssrcs.entry(ssrc) {
+                ask.insert(now_ms);
+                events.unknown_ssrcs_to_resolve.push(ssrc);
+            }
             return events;
         };
 
@@ -530,6 +544,7 @@ impl ParticipantsList {
         for &ssrc in resolved_ssrcs {
             if let Some(when) = self.unknown_spoken_ssrcs.remove(&ssrc)
                 && (when.voice_ms > 0 || when.anything_ms > 0)
+                && self.peer_by_audio_ssrc.contains_key(&ssrc)
             {
                 let sub = self.apply_last_spoke(ssrc, when, now_ms);
                 events.participant_updates.extend(sub.participant_updates);

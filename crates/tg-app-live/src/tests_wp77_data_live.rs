@@ -575,11 +575,13 @@ fn a_visible_mention_is_read_and_the_mentions_counter_drops() {
     let reqs = rpc.recorded_decoded::<tl_fns::channels::ReadMessageContents>();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].id, vec![60]);
-    let still_mentioned = live.read_session(|s| {
-        s.message(DataFullMsgId::new(data_peer, DataMsgId(60)))
-            .is_some_and(|m| m.flags.contains(MessageFlags::MENTIONS_ME))
+    let seen = live.read_session(|s| {
+        let id = DataFullMsgId::new(data_peer, DataMsgId(60));
+        let msg = s.message(id).expect("the message");
+        // It still is about this account: a keyboard for those it mentions stays theirs.
+        msg.mentions_me() && !msg.has_unread_mention()
     });
-    assert!(!still_mentioned);
+    assert!(seen);
 
     // Seeing it again sends nothing more.
     let again = live

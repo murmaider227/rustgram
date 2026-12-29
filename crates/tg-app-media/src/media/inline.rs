@@ -269,6 +269,16 @@ impl InlinePlayback {
         entry.texture_stale = true;
     }
 
+    /// Forgets a streamed clip that failed to load: the next frame opens it again.
+    pub fn retry_failed(&mut self, id: MediaItemId) {
+        let failed = self.entries.get(&id).is_some_and(|entry| {
+            matches!(&entry.reader, Some(ClipSource::Streamed(clip)) if clip.error().is_some())
+        });
+        if failed {
+            self.entries.remove(&id);
+        }
+    }
+
     /// Returns the stream-relative position (`frameRealTime`) of the frame shown for `id`.
     #[must_use]
     pub fn item_position_ms(&self, id: MediaItemId) -> Option<i64> {

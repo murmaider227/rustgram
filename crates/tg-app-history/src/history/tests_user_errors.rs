@@ -829,3 +829,38 @@ fn stashed_files_keep_their_timer() {
     assert_eq!(backend.requests.len(), 2);
     assert!(backend.requests.iter().all(|r| r.ttl_seconds == Some(10)));
 }
+
+/// `History::itemRemoved`: the buttons of a bot go with the message they came with (27280aa5).
+#[test]
+fn a_bot_keyboard_goes_with_its_message() {
+    use crate::bots::mock::build_demo_reply_keyboard;
+    let (mut backend, peer, info) = backend();
+    let mut message = backend
+        .inner
+        .send_message(
+            peer,
+            SendMessageRequest {
+                text: TextWithEntities::simple("Choose"),
+                reply_to: None,
+                silent: false,
+            },
+        )
+        .expect("a message");
+    message.extra.reply_markup = Some(build_demo_reply_keyboard(true, false, false, false));
+    let (id, other) = (message.id, MsgId(message.id.0 - 1));
+    let mut widget = HistoryWidget::new();
+    widget.active_peer = peer;
+    widget
+        .inner
+        .load_peer(peer, MsgId::SHOW_AT_END, &backend, info.summary.kind);
+    let ctx = egui::Context::default();
+    for (update, shown) in [
+        (HistoryLiveUpdate::MessageEdited(Box::new(message)), true),
+        (HistoryLiveUpdate::MessagesDeleted(vec![other]), true),
+        (HistoryLiveUpdate::MessagesDeleted(vec![id]), false),
+    ] {
+        backend.updates.push(update);
+        widget.sync_live_history_updates(peer, &info, &mut backend, &ctx);
+        assert_eq!(widget.reply_keyboard().has_markup(), shown);
+    }
+}

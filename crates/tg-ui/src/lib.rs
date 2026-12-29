@@ -34,6 +34,7 @@ pub mod peer_color;
 pub mod platform;
 pub mod premium_sold;
 pub mod quote_bar;
+pub mod script_fonts;
 #[cfg(any(test, feature = "soft-raster"))]
 pub mod soft_raster;
 pub mod spoiler_line;

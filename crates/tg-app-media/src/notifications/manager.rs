@@ -274,6 +274,8 @@ pub struct RenderedNotification {
     pub options: NotificationDisplayOptions,
     /// Optional temporary PNG avatar path for native Windows toasts.
     pub image_path: Option<PathBuf>,
+    /// The chat is Saved Messages, which has a picture of its own.
+    pub is_self: bool,
     /// Fallback initials for custom in-app popups.
     pub initials: String,
     /// Fallback avatar RGB tint for custom in-app popups.
@@ -2169,6 +2171,7 @@ impl NotificationSystem {
             None => (initials_from_title(&item.chat_title), [0x40, 0xA7, 0xE3]),
         };
 
+        let is_self = peer_info.as_ref().is_some_and(|peer| peer.is_self);
         let image_path = if self.manager_type == ManagerType::Native {
             let key = if options.hide_name_and_photo {
                 UserpicKey::HIDDEN_PLACEHOLDER
@@ -2180,7 +2183,8 @@ impl NotificationSystem {
             };
             // `CachedUserpics::get(key, peer, view)`: the peer's photo once it is loaded, its
             // empty userpic until then; a hidden sender gets the app placeholder.
-            let photo = (!options.hide_name_and_photo)
+            // Saved Messages have the bookmark, never the photo of the account (`GenerateUserpic`).
+            let photo = (!options.hide_name_and_photo && !is_self)
                 .then(|| self.userpic_photos.as_ref().and_then(|f| f(item.peer_id.0)))
                 .flatten();
             let key = photo.as_ref().map_or(key, |p| {
@@ -2210,6 +2214,7 @@ impl NotificationSystem {
             message,
             options,
             image_path,
+            is_self,
             initials,
             avatar_rgb,
             collapsed_count,
@@ -2256,6 +2261,7 @@ impl NotificationSystem {
                 title: rendered.title.clone(),
                 subtitle: rendered.subtitle.clone(),
                 message: rendered.message.clone(),
+                is_self: rendered.is_self,
                 initials: rendered.initials.clone(),
                 avatar_rgb: rendered.avatar_rgb,
                 hide_name_and_photo: rendered.options.hide_name_and_photo,

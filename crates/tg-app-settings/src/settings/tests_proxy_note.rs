@@ -18,8 +18,6 @@ fn notes(core: CoreSettings, state: AdvancedState) -> usize {
     let mut h = Harness::builder()
         .with_size(Vec2::new(480.0, 1200.0))
         .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-        // `InputField` gives its fields no accessible name yet.
-        .with_accessibility_check(false)
         .build_ui_state(
             move |ui, (core, state): &mut (CoreSettings, AdvancedState)| {
                 render_proxy_editor(

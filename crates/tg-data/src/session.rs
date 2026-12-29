@@ -841,6 +841,7 @@ impl Session {
                 && chat_history.in_chat_list
             {
                 chat_history.in_chat_list = false;
+                self.unpin_everywhere(chat_peer_id);
                 self.sync_dialog_lists(chat_peer_id);
             }
             self.changes
@@ -1323,14 +1324,11 @@ impl Session {
             let had_media_unread = msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD);
             let had_mention = msg.has_unread_mention();
             let had_reaction = msg.flags.contains(MessageFlags::HAS_UNREAD_REACTION);
-            if had_media_unread || msg.mentions_me() || had_reaction {
+            if had_media_unread || had_reaction {
                 // Match `HistoryItem::markContentsRead` (`history/history_item.cpp:1939-2013`)
                 // and `HistoryUnreadThings::Proxy::erase` (`history/history_unread_things.cpp:135-145`).
-                msg.flags.remove(
-                    MessageFlags::MEDIA_IS_UNREAD
-                        | MessageFlags::MENTIONS_ME
-                        | MessageFlags::HAS_UNREAD_REACTION,
-                );
+                msg.flags
+                    .remove(MessageFlags::MEDIA_IS_UNREAD | MessageFlags::HAS_UNREAD_REACTION);
                 if had_reaction && let Some(reactions) = msg.reactions.as_mut() {
                     for rr in &mut reactions.recent_reactors {
                         rr.unread = false;
@@ -2198,6 +2196,60 @@ impl Session {
         };
 
         self.sync_pinned_indices(filter_id, archived, &affected);
+    }
+
+    /// A chat that leaves the lists keeps no pin in any of them (`Session::removeChatListEntry`).
+    pub fn unpin_everywhere(&mut self, peer_id: PeerId) {
+        for (filter_id, _) in self.pinned_places(peer_id) {
+            self.set_pinned(DialogKey::History(peer_id), filter_id, false);
+        }
+    }
+
+    /// Takes [`Self::unpin_everywhere`] back: the chat could not be left.
+    pub fn pin_back(&mut self, peer_id: PeerId, places: &[(FilterId, usize)]) {
+        let key = DialogKey::History(peer_id);
+        let archived = self.is_in_archive(peer_id);
+        for &(filter_id, place) in places {
+            let mut order = self.pinned_beside(peer_id, filter_id);
+            if !order.contains(&key) {
+                order.insert(place.min(order.len()), key);
+                self.apply_pinned_list(filter_id, archived && filter_id == 0, order);
+            }
+        }
+    }
+
+    /// Where the chat is pinned: the lists and its places in them.
+    #[must_use]
+    pub fn pinned_places(&self, peer_id: PeerId) -> Vec<(FilterId, usize)> {
+        let key = DialogKey::History(peer_id);
+        let folders = self.filters.list().iter().map(|filter| filter.id);
+        std::iter::once(0)
+            .chain(folders.filter(|id| *id != 0))
+            .filter_map(|filter_id| {
+                let order = self.pinned_beside(peer_id, filter_id);
+                let place = order.iter().position(|pinned| *pinned == key)?;
+                Some((filter_id, place))
+            })
+            .collect()
+    }
+
+    /// The pinned chats of the list `filter_id` that `peer_id` belongs to.
+    fn pinned_beside(&self, peer_id: PeerId, filter_id: FilterId) -> Vec<DialogKey> {
+        let pinned = match filter_id {
+            0 if self.is_in_archive(peer_id) => self.archive.chats_list.pinned(),
+            0 => self.main_list.pinned(),
+            _ => match self.filters.chats_list(filter_id) {
+                Some(list) => list.pinned(),
+                None => return Vec::new(),
+            },
+        };
+        pinned.order().to_vec()
+    }
+
+    fn is_in_archive(&self, peer_id: PeerId) -> bool {
+        self.histories
+            .get(&peer_id)
+            .is_some_and(History::is_archived)
     }
 
     /// Appends `key` to the pinned list in server order when `pinned == true` (instead of

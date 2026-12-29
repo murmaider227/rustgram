@@ -396,9 +396,6 @@ impl PasscodeLockWidget {
                 .show(ui)
             })
             .inner;
-        ui.ctx().accesskit_node_builder(field.id, |node| {
-            node.set_label(strings.passcode_placeholder());
-        });
         if field.changed() {
             self.error.clear();
             self.field_error = false;

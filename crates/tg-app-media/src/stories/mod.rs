@@ -1035,6 +1035,12 @@ impl AppStoriesHost {
         self.viewer.is_open() || self.composer.is_some() || self.drafts_box.is_some()
     }
 
+    /// Whether the window may not be captured: the open story forbids forwarding.
+    #[must_use]
+    pub fn needs_screenshot_protection(&self) -> bool {
+        self.viewer.needs_screenshot_protection(&self.store)
+    }
+
     /// Opens the [`StoryDraftsBox`] modal.
     pub fn open_drafts(&mut self, choosing_media: bool) {
         self.load_drafts();

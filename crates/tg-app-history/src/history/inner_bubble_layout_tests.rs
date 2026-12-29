@@ -192,3 +192,61 @@ fn channel_reactions_wrap_and_never_cover_views_and_time() {
         assert!(l.bottom_info_rect.y + l.bottom_info_rect.height <= bubble_bottom);
     });
 }
+
+/// `Document::countOptimalSize`: no button on what may not be transcribed, and the bubble is
+/// narrower without it (TGB-3188).
+#[test]
+fn a_voice_message_has_the_transcribe_button_only_where_it_can_be_used() {
+    use crate::history::backend::VoiceAttachment;
+    let voice = |duration_secs, ttl_seconds| {
+        let mut msg = message(1, 77, "");
+        msg.media = Some(HistoryMedia::Voice(VoiceAttachment {
+            duration_secs,
+            waveform_5bit: Vec::new(),
+            size_bytes: 1_000,
+            is_unread: false,
+            transcription: None,
+        }));
+        msg.extra.ttl_seconds = ttl_seconds;
+        msg
+    };
+    let free = TranscribeLimitsView::default();
+    let without = TranscribeLimitsView {
+        trials_offered: false,
+        ..free
+    };
+    let boosted = TranscribeLimitsView {
+        free_here: true,
+        ..without
+    };
+    let premium = TranscribeLimitsView {
+        is_premium: true,
+        ..without
+    };
+    for (limits, msg, is_scheduled, wanted) in [
+        (free, voice(300, None), false, true),
+        (free, voice(301, None), false, false),
+        (without, voice(5, None), false, false),
+        (boosted, voice(5, None), false, true),
+        (premium, voice(301, None), false, true),
+        (premium, voice(5, Some(i32::MAX)), false, false),
+        (premium, voice(5, None), true, false),
+    ] {
+        let mut state = VoicePlaybackState {
+            transcribe_limits: limits,
+            ..VoicePlaybackState::default()
+        };
+        assert_eq!(state.sync_transcribe_button(&msg, is_scheduled), wanted);
+        assert_eq!(state.no_transcribe.contains(&msg.id), !wanted);
+    }
+
+    let width = |button: Option<i32>| {
+        let media = build_media_input(&voice(5, None), false, false, 0, 60, 60, button);
+        let media = media.expect("a voice message");
+        let layout = media.layout(1_000, false, false, &FontMetrics::default());
+        layout.optimal_size.width
+    };
+    let button = tg_history::consts::HISTORY_TRANSCRIBE_SIZE.width
+        + tg_history::consts::HISTORY_TRANSCRIBE_SKIP;
+    assert_eq!(width(Some(0)) - width(None), button);
+}

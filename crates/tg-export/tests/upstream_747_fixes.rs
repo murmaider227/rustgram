@@ -19,7 +19,7 @@ use tg_export::data::{
 use tg_export::output::OutputFormat;
 use tg_export::output::html::MESSAGES_IN_FILE;
 use tg_export::settings::{Environment, ExportTypes, Settings};
-use tg_export::stand_in::{InputPeer, UserId};
+use tg_export::stand_in::{CreditsAmount, CreditsType, InputPeer, UserId};
 use tg_tl::types::InputPeerUser;
 
 static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(1);
@@ -314,4 +314,81 @@ async fn reply_links_with_non_monotonic_ids_across_files() {
             "same-file link for {local}:\n{page3}"
         );
     }
+}
+
+fn gift_offer(id: i32, out: bool, outcome: bool, change: fn(&mut ServiceAction)) -> Message {
+    let mut action = ServiceAction::StarGift {
+        gift_id: 5058,
+        stars: 0,
+        title: "Unique <Cap>".to_owned(),
+        num: 7,
+        text: Vec::new(),
+        anonymous: false,
+        limited: true,
+        offer_price: CreditsAmount::new(40, 500_000_000, CreditsType::Stars),
+        offer_expire_at: 1_704_153_600,
+        offer: true,
+        offer_accepted: false,
+        offer_declined: false,
+        offer_expired: false,
+        offer_outcome: outcome,
+    };
+    change(&mut action);
+    Message {
+        id,
+        date: 1_703_984_280,
+        out,
+        from_id: user(if out { SELF_ID } else { PEER_ID }, "", false, false).id(),
+        action,
+        ..Default::default()
+    }
+}
+
+/// tdesktop `52fdd40b`: an offer to buy a gift is no gift of 0 Stars.
+#[tokio::test]
+async fn an_offer_for_a_gift_is_exported_as_an_offer() {
+    let messages = || {
+        vec![
+            gift_offer(1, false, false, |_| {}),
+            gift_offer(2, true, false, |action| {
+                if let ServiceAction::StarGift { offer_accepted, .. } = action {
+                    *offer_accepted = true;
+                }
+            }),
+            gift_offer(3, false, true, |_| {}),
+            gift_offer(4, true, true, |action| {
+                if let ServiceAction::StarGift { offer_expired, .. } = action {
+                    *offer_expired = true;
+                }
+            }),
+        ]
+    };
+    let dir = export_bot_chat("offer_html", OutputFormat::Html, messages()).await;
+    let html = fs::read_to_string(dir.join("messages.html")).expect("messages.html");
+    let _ = fs::remove_dir_all(&dir);
+    for wanted in [
+        "An offer to buy Unique &lt;Cap&gt; #7 for 40.5 stars. This offer expires on ",
+        "You offered 40.5 stars for Unique &lt;Cap&gt; #7. This offer was accepted.",
+        "Cinder rejected your offer to buy Unique &lt;Cap&gt; #7 for 40.5 stars.",
+        "The offer from Cinder to buy your Unique &lt;Cap&gt; #7 for 40.5 stars has expired.",
+    ] {
+        assert!(html.contains(wanted), "{wanted}\n{html}");
+    }
+    assert!(!html.contains("a gift of 0"), "{html}");
+
+    let dir = export_bot_chat("offer_json", OutputFormat::Json, messages()).await;
+    let raw = fs::read_to_string(dir.join("result.json")).expect("result.json");
+    let _ = fs::remove_dir_all(&dir);
+    let json: Value = serde_json::from_str(&raw).expect("valid JSON");
+    let offer = &json["messages"][1];
+    assert_eq!(offer["action"], "star_gift_purchase_offer");
+    assert_eq!(offer["price_amount_whole"], "40");
+    assert_eq!(offer["price_amount_nano"], "500000000");
+    assert_eq!(offer["price_currency"], "Stars");
+    assert_eq!(offer["expires"], 1_704_153_600);
+    assert_eq!(offer["accepted"], true);
+    assert_eq!(offer["declined"], false);
+    let ended = &json["messages"][3];
+    assert_eq!(ended["action"], "star_gift_purchase_offer_declined");
+    assert_eq!(ended["expired"], true);
 }

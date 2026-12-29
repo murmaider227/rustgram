@@ -102,6 +102,7 @@ impl HistoryMediaRuntime {
             return;
         }
         let item = media_item_id_for_msg(msg_id);
+        self.inline.retry_failed(item);
         if self.unmuted_round_msg == Some(msg_id) {
             tracing::debug!(msg = msg_id.0, "round video click: toggle pause");
             let _ = self

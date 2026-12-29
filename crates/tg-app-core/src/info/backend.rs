@@ -1233,6 +1233,12 @@ pub trait InfoBackend: Send {
     /// Returns the full profile for `peer_id`, if present.
     fn peer_profile(&self, peer_id: PeerId) -> Option<PeerProfile>;
 
+    /// The first name of a person whose client the server calls insecure
+    /// (`UserData::unofficialSecurityRisk`): their profile warns of it.
+    fn unofficial_client_of(&self, _peer_id: PeerId) -> Option<String> {
+        None
+    }
+
     /// The own account as a person: [`Self::peer_profile`] of it is the chat Saved Messages. What
     /// is not here yet is asked for in the background (`updateFullForced`).
     fn own_profile(&self) -> Option<OwnProfile> {

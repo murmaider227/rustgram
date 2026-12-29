@@ -1320,6 +1320,7 @@ mod tests {
             title: "Support Desk".to_owned(),
             subtitle: None,
             message: format!("Message {msg_id}"),
+            is_self: false,
             initials: "SD".to_owned(),
             avatar_rgb: [0x40, 0xA7, 0xE3],
             hide_name_and_photo: false,

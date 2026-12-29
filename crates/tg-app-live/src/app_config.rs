@@ -187,6 +187,7 @@ pub fn start(live: &LiveSession) {
     let session = Arc::downgrade(live.runtime().session());
     let bridge = Arc::downgrade(live.bridge_state());
     let cache = Arc::downgrade(&live.cache);
+    let transcribes = Arc::downgrade(&live.transcribes);
     handle.spawn(async move {
         let mut updates = updates;
         let mut config = AppConfigSync::default();
@@ -227,6 +228,11 @@ pub fn start(live: &LiveSession) {
                     cache.paid_reactions = paid_reaction_max(&config.values);
                     cache.topics_pinned_limit = topics_pinned_limit(&config.values);
                     cache.age_check = yes(&config.values, "need_age_video_verification");
+                }
+                if let Some(transcribes) = transcribes.upgrade()
+                    && let Ok(mut state) = transcribes.lock()
+                {
+                    state.read_app_config(&config.values);
                 }
                 if changed {
                     bridge.mark_views_changed();

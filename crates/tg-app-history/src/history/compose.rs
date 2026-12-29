@@ -359,6 +359,8 @@ pub enum ComposeEvent {
     SuggestPost,
     /// Something would be recorded for a place that is not loaded yet.
     PlaceNotReady,
+    /// Voice or round video messages are forbidden here: the note says by whom.
+    RecordingForbidden(String),
     /// The mic button was pressed but no microphone could start (`lng_record_audio_problem`).
     VoiceCaptureUnavailable,
 }
@@ -654,6 +656,21 @@ impl ComposeControls {
             self.focus_after_box = true;
         }
         self.pending_shortcut = None;
+    }
+
+    /// Why nothing may be recorded here for `mode` (`Controls::RecordRestrictionError`).
+    fn recording_forbidden(
+        &self,
+        mode: RecordButtonMode,
+        peer_id: PeerId,
+        backend: Option<&dyn HistoryBackend>,
+    ) -> Option<String> {
+        let thread = self.place.map(|place| place.thread);
+        let rights = backend?.file_send_rights(peer_id, thread);
+        match mode {
+            RecordButtonMode::Voice => rights.voice,
+            RecordButtonMode::RoundVideo => rights.round,
+        }
     }
 
     /// Whether something is being recorded.
@@ -2298,10 +2315,16 @@ impl ComposeControls {
                 events.push(ComposeEvent::PlaceNotReady);
             }
         } else {
+            // Before, not once it is recorded.
+            let forbidden = (send_resp.drag_started() || send_resp.clicked())
+                .then(|| self.recording_forbidden(self.record_mode, peer_id, backend))
+                .flatten();
             match self.record_mode {
                 RecordButtonMode::Voice => {
                     paint_mic_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
-                    if slow_mode_remaining_secs > 0 && (send_resp.drag_started() || send_resp.clicked())
+                    if let Some(note) = forbidden {
+                        events.push(ComposeEvent::RecordingForbidden(note));
+                    } else if slow_mode_remaining_secs > 0 && (send_resp.drag_started() || send_resp.clicked())
                     {
                         // `showSlowmodeError`: before, not once it is recorded.
                         events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
@@ -2330,7 +2353,9 @@ impl ComposeControls {
                 }
                 RecordButtonMode::RoundVideo => {
                     paint_round_video_icon(ui.painter(), send_rect.center(), colors.accent);
-                    if slow_mode_remaining_secs > 0 && send_resp.clicked() {
+                    if let Some(note) = forbidden {
+                        events.push(ComposeEvent::RecordingForbidden(note));
+                    } else if slow_mode_remaining_secs > 0 && send_resp.clicked() {
                         events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
                     } else if send_resp.secondary_clicked() {
                         self.record_mode = RecordButtonMode::Voice;
@@ -2351,7 +2376,18 @@ impl ComposeControls {
                 && !editing
                 && !self.voice_recorder.is_active()
                 && !self.round_video_recorder.active;
+            let records = match shortcut {
+                ComposeShortcut::RecordVoice => Some(RecordButtonMode::Voice),
+                ComposeShortcut::RecordRound => Some(RecordButtonMode::RoundVideo),
+                _ => None,
+            };
+            let forbidden = records
+                .filter(|_| idle && !self.waits_for_place)
+                .and_then(|mode| self.recording_forbidden(mode, peer_id, backend));
             match shortcut {
+                _ if let Some(note) = forbidden => {
+                    events.push(ComposeEvent::RecordingForbidden(note));
+                }
                 ComposeShortcut::Send | ComposeShortcut::SendSilent if has_sendable_content => {
                     if slow_mode_remaining_secs > 0 && !editing {
                         events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));

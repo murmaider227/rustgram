@@ -2017,6 +2017,10 @@ pub enum ServiceAction {
         gift_id: u64,
         /// Star value.
         stars: i64,
+        /// Name of a unique gift, empty for others.
+        title: String,
+        /// Its number among those of this name.
+        num: i32,
         /// Gift caption text parts.
         text: Vec<TextPart>,
         /// Anonymous sender flag.
@@ -2035,6 +2039,8 @@ pub enum ServiceAction {
         offer_declined: bool,
         /// Offer expired flag.
         offer_expired: bool,
+        /// The answer to an offer (or its end), not the offer itself.
+        offer_outcome: bool,
     },
     /// Paid messages refunded.
     PaidMessagesRefunded {
@@ -3091,23 +3097,26 @@ pub fn format_money_amount(amount: i64, currency: &str) -> String {
     fill_amount_and_currency(amount, currency)
 }
 
-/// Formats a nano-Gram amount (exact port of `FormatGramsAmount`).
-pub fn format_grams_amount(nanos: i64) -> String {
-    const NANOS: u64 = NANOS_IN_GRAM as u64;
-    let negative = nanos < 0;
-    let absolute = nanos.unsigned_abs();
-    let whole = absolute / NANOS;
-    let mut fraction = number_to_string(absolute % NANOS, 9, '0');
+/// Formats a number with up to nine digits after the point (exact port of `FormatDecimalAmount`).
+pub fn format_decimal_amount(negative: bool, whole: u64, nano: u64) -> String {
+    let mut fraction = number_to_string(nano, 9, '0');
     while fraction.ends_with('0') {
         fraction.pop();
     }
     let sign = if negative { "-" } else { "" };
-    let suffix = if absolute == NANOS { " Gram" } else { " Grams" };
     if fraction.is_empty() {
-        format!("{sign}{whole}{suffix}")
+        format!("{sign}{whole}")
     } else {
-        format!("{sign}{whole}.{fraction}{suffix}")
+        format!("{sign}{whole}.{fraction}")
     }
+}
+
+/// Formats a nano-Gram amount (exact port of `FormatGramsAmount`).
+pub fn format_grams_amount(nanos: i64) -> String {
+    const NANOS: u64 = NANOS_IN_GRAM as u64;
+    let absolute = nanos.unsigned_abs();
+    let suffix = if absolute == NANOS { " Gram" } else { " Grams" };
+    format_decimal_amount(nanos < 0, absolute / NANOS, absolute % NANOS) + suffix
 }
 
 /// Formats a byte count in English (`B`, `KB`, `MB`) with truncated integer tenths

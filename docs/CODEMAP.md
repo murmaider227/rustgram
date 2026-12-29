@@ -13,7 +13,7 @@ How to look something up:
 3. A missing or wrong description is fixed in the code: edit the file's `//!` doc, then regenerate.
    A feature missing from the index goes into `tools/codemap/features.toml` (how: see its header).
 
-Totals: 48 crates, 2038 Rust files, about 1.4M lines; 16 files without a module doc; 186 of 750 tg-app* source files name no Telegram Desktop file.
+Totals: 48 crates, 2042 Rust files, about 1.4M lines; 16 files without a module doc; 187 of 752 tg-app* source files name no Telegram Desktop file.
 
 Contents: [Feature index](#feature-index) · [Crates](#crates) · [tg-app* crates file by file](#tg-app-crates-file-by-file) · [Other crates file by file](#other-crates-file-by-file) · [Largest files and split points](#largest-files-and-split-points) · [Undocumented files](#undocumented-files)
 
@@ -87,7 +87,7 @@ Terms: `history paging`, `history pagination`, `load slice`, `get history`, `pre
 - `try_load_slice_before()` defined in `crates/tg-app-core/src/history/backend.rs`, `crates/tg-app-live/src/session.rs`; called from `crates/tg-app-core/src/history/places.rs`, `crates/tg-app-history/src/history/inner_place.rs`
 - `load_slice_around()` defined in `crates/tg-app-core/src/history/backend.rs`, `crates/tg-app-history/src/history/mock.rs`, `crates/tg-app-live/src/session.rs`, `crates/tg-app-window/src/mock_session.rs`; called from `crates/tg-app-window/src/window/chat_window_drafts.rs`, `crates/tg-app-window/src/window/chat_window_files.rs`, `crates/tg-app-window/src/window/chat_window_lists.rs`, `crates/tg-app-window/src/window/controller.rs`, `crates/tg-app-window/src/window/field_helpers.rs`
 - `try_load_slice_after()` defined in `crates/tg-app-core/src/history/backend.rs`, `crates/tg-app-live/src/session.rs`; called from `crates/tg-app-core/src/history/places.rs`, `crates/tg-app-history/src/history/inner_place.rs`
-- `crates/tg-app-history/src/history/inner.rs` (7.9k): Virtualized scrollable message list: visible-range layout, sticky userpics, scroll anchoring, preload …
+- `crates/tg-app-history/src/history/inner.rs` (8.0k): Virtualized scrollable message list: visible-range layout, sticky userpics, scroll anchoring, preload …
 - `crates/tg-history/src/list.rs` (960): History list model: ordering, visible range enumeration, Y hit-testing, sticky userpics, scroll anchoring …
 - `crates/tg-api/src/history.rs` (380): History slice loading (around/before/after), unread position, and jump-to-date.
 - `crates/tg-api/src/saved.rs` (700): Saved Messages dialogs, monoforum sublists, saved history pagination, and Saved Messages reaction tags …
@@ -319,7 +319,7 @@ Terms: `typing`, `send action`. tdesktop: `api/api_send_progress.cpp`, `history_
 - `crates/tg-app-history/src/history/compose.rs` (2.9k): Compose controls: multi-line markdown input field, reply/quote/edit/forward (with hide sender/ caption …
 - `crates/tg-app-info/src/dialogs/layout.rs` (2.3k): Dialog row painting, badges, special avatars, typing animation, filter tags, and search highlighting.
 - `crates/tg-app-live/src/ui_rpc_queue.rs` (150): Ordered background queue for requests the UI starts but does not wait for: typing (`messages.setTyping`) …
-- `crates/tg-api/src/convert/dialogs.rs` (560): Dialog, folder, filter, draft, and typing-action TL -> domain conversions.
+- `crates/tg-api/src/convert/dialogs.rs` (570): Dialog, folder, filter, draft, and typing-action TL -> domain conversions.
 - `crates/tg-api/src/messaging.rs` (1.8k): Message sending, editing, deleting, forwarding, inbox read throttling, typing actions, and cloud draft saving.
 - `crates/tg-chat/src/emoji.rs` (1.7k): Recent emoji with usage weights and decay, skin tone variant preferences, multi-language emoji keywords …
 - tests: `crates/tg-app-live/src/tests_nonblocking.rs`, `crates/tg-api/tests/all/messaging_and_sync.rs`, `crates/tg-session/tests/all/actor_concurrency.rs`, `crates/tg-session/tests/all/session_integration.rs`
@@ -516,7 +516,7 @@ Terms: `profile`, `peer info`, `info wrap`, `info section`. tdesktop: `info/prof
 
 Terms: `media viewer`, `overlay`, `pip`, `video playback`. tdesktop: `media/view/media_view_overlay_widget.cpp`, `media/view/media_view_playback_controls.cpp`, `media/view/media_view_pip.cpp`, `media/player/media_player_widget.cpp`, `media/player/media_player_float.cpp`.
 
-- `crates/tg-app-media/src/media/overlay.rs` (3.9k): Fullscreen media viewer overlay for photos, videos, GIFs, and documents.
+- `crates/tg-app-media/src/media/overlay.rs` (4.0k): Fullscreen media viewer overlay for photos, videos, GIFs, and documents.
 - `crates/tg-app-media/src/media/video_playback.rs` (270): Shared video playback plumbing for the media viewer and Picture-in-Picture.
 - `crates/tg-app-media/src/media/mod.rs` (760): Media viewer overlay, video playback controls, Picture-in-Picture, top audio player bar, round-video floating …
 - `crates/tg-app-media/src/media/pip.rs` (810): Picture-in-Picture (PiP) floating video window with aspect-ratio resizing and magnetic edge snapping.
@@ -635,7 +635,7 @@ Terms: `story`, `stories`. tdesktop: `media/stories/media_stories_controller.cpp
 - `crates/tg-app-media/src/stories/media_loader.rs` (580): Story photo decoding (`tg-media`) and video playback (`tg-video::StreamingPlayer`).
 - `crates/tg-app-media/src/stories/mock.rs` (1.9k): In-memory mock implementation of `StoriesBackend`.
 - `crates/tg-app-media/src/stories/mod.rs` (2.6k): Telegram Stories UI subsystem for `tg-app`.
-- `crates/tg-app-media/src/stories/viewer.rs` (2.7k): Fullscreen story viewer overlay over the window.
+- `crates/tg-app-media/src/stories/viewer.rs` (2.8k): Fullscreen story viewer overlay over the window.
 - tests: `crates/tg-app-media/src/stories/tests_w7_strip.rs`, `crates/tg-app-media/tests/story_video_sound.rs`, `crates/tg-app/tests/all/live_tests_story_compose.rs`, `crates/tg-app-live/src/tests_stories_channels_conformance.rs`
 
 ### mini apps and instant view (also: webview, bot web app, instant view)
@@ -670,7 +670,7 @@ Terms: `payment`, `stars`, `gift`, `checkout`, `premium`. tdesktop: `boxes/star_
 
 Terms: `main window`, `window controller`, `main widget`, `layer stack`, `adaptive layout`. tdesktop: `window/window_session_controller.cpp`, `window/main_window.cpp`, `mainwindow.cpp`, `window/window_controller.cpp`, `ui/layers/layer_widget.h`.
 
-- `crates/tg-app-window/src/window/controller.rs` (5.9k): Top-level window controller coordinating Intro, Main, Passcode Lock, Modal Boxes, Media Viewer, ThemeManager …
+- `crates/tg-app-window/src/window/controller.rs` (6.0k): Top-level window controller coordinating Intro, Main, Passcode Lock, Modal Boxes, Media Viewer, ThemeManager …
 - `crates/tg-app-window/src/window/layer_stack.rs` (900): Layer stack hosting for modal boxes, main menu drawer, and toast notifications.
 - `crates/tg-app-core/src/session_api.rs` (750): Unified object-safe session abstraction (`AppSession`) shared by `WindowController`, `MainWidget`, and all …
 - `crates/tg-app-window/src/window/main_widget.rs` (3.5k): Main authenticated shell widget: vertical folders sidebar, dialogs \| main \| third column, resizable …
@@ -904,7 +904,7 @@ ARCHITECTURE.md: High-level API over `tg-mtproto` + `tg-data` (ApiWrap analog): 
 
 ARCHITECTURE.md: Layer-4 thin `rustgram` binary, `TgforkApp` (`app.rs`), startup/CLI/IPC/updater (`startup/`), shell live-host wiring (`live_host/`), compatibility facade (`lib.rs`), and unified `tests/all` integration suite (tdesktop: `main.cpp`, `core/launcher.cpp`, `window/window_controller.cpp`)
 
-32 source files, 127 test files, about 110k lines. Module directories (source files): `src/live/` (1), `src/live_host/` (10), `src/stand_in/` (1), `src/startup/` (17); outside them: 3.
+33 source files, 127 test files, about 110k lines. Module directories (source files): `src/live/` (1), `src/live_host/` (10), `src/stand_in/` (1), `src/startup/` (18); outside them: 3.
 
 ### tg-app-core
 
@@ -928,7 +928,7 @@ ARCHITECTURE.md: Layer-2 chat history view, bubbles, composer, inline media, bot
 
 ARCHITECTURE.md: Layer-1 modal boxes, peer info/profile panes, dialogs list & search, payments/stars/passport UI, channel/boost statistics UI (tdesktop: `boxes/`, `info/`, `dialogs/`, `payments/`, `statistics/`)
 
-135 source files, 19 test files, about 110k lines. Module directories (source files): `src/boxes/` (52), `src/dialogs/` (19), `src/info/` (34), `src/payments/` (21), `src/statistics/` (7); outside them: 2.
+136 source files, 19 test files, about 110k lines. Module directories (source files): `src/boxes/` (52), `src/dialogs/` (19), `src/info/` (35), `src/payments/` (21), `src/statistics/` (7); outside them: 2.
 
 ### tg-app-live
 
@@ -944,7 +944,7 @@ ARCHITECTURE.md: Layer-1 live MTProto/RPC session backend (`LiveSession`, `LiveR
 
 ARCHITECTURE.md: Layer-1 media/overlay/pip/player, stories, 1:1 & group calls UI, webview/mini-app/Instant View UI, notifications, system tray (tdesktop: `media/view`, `stories/`, `calls/`, `webview/`, `window/notifications_*`, `platform/win/tray_win`)
 
-74 source files, 27 test files, about 75k lines. Module directories (source files): `src/calls/` (17), `src/media/` (20), `src/notifications/` (7), `src/stories/` (11), `src/tray/` (4), `src/webview/` (13); outside them: 2.
+74 source files, 27 test files, about 76k lines. Module directories (source files): `src/calls/` (17), `src/media/` (20), `src/notifications/` (7), `src/stories/` (11), `src/tray/` (4), `src/webview/` (13); outside them: 2.
 
 ### tg-app-settings
 
@@ -1044,7 +1044,7 @@ Telegram account and chat data export ("Export Telegram data").
 
 ARCHITECTURE.md: Chat/account data export (JSON and HTML writers + CSS/assets) (tdesktop: `export/`)
 
-16 source files, 4 test files, about 29k lines. Module directories (source files): `src/output/` (8); outside them: 8.
+17 source files, 4 test files, about 29k lines. Module directories (source files): `src/output/` (9); outside them: 8.
 
 ### tg-fuzz
 
@@ -1218,7 +1218,7 @@ ARCHITECTURE.md: TCP transports: abridged, intermediate, padded intermediate, fu
 
 ARCHITECTURE.md: egui widget toolkit in the tdesktop style: style constants (fonts, sizes, icons), buttons, inputs, scroll lists, avatars (userpics), bubbles, boxes/layers, menus, toasts, animations (tdesktop: `lib_ui`, `ui/`)
 
-55 source files, 12 test files, about 29k lines. Module directories (source files): `src/effects/` (7), `src/platform/` (2), `src/stand_in/` (3), `src/text/` (1), `src/widgets/` (12); outside them: 30.
+56 source files, 12 test files, about 30k lines. Module directories (source files): `src/effects/` (7), `src/platform/` (2), `src/stand_in/` (3), `src/text/` (1), `src/widgets/` (12); outside them: 31.
 
 ### tg-updater
 
@@ -1492,7 +1492,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-live/src/admin.rs` | 2.4k | Live admin/group mutations (`InfoBackend`), 2FA cloud password management (`SettingsBackend`), and Telegram data export kickoff (`tg-export`'s `TlExportSource`) for `LiveSession`. | `AdminLiveState`, `LiveExportRpc`, `impl ExportRpc`, `with_admin_state()`, `invoke_creating()`, `unless_there()` | `boxes/peers/edit_peer_info_box.cpp`, `boxes/peers/edit_peer_permissions_box.cpp`, `boxes/peers/edit_participant_box.cpp`, +3 |
 | `crates/tg-app-live/src/animated_emoji.rs` | 220 | Loads the stickers that messages of one emoji are drawn with (`Stickers::EmojiPack::refresh`, `stickerForEmoji` in `chat_helpers/stickers_emoji_pack.cpp`). | `request_for_messages()` | `chat_helpers/stickers_emoji_pack.cpp` |
 | `crates/tg-app-live/src/answer_order.rs` | 140 | Answers of the send / edit / delete lane are taken in the order of the clicks. | `Turns`, `Turn`, `enter()`, `outside()`, `ended()` | — |
-| `crates/tg-app-live/src/app_config.rs` | 330 | The server's app config (`help.getAppConfig`) as far as the session needs it. | `ignored_restriction_reasons()`, `topics_min_members()`, `premium_blocked()`, `config_text()`, `config_number()` | `main/main_app_config.cpp` |
+| `crates/tg-app-live/src/app_config.rs` | 340 | The server's app config (`help.getAppConfig`) as far as the session needs it. | `ignored_restriction_reasons()`, `topics_min_members()`, `premium_blocked()`, `config_text()`, `config_number()` | `main/main_app_config.cpp` |
 | `crates/tg-app-live/src/article_drafts.rs` | 120 | An unsent Article is the draft of its chat on the server (`ArticleSession::saveRichDraftNow`, `messages.saveDraft` with `rich_message`), so it opens again after a restart and on … | `article_of()`, `has_article_draft()`, `article_on_top()`, `article_draft()` | — |
 | `crates/tg-app-live/src/article_saves.rs` | 500 | Saves unsent Articles on the server and keeps each one in the drafts file until the server has it, so an Article written without a connection survives a restart. | `Article`, `RestoredArticle`, `ArticleSaves`, `Saver`, `article_in()`, `followed_by()` | — |
 | `crates/tg-app-live/src/auto_download_gate.rs` | 150 | Auto-download gate for chat photos (`Data::AutoDownload::Should(settings, peer, photo)`, `data/data_auto_download.cpp:131-136,406-424`) and autoplay of round video messages … | `source_for_peer()`, `photo_autoload_allowed()`, `round_video_autoplay_allowed()` | `data/data_auto_download.cpp` |
@@ -1500,7 +1500,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-live/src/background_edits.rs` | 610 | Edits that do not hold up the window: the request enters the runtime's send / edit / delete lane, and the view hears later how it ended. | `Edit`, `ArticleEdit`, `Submits`, `confirmed()`, `are_waiting()`, `unsaved_at_exit()` | — |
 | `crates/tg-app-live/src/background_sends.rs` | 780 | Forwards, polls, checklists, places, contacts, stickers and GIFs: like `crate::optimistic_send` they show at once and go out in the background. | `MediaUpload`, `LaneAnswer`, `MediaSource`, `MediaSend`, `section_place()`, `action_place()` | `apiwrap.cpp` |
 | `crates/tg-app-live/src/bot_answers.rs` | 50 | Buttons of bots: the request goes out in the background and the view gets the answer later (`Api::SendBotCallbackData`, `UrlAuthBox::Activate`, `api/api_bot.cpp`). | `BotAnswers`, `take()`, `ask_bot_later()` | `api/api_bot.cpp` |
-| `crates/tg-app-live/src/bots.rs` | 1.7k | Live implementation of `BotsBackend` and bot MTProto RPC helpers on `LiveSession`. | `impl BotsBackend`, `mark_attach_menu_bot_removed()`, `attach_menu_flags_for_bot()`, `upsert_attach_menu_bot()`, `set_active_bot_peer()`, `compute_srp_password_check()` | `api/api_bot.cpp`, `boxes/url_auth_box.cpp`, `inline_bots/inline_results_widget.cpp`, +2 |
+| `crates/tg-app-live/src/bots.rs` | 1.8k | Live implementation of `BotsBackend` and bot MTProto RPC helpers on `LiveSession`. | `impl BotsBackend`, `mark_attach_menu_bot_removed()`, `attach_menu_flags_for_bot()`, `upsert_attach_menu_bot()`, `set_active_bot_peer()`, `compute_srp_password_check()` | `api/api_bot.cpp`, `boxes/url_auth_box.cpp`, `inline_bots/inline_results_widget.cpp`, +2 |
 | `crates/tg-app-live/src/box_work.rs` | 390 | What boxes and profiles ask the server for, away from the thread that draws (`tg_app_core::info::later`). | `Job`, `BoxWork`, `Confirmed`, `may_wait()`, `clicked()`, `answered()` | — |
 | `crates/tg-app-live/src/bridge.rs` | 1.4k | Async-to-egui bridge connecting `tg_session::SessionRuntime` change/event streams to synchronous `egui` repaint requests and `NotifyBackend` event queues, plus a Tokio-dispatched … | `RuntimeBridgedRpc`, `PeerHistoryDelta`, `ViewVersions`, `LiveBridgeState`, `impl Serializable`, `impl RemoteCall` | `main/main_session.cpp`, `window/notifications_manager.cpp` |
 | `crates/tg-app-live/src/business.rs` | 1.9k | Live `BusinessBackend` implementation for `LiveSession` over real Telegram TL RPCs. | `impl BusinessBackend`, `known_timezones()`, `working_hours_to_tl()`, `working_hours_from_tl()`, `load_quick_replies()`, `cached_quick_replies()` | `data/business/data_business_common.cpp`, `data/business/data_business_info.cpp`, `data/business/data_business_chatbots.cpp`, +4 |
@@ -1586,7 +1586,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-live/src/saved_music.rs` | 220 | What a profile shows that only the server knows: the saved music, which can be played, and the numbers of the shared media. | `ProfileReads`, `keep_saved_music()`, `saved_music_live()`, `forget_saved_music()` | `data/data_saved_music.cpp`, `info/profile/info_profile_values.cpp` |
 | `crates/tg-app-live/src/search_and_info.rs` | 4.6k | Live global & in-chat search, top peers, channel/chat members, common groups, shared media pagination, message reporting, and unpin-all for `LiveSession`. | `SharedMediaFilter`, `GlobalSearchCursor`, `GlobalSearchParams`, `GlobalSearchPage`, `compute_top_peers_hash()`, `convert_peer_search_query()` | `dialogs/dialogs_widget.cpp`, `api/api_messages_search.cpp`, `api/api_peer_search.cpp`, +9 |
 | `crates/tg-app-live/src/section_sends.rs` | 690 | Sends into topics, comments, channel direct messages and scheduled messages: like `crate::optimistic_send` they show at once and go out in the background. | `SentContent`, `SectionText`, `SentInSection`, `SectionSends`, `cancel_message()`, `in_flight()` | — |
-| `crates/tg-app-live/src/send_rights.rs` | 260 | What kinds of files the current user can send into a chat, with the note tdesktop shows when not. | `may_set_timer()`, `may_send_previews_live()`, `file_send_rights_live()` | `data/data_chat_participant_status.cpp` |
+| `crates/tg-app-live/src/send_rights.rs` | 320 | What kinds of files the current user can send into a chat, with the note tdesktop shows when not. | `may_set_timer()`, `may_send_previews_live()`, `file_send_rights_live()` | `data/data_chat_participant_status.cpp` |
 | `crates/tg-app-live/src/sender_badge.rs` | 280 | What a group message shows on its sender name line: the rank badge (`Message::refreshRightBadge`) and the premium star or emoji status (`Message::validateFromNameText` … | `sender_badge()`, `sender_name_status()`, `group_admins_needed()` | — |
 | `crates/tg-app-live/src/sent_media_cache.rs` | 77 | TGB-2998: the bytes of a sent document go to the media cache under the key of the document the server returns, so the app does not download its own file again. tdesktop keeps the … | `seeds()`, `seed()` | — |
 | `crates/tg-app-live/src/service_texts.rs` | 1.5k | The text of every service message (`HistoryItem::setServiceMessageByAction` and the `prepare*Text` functions in `history/history_item.cpp`, `MediaCall::Text` in … | `service_text()`, `is_silent()`, `topic_text_in_chat()` | `history/history_item.cpp`, `data/data_media_types.cpp`, `history/history_gift_onchain_offer.cpp` |
@@ -1605,8 +1605,8 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-live/src/suggestions.rs` | 260 | Live RPC integration for Dialogs promo suggestions (`help.getPromoData` / `help.dismissSuggestion`). | `LivePromoState`, `load_promo_data()`, `dismiss_promo_suggestion_async()`, `promo_data_from_tl()`, `new()`, `invalidate()` | `data/components/promo_suggestions.cpp` |
 | `crates/tg-app-live/src/summary.rs` | 250 | Live AI Message Summary (`messages.summarizeText`), Birthday Suggestion (`account.updateBirthday`), and Userpic Suggestion (`photos.updateProfilePhoto`) wiring for `LiveSession`. | `message_summary_live()`, `toggle_message_summary_live()`, `apply_suggested_birthday_live()` | `api/api_transcribes.cpp`, `history/view/history_view_summary_header.cpp`, `history/view/media/history_view_birthday_suggestion.cpp`, +1 |
 | `crates/tg-app-live/src/themes.rs` | 1.8k | Live Telegram cloud themes, per-chat themes, and cloud wallpapers RPC adapter for `LiveSession`. | `impl ThemesBackend`, `invalidate_cache()`, `serialize_tl_color()`, `deserialize_tl_color()`, `themes_backend()`, `save_theme_by_slug()` | `data/data_cloud_themes.cpp`, `data/data_wall_paper.cpp`, `window/themes/window_theme.cpp`, +3 |
-| `crates/tg-app-live/src/toggling_media.rs` | 290 | Media toggling helpers with automatic `400 FILE_REFERENCE_*` refresh & retry (`messages.faveSticker`, `messages.saveRecentSticker`, `messages.saveGif`, `account.saveRingtone`). | `TogglingDocument`, `toggle_existing_media_with_refresh()`, `document_from_session_message()`, `toggle_faved_sticker()`, `to_input_document()` | `api/api_toggling_media.cpp` |
-| `crates/tg-app-live/src/transcribe.rs` | 540 | Live voice & round-video speech-to-text transcription glue (`messages.transcribeAudio`, `messages.rateTranscribedAudio`, `updateTranscribedAudio`, and Premium/trial quota rules). | `TranscribeEntry`, `TranscribeLimits`, `TranscribeState`, `spawn_transcribe_update_listener()`, `to_ui_entry()`, `has_lock()` | `api/api_transcribes.h`, `api_transcribes.cpp`, `history/view/history_view_transcribe_button.cpp`, +1 |
+| `crates/tg-app-live/src/toggling_media.rs` | 300 | Media toggling helpers with automatic `400 FILE_REFERENCE_*` refresh & retry (`messages.faveSticker`, `messages.saveRecentSticker`, `messages.saveGif`, `account.saveRingtone`). | `TogglingDocument`, `toggle_existing_media_with_refresh()`, `document_from_session_message()`, `toggle_faved_sticker()`, `to_input_document()` | `api/api_toggling_media.cpp` |
+| `crates/tg-app-live/src/transcribe.rs` | 580 | Live voice & round-video speech-to-text transcription glue (`messages.transcribeAudio`, `messages.rateTranscribedAudio`, `updateTranscribedAudio`, and Premium/trial quota rules). | `TranscribeEntry`, `TranscribeLimits`, `TranscribeState`, `spawn_transcribe_update_listener()`, `to_ui_entry()`, `has_lock()` | `api/api_transcribes.h`, `api_transcribes.cpp`, `history/view/history_view_transcribe_button.cpp`, +1 |
 | `crates/tg-app-live/src/transfers.rs` | 620 | Files that are saved, opened or uploaded in the background. | `PhotoJob`, `Transfers`, `Watch`, `step()`, `running()`, `of_messages()` | `data/data_download_manager.cpp`, `api/api_peer_photo.cpp` |
 | `crates/tg-app-live/src/ttl_media.rs` | 150 | View-once and timed media of the live session. | `send_contents_read()`, `opened()`, `closed()`, `has_timed_media()` | `apiwrap.cpp`, `history/history_item.cpp`, `data/data_session.cpp` |
 | `crates/tg-app-live/src/typing_expiry.rs` | 330 | "Is typing" expires like in tdesktop (TGB-3128). | `TypingExpiry`, `TypingExpiryState`, `run_typing_expiry()`, `with_lifetimes()`, `record()`, `take_expired()` | `history_view_send_action.cpp` |
@@ -1675,7 +1675,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-live/src/tests_channel_mgmt.rs` (1.2k): Live `InfoBackend` / `FakeRpcClient` tests for WP-65: all 15 channel/supergroup/basic-group management RPCs …
 - `crates/tg-app-live/src/tests_chat_actions.rs` (1.5k): Votes, reactions, pins, checklists and the like show at once, whatever the server does. Every action goes …
 - `crates/tg-app-live/src/tests_chat_helpers.rs` (2.5k): Unit and integration tests for live `ChatHelpersBackend`, `SettingsBackend` sticker sets, custom emoji …
-- `crates/tg-app-live/src/tests_chat_waits.rs` (650): What is done and opened inside a chat, against a server that is slow, refuses or does not answer: a click …
+- `crates/tg-app-live/src/tests_chat_waits.rs` (690): What is done and opened inside a chat, against a server that is slow, refuses or does not answer: a click …
 - `crates/tg-app-live/src/tests_communities.rs` (910): Live Layer-233 RPC tests for WP-27 (`live/communities.rs`): - Communities (`communities.create` …
 - `crates/tg-app-live/src/tests_connection_status.rs` (99): The connection indicator and a late `SessionEvent::Ready` (TGB-3077): once the MTProto transport reports its …
 - `crates/tg-app-live/src/tests_contacts_extras.rs` (1.1k): `FakeRpcClient` unit tests for WP-66: - `contacts.deleteContacts` (clears local contact status & applies …
@@ -1754,7 +1754,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-live/src/tests_tgb3136_row_spoilers.rs` (92): TGB-3136: the chat-list row and the search result of a message with a spoiler carry the spoiler's byte …
 - `crates/tg-app-live/src/tests_todo_service_updates.rs` (330): Another member's checklist ticks and appended tasks reach a checklist already loaded in history through live …
 - `crates/tg-app-live/src/tests_topic_icons.rs` (53): The picture of a topic, from the session to the window.
-- `crates/tg-app-live/src/tests_transcribe.rs` (390): Unit and integration tests for voice/round-video transcription (`live/transcribe.rs`) using an in-process …
+- `crates/tg-app-live/src/tests_transcribe.rs` (430): Unit and integration tests for voice/round-video transcription (`live/transcribe.rs`) using an in-process …
 - `crates/tg-app-live/src/tests_ttl_media.rs` (400): View-once and timed media of the live session: reported to the server when viewed, dropped when closed, never …
 - `crates/tg-app-live/src/tests_ui_reads.rs` (250): The chat header and the chat list page do not wait while the session is being written (TGB-2932): they answer …
 - `crates/tg-app-live/src/tests_uip4_f.rs` (130): UI parity stage 4, package F: delivery ticks of chat-list rows and search results (`HistoryItem::unread`).
@@ -1835,7 +1835,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-history/src/history/cover_tag.rs` | 170 | The tag in the middle of covered media: "18+", or what a paid photo costs. | `cover_tag_text()`, `cover_tag_name()`, `paint_cover_tag()`, `cover_tag()`, `show_cover_tag()`, `cover_clicked()` | `history/view/media/history_view_media.cpp` |
 | `crates/tg-app-history/src/history/delete_box.rs` | 910 | Delete Messages confirmation box (`boxes/delete_messages_box.cpp`, `DeleteMessagesBox` for selected messages, TGB-3052). | `DeleteChat`, `RevokeCheckbox`, `DeleteBoxTexts`, `DeleteConfirmAction`, `is_bot_chat()`, `can_delete_for_everyone()` | `boxes/delete_messages_box.cpp` |
 | `crates/tg-app-history/src/history/delete_collapse.rs` | 390 | The hole a deleted message leaves closes smoothly (TGB-3011). | `Removal`, `CollapseScroll`, `CollapseAnimator`, `animating()`, `total()`, `note_scroll_baseline()` | `ui/effects/thanos_effect_controller.cpp` |
-| `crates/tg-app-history/src/history/delete_dissolve.rs` | 220 | Deleted messages turn to dust where they were painted (TGB-3011). | `PendingDissolve`, `remove_messages_with_effect()`, `finish_pending_dissolve()`, `request_dissolve_snapshot()` | — |
+| `crates/tg-app-history/src/history/delete_dissolve.rs` | 220 | Deleted messages turn to dust where they were painted (TGB-3011). | `PendingDissolve`, `remove_messages_with_effect()`, `is_dissolving()`, `finish_pending_dissolve()` | — |
 | `crates/tg-app-history/src/history/draft_options.rs` | 1.1k | The box behind the bar above the field: how the page of a link is shown and which link it is of, what of the answered message is quoted, and what the forwarded messages say about … | `Section`, `DraftOptionsAction`, `DraftOptionsBox`, `of()`, `section()`, `show()` | `history/view/controls/history_view_draft_options.cpp` |
 | `crates/tg-app-history/src/history/draft_sync.rs` | 260 | Keeps the field and the chat's stored draft in step while the chat is open. | `DraftSync`, `take_migrated_draft()`, `loaded()`, `saved()`, `is_changed()` | `history/history_widget.cpp` |
 | `crates/tg-app-history/src/history/draw_reply.rs` | 140 | "Draw to Reply": the photo of a message opens in the photo editor, and the drawing goes into the send files box as a reply to that message. | `Drawing`, `start_drawing()`, `show_drawing()` | `history/view/history_view_draw_to_reply.cpp` |
@@ -1850,7 +1850,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-history/src/history/file_entry.rs` | 940 | The ways files come into a chat: the system's file dialog, drag and drop, and the clipboard. | `ClipboardFiles`, `FileSources`, `FilePlace`, `Arrived`, `pick_files()`, `pick_file()` | `history/history_widget.cpp`, `history/history_drag_area.cpp`, `storage/storage_media_prepare.cpp`, +1 |
 | `crates/tg-app-history/src/history/file_places.rs` | 420 | The places of the chat view that take files: the chat, its scheduled messages, a topic, comments, a saved sublist and the direct messages of a channel. | `section_field_id()`, `set_file_sources()`, `set_files_blocked()`, `section_place()` | — |
 | `crates/tg-app-history/src/history/inline_media.rs` | 3.0k | Inline chat media playback runtime: GIF/video/round-video/WebM-sticker decoding via `tg-video` & `tg_app_media::media::inline::InlinePlayback`, per-size `tg-lottie` frame cache … | `LottieFrameState`, `AutoplayPolicy`, `InlineClipPaintResult`, `HistoryMediaRuntime`, `impl AudioDataSource`, `impl PlaylistProvider` | `history/view/media/history_view_gif.cpp`, `history/view/media/history_view_sticker.cpp`, `history/view/media/history_view_document.cpp`, +2 |
-| `crates/tg-app-history/src/history/inner.rs` | 7.9k | Virtualized scrollable message list: visible-range layout, sticky userpics, scroll anchoring, preload triggers, jump-to-message highlight, multi-select, drag-select text, and … | `CachedItemLayout`, `InnerEvent`, `HistoryInnerWidget`, `ScrollMetrics`, `caption_is_above()`, `single_message_layout()` | `history/history_inner_widget.cpp`, `history/view/history_view_list_widget.cpp` |
+| `crates/tg-app-history/src/history/inner.rs` | 8.0k | Virtualized scrollable message list: visible-range layout, sticky userpics, scroll anchoring, preload triggers, jump-to-message highlight, multi-select, drag-select text, and … | `CachedItemLayout`, `InnerEvent`, `HistoryInnerWidget`, `ScrollMetrics`, `caption_is_above()`, `single_message_layout()` | `history/history_inner_widget.cpp`, `history/view/history_view_list_widget.cpp` |
 | `crates/tg-app-history/src/history/inner_drag_select.rs` | 120 | A text drag that leaves the message it began in (TGB-3026). | `drive_text_drag()` | — |
 | `crates/tg-app-history/src/history/inner_font_evidence.rs` | 250 | Manual evidence render for the font / bubble-layout parity work (not a golden test). | — | — |
 | `crates/tg-app-history/src/history/inner_place.rs` | 550 | A list that shows a place other than the open chat: a topic, comments, one chat of Saved Messages, direct messages of a channel, scheduled messages, or a chat in a window of its … | `Owner`, `scheduled_menu_items()`, `scheduled_date_label()`, `paint_offer()`, `for_place()`, `place()` | — |
@@ -1863,7 +1863,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-history/src/history/message_text_state.rs` | 120 | What the reader changed in a message's text, and measuring the text the way it is painted. | `MessageTextState`, `body_layout_options()`, `measure_message_text()`, `ends_with_quote()`, `spoiler_reveal()`, `toggle_quote()` | — |
 | `crates/tg-app-history/src/history/mock.rs` | 3.9k | Rich deterministic mock history store and `HistoryBackend` implementation for `MockBackend`. | `MockHistoryStore`, `MockHistoryBackendAdapter`, `impl PaidReactionsBackend`, `impl HistoryBackend`, `synthetic_stripped_thumb()`, `synthetic_thumb_picture()` | — |
 | `crates/tg-app-history/src/history/mock_ext.rs` | 1.1k | Extended mock dataset and backend state for history sections (scheduled messages, pinned list, replies/comments threads, forum topics & topic histories, saved messages per-chat … | `MockSectionsData`, `delete_from_places()`, `new()`, `alloc_id()` | `data/data_forum_topic.cpp` |
-| `crates/tg-app-history/src/history/mod.rs` | 8.0k | Chat history view: top bar, pinned bar, contact status bar, virtualized message list, scroll-to-bottom FAB, multi-select mode, context menu, and compose controls. | `EmojiPanelCallback`, `HistoryAction`, `HistoryWidget`, `take_new_effect_messages()`, `route_widget_open_link()`, `new()` | `history/history_widget.cpp`, `history/history_inner_widget.cpp`, `history/view/controls/history_view_compose_controls.cpp` |
+| `crates/tg-app-history/src/history/mod.rs` | 8.1k | Chat history view: top bar, pinned bar, contact status bar, virtualized message list, scroll-to-bottom FAB, multi-select mode, context menu, and compose controls. | `EmojiPanelCallback`, `HistoryAction`, `HistoryWidget`, `take_new_effect_messages()`, `route_widget_open_link()`, `new()` | `history/history_widget.cpp`, `history/history_inner_widget.cpp`, `history/view/controls/history_view_compose_controls.cpp` |
 | `crates/tg-app-history/src/history/monoforum.rs` | 1.3k | Suggested posts and Channel Direct Messages (monoforum): price/time chooser, commission math, suggest-options compose bar, suggest-decision bubble card, monoforum sublist model … | `SuggestCardAction`, `SuggestOptionsBarAction`, `SuggestOptionsBoxAction`, `SuggestOptionsBoxState`, `paint_suggested_post_card()`, `paint_suggest_options_bar()` | `history/view/controls/history_view_suggest_options.cpp`, `history/view/media/history_view_suggest_decision.cpp`, `history/view/history_view_chat_section_monoforum.cpp`, +2 |
 | `crates/tg-app-history/src/history/name_line.rs` | 510 | The sender name line at the top of a group message bubble (`Message::paintFromName`, `history/view/history_view_message.cpp`): the name, then the premium star or the custom emoji … | `name_font()`, `badge_display_text()`, `badge_width()` | `history/view/history_view_message.cpp` |
 | `crates/tg-app-history/src/history/no_forwards_request.rs` | 230 | 1:1 protected-chat sharing request card (`messageActionNoForwardsRequest`) and toggle formatting (`messageActionNoForwardsToggle`). | `NoForwardsRequestAction`, `should_render_no_forwards_request_card()`, `has_no_forwards_request_buttons()`, `measure_no_forwards_request_card()` | `history/view/media/history_view_no_forwards_request.cpp`, `api/api_suggest_post.cpp`, `history/history_item.cpp` |
@@ -1926,12 +1926,12 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-history/src/history/inline_media/tests_photo_radial.rs` (150): TGB-2970: the loading arc over a downloading photo turns and asks for frames at the animation rate while it …
 - `crates/tg-app-history/src/history/inline_media/tests_tgb3138_colored.rs` (55): TGB-3138: a selected message's Lottie sticker is drawn from frames coloured with `msgStickerOverlay` …
 - `crates/tg-app-history/src/history/inline_media_tests.rs` (1.2k): Unit tests and automated screenshot harnesses for inline media playback (`tg-video`, `tg-lottie` per-size …
-- `crates/tg-app-history/src/history/inner_bubble_layout_tests.rs` (190): Group and channel bubble geometry as the history view computes it (TGB-2953), checked against tdesktop's …
+- `crates/tg-app-history/src/history/inner_bubble_layout_tests.rs` (250): Group and channel bubble geometry as the history view computes it (TGB-2953), checked against tdesktop's …
 - `crates/tg-app-history/src/history/inner_caption_tests.rs` (310): Bubble height must hold every wrapped line of the text as it is painted.
 - `crates/tg-app-history/src/history/inner_factcheck_tests.rs` (130): TGB-3022: a channel post's fact-check card takes its own height in the text block, so the reactions and the …
 - `crates/tg-app-history/src/history/large_emoji_tests.rs` (180): TGB-3054: which messages are drawn as large emoji, and the outlined image.
 - `crates/tg-app-history/src/history/media/tests_round_on_demand.rs` (140): TGB-2997: a round video message that does not autoplay is not downloaded when it is listed. It shows the play …
-- `crates/tg-app-history/src/history/media/tests_round_stream.rs` (300): TGB-3116: a round video message that is not downloaded plays while it downloads. A click asks the backend for …
+- `crates/tg-app-history/src/history/media/tests_round_stream.rs` (420): TGB-3116: a round video message that is not downloaded plays while it downloads. A click asks the backend for …
 - `crates/tg-app-history/src/history/media/tests_spoiler_tgb3185.rs` (290): TGB-3185: a photo with a spoiler is covered like in tdesktop 7.4.7 (`Photo::draw`, `Media::fillImageSpoiler` …
 - `crates/tg-app-history/src/history/media/tests_stream_loaded.rs` (170): TGB-3115: a voice message that played in full from a stream counts as loaded once the backend kept its file …
 - `crates/tg-app-history/src/history/media/tests_voice_stream.rs` (580): TGB-3000: a voice message that is not cached plays while it downloads. The first play starts the track at …
@@ -2006,11 +2006,11 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-history/src/history/tests_transcribe_failure_snap.rs` (85): Before \| after render of a failed voice transcription in the bubble (TGB-2978), written to …
 - `crates/tg-app-history/src/history/tests_transfers.rs` (380): Files that are downloaded or sent show how far they are in their own message, with a cross that stops them …
 - `crates/tg-app-history/src/history/tests_unsent.rs` (880): What the chat view does with the server's late answers to edits, Articles and messages of the sections …
-- `crates/tg-app-history/src/history/tests_user_errors.rs` (830): Request failures in the chat (TGB-2977, TGB-2978): a failed send shows what tdesktop's `sendMessageFail` …
+- `crates/tg-app-history/src/history/tests_user_errors.rs` (870): Request failures in the chat (TGB-2977, TGB-2978): a failed send shows what tdesktop's `sendMessageFail` …
 - `crates/tg-app-history/src/history/tests_video_editor_wire2.rs` (330): Tests and headless `egui_kittest` snapshot helpers for WP-46 Video Editor multi-clip timeline, overlay …
 - `crates/tg-app-history/src/history/tests_view_once.rs` (290): View-once voice and round video messages: loaded first, viewed with the first sound or frame, used up on …
 - `crates/tg-app-history/src/history/tests_voice_bubble_tgb3181.rs` (290): TGB-3181: the voice message bubble follows `Document::draw` of tdesktop 7.4.7 …
-- `crates/tg-app-history/src/history/tests_voice_send.rs` (760): TGB-3015: a recorded voice message is sent. The recorder's OGG/Opus file reaches `upload.saveFilePart` …
+- `crates/tg-app-history/src/history/tests_voice_send.rs` (820): TGB-3015: a recorded voice message is sent. The recorder's OGG/Opus file reaches `upload.saveFilePart` …
 - `crates/tg-app-history/src/history/tests_w4_text.rs` (370): Wave 4 TEXT package tests: clicks on hashtags, cashtags, bot commands and name mentions (TGB-2973), the …
 - `crates/tg-app-history/src/history/tests_w4_text_snap.rs` (390): Wave 4 TEXT package fixtures and evidence (TGB-2973, TGB-2965, TGB-2960). Mock data only.
 - `crates/tg-app-history/src/history/tests_w5_copy.rs` (150): Wave 5 COPY package tests (TGB-3016): selected message text reaches the clipboard through the backend's copy …
@@ -2156,6 +2156,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-info/src/info/story_grid.rs` | 550 | Stories in a profile: the tabs with the albums, the grid, choosing stories for an album, and the button under them (`info/stories/info_stories_inner_widget.cpp` … | `AlbumTabsAction`, `AlbumRights`, `GridWith`, `GridOut`, `list_note()`, `centered_note()` | `info/stories/info_stories_inner_widget.cpp`, `ui/controls/sub_tabs.cpp` |
 | `crates/tg-app-info/src/info/strings.rs` | 67 | Rustgram-specific user-facing strings for `info/` that have no equivalent key in `resources/lang.strings`. | — | — |
 | `crates/tg-app-info/src/info/top_bar.rs` | 540 | Top header bar for Info/Profile and Shared Media views. | `TopBarAction`, `TopBarConfig`, `InfoTopBar`, `new()`, `is_search_open()`, `search_query()` | `info/info_top_bar.cpp` |
+| `crates/tg-app-info/src/info/unofficial_note.rs` | 55 | The warning over the profile of a person whose Telegram client the server calls insecure. | `show_unofficial_note()` | `info/profile/info_profile_inner_widget.cpp`, `ui/new_badges.cpp` |
 | `crates/tg-app-info/src/info/wrap_widget.rs` | 2.9k | Stateful Info/Profile container with sub-section stack, top bar, profile cover, details/actions, members list, common groups, and shared media tabs. | `InfoSection`, `InfoWrapEvent`, `InfoWrapWidget`, `block_separator()`, `peer_id()`, `for_peer()` | `info/info_wrap_widget.cpp`, `info/info_controller.h`, `info/profile/info_profile_widget.cpp` |
 
 #### `crates/tg-app-info/src/payments/`
@@ -2208,7 +2209,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-info/src/dialogs/tests_tgb2972_2946.rs` (420): TGB-2972: a chat-list row and the profile header paint the peer's custom emoji status after the name …
 - `crates/tg-app-info/src/info/tests.rs` (740): Unit tests for `info/` and `boxes/` logic plus `#[ignore]` GPU screenshot capture.
 - `crates/tg-app-info/src/info/tests_media_pages.rs` (100): Shared media goes on to its end while the person scrolls.
-- `crates/tg-app-info/src/info/tests_own_page.rs` (570): "My Profile" on the screen: what it says while it loads, the covered phone, and what the photo, the buttons …
+- `crates/tg-app-info/src/info/tests_own_page.rs` (590): "My Profile" on the screen: what it says while it loads, the covered phone, and what the photo, the buttons …
 - `crates/tg-app-info/src/info/tests_peer_gifts.rs` (1.1k): The gifts of a profile on the screen: the whole list comes while somebody scrolls, the filter never excludes …
 - `crates/tg-app-info/src/info/tests_profile_work.rs` (220): A profile and a slow server: the profile goes on, a card stays until it is saved, and the result is told also …
 - `crates/tg-app-info/src/info/tests_tgb2904.rs` (110): TGB-2904: the profile panel paints a peer's loaded photo userpic in the cover and in the members list …
@@ -2260,7 +2261,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-media/src/media/mock.rs` | 860 | In-memory mock implementation of `MediaBackend` with runtime-generated sample media. | `MockActionLog`, `MockMediaBackend`, `MockVideoFile`, `impl MediaBackend`, `find_ffmpeg_bin()`, `generate_test_mp4()` | — |
 | `crates/tg-app-media/src/media/mod.rs` | 760 | Media viewer overlay, video playback controls, Picture-in-Picture, top audio player bar, round-video floating mini-player, and inline GIF/round-video playback helpers. | `run_screenshot_capture()` | `media/view/media_view_overlay_widget.cpp`, `media/view/media_view_playback_controls.cpp`, `media/view/media_view_pip.cpp`, +2 |
 | `crates/tg-app-media/src/media/ocr_selection.rs` | 630 | Interactive OCR text selection and coordinate mapping for `crate::media::overlay::MediaOverlayWidget`. | `OcrPosition`, `OcrSpan`, `OcrSelection`, `OcrOverlayState`, `recognized_text_in_reading_order()`, `image_rect_to_screen()` | `media/view/media_view_recognition_selection.cpp` |
-| `crates/tg-app-media/src/media/overlay.rs` | 3.9k | Fullscreen media viewer overlay for photos, videos, GIFs, and documents. | `GalleryNavigator`, `ControlsFade`, `OverlayEvent`, `MediaOverlayWidget`, `filter_gallery_siblings()`, `suggested_file_name()` | `media/view/media_view_overlay_widget.cpp` |
+| `crates/tg-app-media/src/media/overlay.rs` | 4.0k | Fullscreen media viewer overlay for photos, videos, GIFs, and documents. | `GalleryNavigator`, `ControlsFade`, `OverlayEvent`, `MediaOverlayWidget`, `filter_gallery_siblings()`, `suggested_file_name()` | `media/view/media_view_overlay_widget.cpp` |
 | `crates/tg-app-media/src/media/pip.rs` | 810 | Picture-in-Picture (PiP) floating video window with aspect-ratio resizing and magnetic edge snapping. | `PipRect`, `PipEdge`, `PipAttachments`, `PipResumeState`, `max_allowed_size_for_screen()`, `clamp_to_edges()` | `media/view/media_view_pip.cpp` |
 | `crates/tg-app-media/src/media/player_bar.rs` | 1.1k | Top audio player bar for voice messages and music tracks backed by `tg-audio::PlayerInstance`. | `AudioPlayerBarEvent`, `SoundChoice`, `AudioPlayerBar`, `new()`, `video_sound_output()`, `attach_smtc()` | `media/player/media_player_widget.cpp` |
 | `crates/tg-app-media/src/media/round_float.rs` | 400 | Floating circular round-video mini-player widget backed by `tg-audio::FloatController` and `tg-video::ClipReader`. | `RoundFloatEvent`, `FollowedRound`, `RoundVideoFloat`, `single_section_layout()`, `single_section_layout_with_top_inset()`, `new()` | `media/player/media_player_float.cpp` |
@@ -2278,7 +2279,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 
 | file | lines | what it is | key items | tdesktop |
 |---|---:|---|---|---|
-| `crates/tg-app-media/src/notifications/custom_popup.rs` | 950 | Custom in-app desktop notification popups used when native Windows toasts are disabled. | `StackDirection`, `CustomPopupContent`, `PopupAction`, `PopupCard`, `for_corner()`, `height()` | `window/notifications_manager_default.cpp` |
+| `crates/tg-app-media/src/notifications/custom_popup.rs` | 960 | Custom in-app desktop notification popups used when native Windows toasts are disabled. | `StackDirection`, `CustomPopupContent`, `PopupAction`, `PopupCard`, `for_corner()`, `height()` | `window/notifications_manager_default.cpp` |
 | `crates/tg-app-media/src/notifications/manager.rs` | 2.5k | Core notification decision engine, rate limiting, grouping, privacy, and platform switch. | `ManagerType`, `ChangeType`, `WindowFocusState`, `SkipReason`, `impl SuppressionProvider`, `impl WindowFlasher` | `window/notifications_manager.cpp`, `platform/win/notifications_manager_win.cpp` |
 | `crates/tg-app-media/src/notifications/mock.rs` | 550 | Mock `NotifyBackend` implementation with `"simulate incoming message"` debug actions. | `RecordedQuickReply`, `RecordedMarkRead`, `RecordedOpenChat`, `MockNotifyBackend`, `impl NotifyBackend`, `new()` | — |
 | `crates/tg-app-media/src/notifications/mod.rs` | 2.0k | Desktop notifications subsystem and `app.rs` runtime host. | `AppNotifyTrayHost`, `new()`, `with_backend()`, `with_backend_and_platform()` | `window/notifications_manager.h`, `window/notifications_manager_default.h`, `window/notifications_utilities.h`, +2 |
@@ -2300,7 +2301,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-media/src/stories/saved_drafts.rs` | 460 | Story drafts over a restart. | `DraftsFolder`, `take_expired()`, `forget_bytes()`, `new()`, `load()`, `save_media()` | `data/data_story_drafts.cpp` |
 | `crates/tg-app-media/src/stories/snap_w7.rs` | 210 | Before/after captures of the chat-list stories strip for wave 7 (TGB-3037, TGB-3038, TGB-3039). Ignored; run with `W7_SNAP_DIR=<dir> W7_SNAP_STAGE=before\|after` and `--ignored`. … | `impl UserpicImageSource` | — |
 | `crates/tg-app-media/src/stories/strip.rs` | 1.5k | Dialogs-list stories strip widget (`StoriesStrip`). | `StoriesStripAction`, `StripPage`, `StoriesSearchSlot`, `StoriesStripFrame`, `show_stop_question()`, `click_tooltip_job()` | `dialogs/ui/dialogs_stories_list.cpp`, `dialogs/ui/dialogs_stories_content.cpp`, `dialogs/dialogs_widget.cpp` |
-| `crates/tg-app-media/src/stories/viewer.rs` | 2.7k | Fullscreen story viewer overlay over the window. | `StoryViewerOverlay`, `impl HasWork`, `impl VideoTexExt`, `format_reply_placeholder()`, `new()`, `is_settled()` | `media/stories/media_stories_view.cpp`, `media/stories/media_stories_controller.cpp`, `media/stories/media_stories_header.cpp`, +6 |
+| `crates/tg-app-media/src/stories/viewer.rs` | 2.8k | Fullscreen story viewer overlay over the window. | `StoryViewerOverlay`, `impl HasWork`, `impl VideoTexExt`, `format_reply_placeholder()`, `new()`, `is_settled()` | `media/stories/media_stories_view.cpp`, `media/stories/media_stories_controller.cpp`, `media/stories/media_stories_header.cpp`, +6 |
 
 #### `crates/tg-app-media/src/tray/`
 
@@ -2339,7 +2340,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-media/src/media/tests_seca.rs` (300): Security regression tests for `SEC-A` in `tg-app-media` (`overlay.rs` & `mock.rs`).
 - `crates/tg-app-media/src/media/tests_uip4_e.rs` (390): UI parity stage 4, package E: the media viewer looks like Telegram Desktop 7.4.6's fullscreen `OverlayWidget` …
 - `crates/tg-app-media/src/media/tests_uip_f.rs` (170): UI parity stage 2, package F: the media viewer navigates only its shared-media list and hides its …
-- `crates/tg-app-media/src/media/tests_viewer_loading.rs` (640): The viewer never waits for a file: reading happens on other threads. Also the album strip, the links of a …
+- `crates/tg-app-media/src/media/tests_viewer_loading.rs` (760): The viewer never waits for a file: reading happens on other threads. Also the album strip, the links of a …
 - `crates/tg-app-media/src/media/tests_w8_copy.rs` (90): TGB-3023: Ctrl+C in the media viewer copies the photo (`OverlayWidget::handleKeyPress` …
 - `crates/tg-app-media/src/media/tests_wp14.rs` (310): Headless WP-14 unit tests for SMTC wiring on `AudioPlayerBar`, screenshot protection policy on …
 - `crates/tg-app-media/src/media/tests_wp74i_album_strip.rs` (160): WP-74 follow-up: the media viewer's thumbnail strip shows only the items of the current message's album …
@@ -2502,7 +2503,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-settings/src/intro/tests_login_work.rs` (640): Logging in with a slow server: the window draws on, what was typed stays, and going back does not wait.
 - `crates/tg-app-settings/src/settings/tests_boxes.rs` (1.3k): The boxes of the settings, clicked and typed in as a person does.
 - `crates/tg-app-settings/src/settings/tests_dead_ends.rs` (80): Settings pages without demo texts for a signed-in account.
-- `crates/tg-app-settings/src/settings/tests_proxy_note.rs` (94): The proxy settings say that an MTProto or Web proxy does not hide the address from GitHub and the wallet.
+- `crates/tg-app-settings/src/settings/tests_proxy_note.rs` (92): The proxy settings say that an MTProto or Web proxy does not hide the address from GitHub and the wallet.
 - `crates/tg-app-settings/src/settings/tests_w8_loading.rs` (260): TGB-3105: render tests for the Settings loading states of TGB-3070. A live backend reports a read as pending …
 - `crates/tg-app-settings/src/settings/tests_w8_scale.rs` (54): TGB-3111: the Default interface scale controls follow tdesktop's `setScale`: a value that changes the …
 - `crates/tg-app-settings/src/settings/tests_work.rs` (930): The settings and a slow server: a card stays until it is saved, a switch shows its new state at once, a …
@@ -2541,7 +2542,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-window/src/window/chat_window_files.rs` | 120 | Files in a separate chat window: the attach button, drag and drop, paste and the send files box are those of its view, as in the main window (`SeparateType::Chat` shows a whole … | `set_file_sources()` | — |
 | `crates/tg-app-window/src/window/chat_window_lists.rs` | 830 | The messages of the separate chat windows and of the chat preview: the list of the chat view (`SeparateType::Chat` shows a whole `HistoryWidget`, `HistoryView::ChatPreview` a … | `WindowLists`, `PreviewList`, `views_mut()`, `view_of()`, `of()` | `history_view_chat_preview.cpp` |
 | `crates/tg-app-window/src/window/connecting_widget.rs` | 360 | Connection state indicator state machine and pill renderer. | `ConnectionPhase`, `ConnectionPillLayout`, `ConnectionWidgetAction`, `ConnectionIndicator`, `status_dot_color()`, `new()` | `window/window_connecting_widget.cpp` |
-| `crates/tg-app-window/src/window/controller.rs` | 5.9k | Top-level window controller coordinating Intro, Main, Passcode Lock, Modal Boxes, Media Viewer, ThemeManager (`tg-ui`), Localization (`tg-lang`), and Keyboard Shortcuts. | `RootScreen`, `WebViewHostRequest`, `WindowController`, `new()`, `session_handle()`, `mock_session()` | `window/window_controller.cpp`, `window/window_session_controller.cpp`, `window/main_window.cpp`, +1 |
+| `crates/tg-app-window/src/window/controller.rs` | 6.0k | Top-level window controller coordinating Intro, Main, Passcode Lock, Modal Boxes, Media Viewer, ThemeManager (`tg-ui`), Localization (`tg-lang`), and Keyboard Shortcuts. | `RootScreen`, `WebViewHostRequest`, `WindowController`, `new()`, `session_handle()`, `mock_session()` | `window/window_controller.cpp`, `window/window_session_controller.cpp`, `window/main_window.cpp`, +1 |
 | `crates/tg-app-window/src/window/deep_links.rs` | 4.5k | Deep links router (`tg://`, `t.me/`, `telegram.me/`, `telegram.dog/`, `tonsite://`, `internal:`). | `ProxyLinkKind`, `ResolveType`, `RepliesByLink`, `ResolveLinkInfo`, `try_convert_url_to_local()`, `is_get_premium_local_url()` | `core/local_url_handlers.cpp`, `core/deep_links/deep_links_types.h`, `core/deep_links/deep_links_router.cpp`, +4 |
 | `crates/tg-app-window/src/window/dialogs_snapshot.rs` | 77 | The whole chat list as `Backend::dialogs` returns it, kept between frames (TGB-2920). | `DialogsSnapshot`, `get()`, `reads()` | — |
 | `crates/tg-app-window/src/window/field_helpers.rs` | 1.0k | What belongs to a message field outside of it: the panel with emoji, stickers and GIFs, and the list of suggestions over the field (`ChatHelpers::TabbedPanel` … | `FieldHelpers`, `show_autocomplete()`, `suggestion_keys()`, `panel_event()`, `escape()`, `take_keys()` | — |
@@ -2578,7 +2579,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app-window/src/mock_session/tests_demo_photos.rs` (66): TGB-3021: the demo chat photos (album tiles, the channel post photo) come with their full pictures, so the …
 - `crates/tg-app-window/src/window/controller_tests_3186.rs` (70): TGB-3186: the third column closed with its x stays closed. tdesktop keeps `thirdSectionInfoEnabled` in …
 - `crates/tg-app-window/src/window/controller_tests_dead_ends.rs` (330): Buttons that once showed only a toast (or nothing) follow through to a real screen or request.
-- `crates/tg-app-window/src/window/controller_tests_restricted.rs` (350): A chat the server marks as restricted is never shown: its reason is (`MainWidget::showHistory` …
+- `crates/tg-app-window/src/window/controller_tests_restricted.rs` (370): A chat the server marks as restricted is never shown: its reason is (`MainWidget::showHistory` …
 - `crates/tg-app-window/src/window/controller_tests_sec2a.rs` (560): Security review #2 (SEC2-A) regression tests for `WindowController`: - L1: activations while locked open …
 - `crates/tg-app-window/src/window/controller_tests_tags.rs` (67): Clicks on tags: `#tag@channel` is searched in that channel, a tag outside a chat in all chats …
 - `crates/tg-app-window/src/window/controller_tests_w8.rs` (210): Wave 8 SCREENS: the interface scale restart box (TGB-3111).
@@ -2646,6 +2647,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app/src/startup/profile_paths.rs` | 230 | Startup profile data directory layout and host wiring for Instant View disk cache, video editor scene drafts, and rich-document HTML export dialogs. | `ProfileDataPaths`, `apply_profile_data_paths()`, `apply_profile_data_paths_native()`, `from_working_dir()`, `from_profile_data_dir()` | `core/launcher.cpp`, `iv/iv_controller.cpp` |
 | `crates/tg-app/src/startup/profiler.rs` | 190 | Env-gated startup stage timing, OS memory (`PrivateUsage` / `WorkingSetSize`), and Rust heap allocation counter (`RUSTGRAM_PROFILE_STARTUP=1`). | `ProfilingAllocator`, `FrameMarks`, `init_from_env()`, `is_enabled()`, `mark()`, `begin()` | — |
 | `crates/tg-app/src/startup/scale_restart.rs` | 260 | The saved "Default interface scale" and the restart it needs (TGB-3111). | `RelaunchCommand`, `read_saved_scale()`, `apply_saved_scale()`, `request_relaunch()` | `storage_settings_scheme.cpp` |
+| `crates/tg-app/src/startup/script_fonts.rs` | 71 | Finds installed fonts for Arabic and Hebrew that are not monospace (`tg_ui::script_fonts`). | `install()` | — |
 | `crates/tg-app/src/startup/smoke_test.rs` | 410 | `rustgram --smoke-test -workdir <scratch dir>`: opens the local storage the way a normal start does, then exits without a window, a network connection or any system integration. | `AccountCheck`, `ProfileCheck`, `SmokeOutcome`, `run_smoke_test()`, `check_profile()`, `run_and_report()` | — |
 | `crates/tg-app/src/startup/startup_update.rs` | 310 | Installs a ready update at startup instead of starting the app (TGB-3187). | `StartNormallyReason`, `StartupUpdateDecision`, `decide_startup_update()`, `install_ready_update_at_start()`, `record_for_e2e_and_stop()` | `core/sandbox.cpp`, `core/launcher.cpp`, `_other/updater_win.cpp` |
 | `crates/tg-app/src/startup/updater.rs` | 1.3k | Self-update HTTP transport (`reqwest` with `rustls-tls`, no OpenSSL), state machine, periodic background checker, and `rustgram-updater` restart launcher. | `RustlsHttpClient`, `UpdateStateMachine`, `UpdateController`, `impl HttpClient`, `impl UpdatePreferencesSink`, `staged_update_state()` | `core/update_checker.cpp`, `platform/win/launcher_win.cpp` |
@@ -2801,7 +2803,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-api/src/channels.rs` (1.5k): Channels, supergroups, admin actions, invite links, join requests, admin log, read contents, and … tdesktop: `api/api_chat_participants.cpp`, `api/api_invite_links.cpp`, +8
 - `crates/tg-api/src/contacts.rs` (770): Contacts loading, username resolution caching, blocked peers pagination, and account privacy rules … tdesktop: `apiwrap.cpp`, `window/window_session_controller.cpp`, +4
 - `crates/tg-api/src/contacts_extras.rs` (1.1k): WP-66 Contacts, Spam Bar, Contact Tokens, Fee-Waiver Tokens, Birthdays, Contact Notes, Own/Contact Profile … tdesktop: `boxes/contacts_box.cpp`, `boxes/peers/edit_contact_box.cpp`, +12
-- `crates/tg-api/src/convert/dialogs.rs` (560): Dialog, folder, filter, draft, and typing-action TL -> domain conversions. tdesktop: `data/data_session.cpp`, `data/data_chat_filters.cpp`, +2
+- `crates/tg-api/src/convert/dialogs.rs` (570): Dialog, folder, filter, draft, and typing-action TL -> domain conversions. tdesktop: `data/data_session.cpp`, `data/data_chat_filters.cpp`, +2
 - `crates/tg-api/src/convert/media.rs` (1.2k): Media, attachment, reaction, and service-action TL -> domain conversions. tdesktop: `data/data_media_types.cpp`, `data/data_photo.cpp`, +4
 - `crates/tg-api/src/convert/messages.rs` (1.6k): Message, entity, reply, forward, and short-update conversions. tdesktop: `data/data_session.cpp`, `history/history_item.cpp`, +2
 - `crates/tg-api/src/convert/mod.rs` (39): TL (`tg-tl`) <-> domain (`tg-data`) conversion layer. tdesktop: `data/data_session.cpp`, `history/history_item.cpp`, +4
@@ -2907,7 +2909,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-calls/src/group/e2e.rs` (3.0k): End-to-End Encrypted (E2E) Conference Calls (`tde2e`) protocol core. tdesktop: `tde2e/tde2e_api.cpp`, `tde2e/tde2e_integration.cpp`, +3
 - `crates/tg-calls/src/group/messages.rs` (1.3k): In-call group messages, E2E encrypted conference messages, and paid Star reactions. tdesktop: `calls/group/calls_group_messages.h`, `calls/group/calls_group_message_encryption.h`, +2
 - `crates/tg-calls/src/group/mod.rs` (89): Group calls (Voice Chats / Video Chats / Live Streams / Conferences) protocol core. tdesktop: `data/data_group_call.h`, `calls/group/calls_group_common.h`, +1
-- `crates/tg-calls/src/group/participant.rs` (800): Group call participants list model, versioned update queue, and speaking state. tdesktop: `data/data_group_call.cpp`
+- `crates/tg-calls/src/group/participant.rs` (820): Group call participants list model, versioned update queue, and speaking state. tdesktop: `data/data_group_call.cpp`
 - `crates/tg-calls/src/group/payload.rs` (240): Group call join payload and join response JSON structures. tdesktop: `calls/group/calls_group_call.cpp`
 - `crates/tg-calls/src/group/state.rs` (2.7k): Group call protocol state machine: lifecycle, mute/raise-hand, volume, speaking indicators … tdesktop: `calls/group/calls_group_call.cpp`
 - `crates/tg-calls/src/group/video.rs` (340): Group call video endpoints, SSRC groups, and quality budget downgrade algorithm. tdesktop: `calls/group/calls_group_call.cpp`
@@ -2923,7 +2925,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-calls/tests/conference_e2e.rs` (1.1k) [test]: Integration tests for conference E2E (`tde2e`) blockchain, shared key derivation, frame … tdesktop: `calls_group_message_encryption.cpp`
 - `crates/tg-calls/tests/dh_and_crypto.rs` (310) [test]: *(no module doc)* tdesktop: `calls_call.cpp`
 - `crates/tg-calls/tests/emoji_fingerprint.rs` (110) [test]: *(no module doc)* tdesktop: `calls_emoji_fingerprint.cpp`
-- `crates/tg-calls/tests/group_calls.rs` (520) [test]: *(no module doc)* tdesktop: `calls_group_call.cpp`
+- `crates/tg-calls/tests/group_calls.rs` (540) [test]: *(no module doc)* tdesktop: `calls_group_call.cpp`
 - `crates/tg-calls/tests/state_machine_regression.rs` (550) [test]: Regression tests verifying `tg-calls` 1:1 and group call state machines against Telegram Desktop … tdesktop: `calls_call.cpp`, `calls_instance.cpp`, +1
 
 ### tg-chat files
@@ -3071,6 +3073,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-export/src/lib.rs` (35): Telegram account and chat data export ("Export Telegram data").
 - `crates/tg-export/src/output/assets.rs` (190): Static HTML export assets copied from `Telegram/Resources/export_html/` (GPL-3.0). tdesktop: `export/output/export_output_html.cpp`
 - `crates/tg-export/src/output/file.rs` (170): Port of `export/output/export_output_file.h` and `export/output/export_output_file.cpp`. tdesktop: `export/output/export_output_file.cpp`
+- `crates/tg-export/src/output/gift_offer.rs` (89): What an offer to buy a gift says in the HTML export. tdesktop: `export/output/export_output_html_gift_offer.cpp`
 - `crates/tg-export/src/output/html.rs` (6.6k): Port of `export/output/export_output_html.h` and `export/output/export_output_html.cpp`. tdesktop: `export/output/export_output_html.cpp`
 - `crates/tg-export/src/output/html_and_json.rs` (160): Port of `export/output/export_output_html_and_json.h` and `export/output/export_output_html_and_json.cpp`. tdesktop: `export/output/export_output_html_and_json.cpp`
 - `crates/tg-export/src/output/json.rs` (3.1k): Port of `export/output/export_output_json.h` and `export/output/export_output_json.cpp`. tdesktop: `export/output/export_output_json.cpp`
@@ -3083,7 +3086,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-export/tests/golden_export.rs` (2.4k) [test]: Golden tests for `tg-export` JSON and HTML writers, pagination, escaping, file naming/collision rules, and Qt … tdesktop: `export_output_json.cpp`, `export_output_html.cpp`
 - `crates/tg-export/tests/takeout_conformance.rs` (2.2k) [test]: Byte-level tdesktop conformance suite for Data Export (Takeout) (`tg-export`) driven end-to-end against an … tdesktop: `export/export_api_wrap.h`, `export_api_wrap.cpp`, +2
 - `crates/tg-export/tests/tl_source.rs` (1.9k) [test]: Tests for TL -> export data parsing (`tl_parse`) and the TL-backed `ExportSource` (`TlExportSource` over a … tdesktop: `export_data_types.cpp`, `export_api_wrap.cpp`
-- `crates/tg-export/tests/upstream_747_fixes.rs` (320) [test]: Chat export fixes ported from Telegram Desktop 7.4.6 / 7.4.7 (TGB-3149): `57c122e` (bot-allowed text …
+- `crates/tg-export/tests/upstream_747_fixes.rs` (390) [test]: Chat export fixes ported from Telegram Desktop 7.4.6 / 7.4.7 (TGB-3149): `57c122e` (bot-allowed text …
 
 ### tg-fuzz files
 
@@ -3585,6 +3588,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-ui/src/platform/win_title.rs` (230): Custom Windows frameless window title bar with minimize, maximize/restore, and close buttons. tdesktop: `lib_ui/ui/platform/win/ui_window_title_win.cpp`, `lib_ui/ui/platform/win/ui_window_win.cpp`
 - `crates/tg-ui/src/premium_sold.rs` (40): Whether Telegram Premium can be had by the account the window shows (`Main::Session::premiumPossible` …
 - `crates/tg-ui/src/quote_bar.rs` (110): The bar at the left of a reply, a quote or a web page: in one colour, or in slanted bands of two or three … tdesktop: `ui/text/text_quote.cpp`
+- `crates/tg-ui/src/script_fonts.rs` (320): Which installed fonts draw Arabic and Hebrew, which the bundled fonts lack.
 - `crates/tg-ui/src/soft_raster.rs` (450): Headless software rasterizer for egui frames, used by tests that write documentation screenshots …
 - `crates/tg-ui/src/spoiler_line.rs` (220): One line of preview text with its spoiler parts hidden under the particle cover: the chat-list row, the …
 - `crates/tg-ui/src/stand_in/colors.rs` (3): Source-compatibility re-exports for `crate::theme` palette types.
@@ -3667,7 +3671,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-video/src/streaming/document.rs` (330): Shared streaming document and per-view instance handles with priority arbitration and adaptive quality … tdesktop: `media/streaming/media_streaming_document.cpp`, `media/streaming/media_streaming_instance.cpp`
 - `crates/tg-video/src/streaming/loader.rs` (420): Byte-range loader trait, priority queue, local/memory loaders, and bandwidth estimator. tdesktop: `media/streaming/media_streaming_loader.cpp`, `media_streaming_loader_local.cpp`, +1
 - `crates/tg-video/src/streaming/mod.rs` (48): Streaming video/audio playback subsystem.
-- `crates/tg-video/src/streaming/player.rs` (740): High-level streaming video/audio player with A/V sync, buffering, and seeking. tdesktop: `media/streaming/media_streaming_player.cpp`
+- `crates/tg-video/src/streaming/player.rs` (770): High-level streaming video/audio player with A/V sync, buffering, and seeking. tdesktop: `media/streaming/media_streaming_player.cpp`
 - `crates/tg-video/src/streaming/reader.rs` (1.0k): Sliced partial file reader with priority prefetching and LRU slice cache. tdesktop: `media/streaming/media_streaming_reader.cpp`
 - `crates/tg-video/src/streaming/std_io.rs` (91): `std::io::Read` + `std::io::Seek` over a `StreamingReader`, for decoders outside FFmpeg (the voice message …
 - `crates/tg-video/src/streaming/threaded.rs` (310): Runs a `Decoder` on its own thread so the UI thread never waits for decoding or for the network. tdesktop: `media_streaming_video_track.cpp`
@@ -3777,30 +3781,30 @@ The 30 largest Rust files, as input for the file-splitting task. *Blocks* are th
 |---:|---|---:|---:|---|
 | 1 | `crates/tg-app-window/src/mock_session.rs` | 16k | 6 | `impl MockSessionState` ~700-1600 (920); `impl DialogsBackend for SharedSessionHandle` ~2500-3300 (830); `impl HistoryBackend for SharedSessionHandle` ~3500-5500 (1.9k); `impl HistoryBackend for MockSession` ~5500-6200 (690); `impl BotsBackend for SharedSessionHandle` ~6800-7500 (670); `impl InfoBackend for SharedSessionHandle` ~7600-9700 (2.1k); `impl InfoBackend for MockSession` ~9700-11000 (860); `impl SettingsBackend for SharedSessionHandle` ~11000-11000 (720); `fn build_initial_histories` ~14000-15000 (1.1k) |
 | 2 | `crates/tg-app-live/src/session.rs` | 10k | 0 | `impl LiveSession` ~520-1900 (1.3k); `impl DialogsBackend for LiveSession` ~2300-3000 (680); `impl HistoryBackend for LiveSession` ~3300-5900 (2.5k); `impl InfoBackend for LiveSession` ~6000-7500 (1.5k); `impl SettingsBackend for LiveSession` ~7500-8700 (1.2k); `impl AppSession for LiveSession` ~9200-9700 (470) |
-| 3 | `crates/tg-app-history/src/history/mod.rs` | 8.0k | 175 | `impl HistoryWidget` ~1000-8000 (7.0k), its largest: `fn show_with_backend` (1.8k), `fn show_bot_popups` (340), `fn handle_inner_events` (730), `fn show_active_modals` (850) |
-| 4 | `crates/tg-app-history/src/history/inner.rs` | 7.9k | 8 | `impl HistoryInnerWidget` ~660-5500 (4.9k), its largest: `fn show_with_bots` (2.2k); `fn compute_item_layout_egui_with_quotes` ~6100-6600 (440) |
+| 3 | `crates/tg-app-history/src/history/mod.rs` | 8.1k | 175 | `impl HistoryWidget` ~1000-8000 (7.0k), its largest: `fn show_with_backend` (1.8k), `fn show_bot_popups` (340), `fn handle_inner_events` (730), `fn show_active_modals` (850) |
+| 4 | `crates/tg-app-history/src/history/inner.rs` | 8.0k | 8 | `impl HistoryInnerWidget` ~670-5600 (4.9k), its largest: `fn show_with_bots` (2.2k); `fn compute_item_layout_egui_with_quotes` ~6200-6600 (440) |
 | 5 | `crates/tg-app-live/src/calls.rs` | 7.8k | 0 | `impl LiveCallsController` ~480-4200 (3.7k), its largest: `fn handle_inbound_event` (550), `fn execute_call_action` (170), `fn start_group_call_session` (130), `fn process_group_actions` (130), `fn dispatch_group_rpc` (470), `fn refresh_group_snapshot` (140); `impl CallsBackend for LiveSession` ~4700-5800 (1.1k); `mod tests` ~6100-7800 (1.7k) |
-| 6 | `crates/tg-export/src/output/html.rs` | 6.6k | 0 | `impl RichHtmlRenderer` ~1100-2800 (1.7k); `impl HtmlWrap` ~2800-5300 (2.4k); `impl HtmlWriter` ~5300-5900 (620); `impl AbstractWriter for HtmlWriter` ~5900-6600 (650) |
-| 7 | `crates/tg-app-window/src/window/controller.rs` | 5.9k | 18 | `impl WindowController` ~250-5500 (5.2k), its largest: `fn open_answered_link` (250), `fn show_with_stories` (520), `fn handle_main_widget_action` (330), `fn handle_info_wrap_event` (550), `fn handle_box_event` (440), `fn handle_overlay_event` (190); `mod tests` ~5500-5900 (420) |
+| 6 | `crates/tg-export/src/output/html.rs` | 6.6k | 0 | `impl RichHtmlRenderer` ~1200-2800 (1.7k); `impl HtmlWrap` ~2800-5300 (2.4k); `impl HtmlWriter` ~5300-5900 (620); `impl AbstractWriter for HtmlWriter` ~5900-6600 (650) |
+| 7 | `crates/tg-app-window/src/window/controller.rs` | 6.0k | 18 | `impl WindowController` ~260-5500 (5.2k), its largest: `fn open_answered_link` (250), `fn show_with_stories` (510), `fn handle_main_widget_action` (330), `fn handle_info_wrap_event` (550), `fn handle_box_event` (440), `fn handle_overlay_event` (190); `mod tests` ~5500-6000 (420) |
 | 8 | `crates/tg-app-live/src/history_sections.rs` | 5.9k | 2 | `impl LiveSession` ~580-3800 (3.2k), its largest: `fn load_more_forum_topics` (110), `fn fetch_forum_topics_inner` (120), `fn edit_forum_topic` (110), `fn send_poll_as` (120); `fn admin_log_event_from_tl` ~5400-5800 (370) |
 | 9 | `crates/tg-session/examples/test_dc_smoke.rs` | 5.6k | 0 | `fn run_smoke` ~1000-2100 (1.0k); `fn run_single_account_smoke` ~2200-3700 (1.5k); `fn run_two_account_smoke` ~3700-5500 (1.7k) |
 | 10 | `crates/tg-iv/src/rich_page.rs` | 5.1k | 0 | `fn append_tl_rich_text` ~2000-2300 (270); `fn append_tl_page_block` ~2400-2800 (460); `fn serialize_tl_block` ~3700-4100 (350); `fn rich_block_to_model` ~4300-4600 (270); `fn model_block_to_tl` ~4700-5100 (320) |
-| 11 | `crates/tg-app-live/src/chat_helpers.rs` | 5.0k | 0 | `impl LiveSession` ~1200-3200 (2.0k), its largest: `fn refresh_all_stickers` (85), `fn refresh_faved_stickers` (70), `fn refresh_recent_stickers` (88), `fn refresh_custom_emoji_sets` (86), `fn resolve_gif_search_bot` (97), `fn search_gifs_page` (140); `impl ChatHelpersBackend for LiveSession` ~3500-4300 (840) |
+| 11 | `crates/tg-app-live/src/chat_helpers.rs` | 5.0k | 0 | `impl LiveSession` ~1200-3200 (2.0k), its largest: `fn refresh_all_stickers` (85), `fn refresh_faved_stickers` (70), `fn refresh_recent_stickers` (88), `fn refresh_custom_emoji_sets` (86), `fn resolve_gif_search_bot` (97), `fn search_gifs_page` (140); `impl ChatHelpersBackend for LiveSession` ~3500-4300 (850) |
 | 12 | `crates/tg-app/tests/all/live_tests.rs` | 4.8k | 0 | `fn live_session_send_edit_delete_forward_read_typing_draft` ~500-700 (200); `fn live_session_business_backend_rpcs` ~1500-2200 (650); `fn live_session_payments_stars_gifts_promo_giveaway_rpcs` ~2200-2800 (630); `fn live_session_passport_rpcs` ~2900-3100 (200); `fn live_session_admin_2fa_and_export_rpcs` ~3100-3600 (520); `fn live_session_bots_backend_all_rpcs` ~3800-4400 (590); `fn live_session_webview_backend_all_rpcs_and_instant_view` ~4400-4700 (380) |
 | 13 | `crates/tg-app-history/src/history/sections_ui.rs` | 4.8k | 0 | `impl PinnedSectionWidget` ~530-740 (210); `impl ForumTopicsWidget` ~850-1600 (700); `impl SavedSublistsWidget` ~1800-2000 (240); `impl AdminLogSectionWidget` ~2000-2300 (250); `impl SubsectionTabsWidget` ~3000-4200 (1.2k); `impl SelfForwardsTaggerState` ~4300-4800 (470) |
 | 14 | `crates/tg-app-live/src/search_and_info.rs` | 4.6k | 0 | `impl LiveSession` ~990-2700 (1.7k); `fn search_dialogs` ~3100-3400 (300) |
 | 15 | `crates/tg-app-window/src/window/deep_links.rs` | 4.5k | 0 | `enum DeepLink` ~330-520 (190); `fn try_convert_url_to_local` ~520-900 (380); `fn dispatch_parsed_deep_link` ~1400-1800 (480); `fn match_settings_exact` ~2400-2800 (450); `fn parse_local_url_handlers` ~2900-3300 (390); `fn parse_resolve_handler` ~3300-3500 (200); `mod tests` ~4000-4500 (520) |
 | 16 | `crates/tg-app-history/src/history/compose_boxes.rs` | 4.3k | 0 | `impl ScheduleBoxState` ~110-540 (430); `impl AddPollOptionBoxState` ~630-830 (200); `impl CreatePollBoxState` ~890-1400 (540); `impl LocationPickerBoxState` ~1500-2200 (670); `impl PhotoEditorModalState` ~2600-3200 (670); `impl AttachFilesBoxState` ~3300-3900 (550) |
-| 17 | `crates/tg-app-core/src/history/backend.rs` | 4.3k | 0 | `trait HistoryBackend` ~1700-4000 (2.3k); `trait Layer233ExtrasBackend` ~4100-4300 (180) |
+| 17 | `crates/tg-app-core/src/history/backend.rs` | 4.3k | 0 | `trait HistoryBackend` ~1700-4100 (2.3k); `trait Layer233ExtrasBackend` ~4100-4300 (180) |
 | 18 | `crates/tg-session/tests/all/search_topics_conformance.rs` | 4.2k | 0 | `impl ScriptedServer` ~190-640 (450); `fn search_in_chat_filters_from_saved_topic_tags_paging_cache_and_empty_error` ~1000-1400 (380); `fn search_counters_contacts_and_public_posts_hashtag_flood` ~1700-2000 (260); `fn forum_topics_paging_get_by_id_deleted_min_and_channel_forum_missing` ~2000-2200 (240); `fn forum_topics_crud_pin_reorder_delete_history_and_live_updates` ~2200-2500 (310); `fn saved_dialogs_paging_pinned_monoforum_and_unsupported` ~2700-2900 (200); `fn saved_dialogs_pin_reorder_history_delete_read_and_live_updates` ~2900-3100 (230); `fn scheduled_messages_hash_throttle_send_delete_and_live_updates` ~3300-3600 (270); `fn quick_replies_hash_messages_send_edit_delete_and_live_updates` ~3600-3900 (310) |
 | 19 | `crates/tg-app-live/src/convert.rs` | 4.1k | 0 | `fn dialog_item_from_session` ~860-1100 (220); `fn message_to_history_message_with_resolvers` ~1500-1800 (210); `fn convert_message_media` ~1900-2500 (560); `fn message_to_incoming_notification` ~2600-2800 (180); `fn peer_to_info_profile` ~2800-3000 (220) |
 | 20 | `crates/tg-session/src/runtime.rs` | 4.1k | 4 | `impl SessionRuntime` ~600-1500 (940); `impl SessionActor` ~1800-3900 (2.1k), its largest: `fn run` (170), `fn run_startup` (110), `fn handle_command` (320), `fn on_request_done` (230), `fn start_send` (110), `fn drain_update_events` (170) |
-| 21 | `crates/tg-app-media/src/media/overlay.rs` | 3.9k | 6 | `impl MediaOverlayWidget` ~530-3600 (3.0k), its largest: `fn show` (580), `fn handle_keyboard` (180), `fn paint_footer` (120), `fn paint_bottom_actions` (120), `fn paint_more_menu` (190), `fn paint_and_handle_ocr_overlay` (160) |
+| 21 | `crates/tg-app-media/src/media/overlay.rs` | 4.0k | 6 | `impl MediaOverlayWidget` ~540-3700 (3.1k), its largest: `fn show` (590), `fn handle_keyboard` (180), `fn paint_footer` (120), `fn paint_bottom_actions` (120), `fn paint_more_menu` (190), `fn paint_and_handle_ocr_overlay` (160) |
 | 22 | `crates/tg-app-history/src/history/mock.rs` | 3.9k | 0 | `impl MockHistoryStore` ~280-1400 (1.1k); `impl HistoryBackend for MockHistoryStore` ~1500-3300 (1.8k), its largest: `fn send_message` (67), `fn forward_messages` (63), `fn send_message_extended` (150), `fn forward_messages_with_options` (67); `impl HistoryBackend for MockHistoryBackendAdapter` ~3400-3900 (470) |
 | 23 | `crates/tg-app-history/src/history/compose_extras.rs` | 3.9k | 0 | `impl VoiceRecorderController` ~200-510 (320); `fn paint_voice_recording_bar` ~550-720 (170); `impl RoundVideoRecorderState` ~800-1000 (230); `impl ComposeSpellchecker` ~1100-1500 (420); `impl LinkPreviewEditorState` ~1600-1900 (280); `impl InlineBotPanelState` ~2000-2200 (200); `impl MessageEffectsPickerState` ~2400-2700 (300); `impl ReactionsPickerState` ~2700-3300 (520); `impl TranslateBarState` ~3400-3700 (310) |
 | 24 | `crates/tg-app/src/live_host/host.rs` | 3.8k | 1 | `impl LiveActiveWorkspace` ~260-1200 (980); `impl LiveActivePhase` ~1600-2100 (430); `impl LiveAppHost` ~2100-3300 (1.2k); `fn build_phase_after_unlock_with` ~3600-3700 (180) |
-| 25 | `crates/tg-api/src/updates.rs` | 3.8k | 1 | `enum UpdateEvent` ~140-320 (180); `impl UpdatesHandler` ~540-3500 (3.0k), its largest: `fn apply_batch` (140), `fn route_single_update` (110), `fn apply_confirmed_update` (1.1k) |
-| 26 | `crates/tg-app-history/src/history/media.rs` | 3.8k | 7 | `fn paint_album` ~910-1100 (160); `fn paint_video` ~1200-1300 (150); `fn paint_document` ~1400-1600 (170); `fn paint_voice` ~1600-1900 (320); `fn paint_poll` ~2400-2600 (210); `fn paint_game` ~2800-3000 (180); `fn paint_widget` ~3000-3100 (180); `fn paint_giveaway_card` ~3300-3500 (190); `fn paint_giveaway_results_card` ~3500-3700 (190) |
+| 25 | `crates/tg-app-history/src/history/media.rs` | 3.8k | 7 | `fn paint_album` ~940-1100 (160); `fn paint_video` ~1200-1400 (150); `fn paint_document` ~1500-1600 (170); `fn paint_voice` ~1600-2000 (320); `fn paint_poll` ~2400-2700 (210); `fn paint_game` ~2800-3000 (180); `fn paint_widget` ~3000-3200 (180); `fn paint_giveaway_card` ~3300-3500 (190); `fn paint_giveaway_results_card` ~3500-3700 (190) |
+| 26 | `crates/tg-api/src/updates.rs` | 3.8k | 1 | `enum UpdateEvent` ~140-320 (180); `impl UpdatesHandler` ~540-3500 (3.0k), its largest: `fn apply_batch` (140), `fn route_single_update` (110), `fn apply_confirmed_update` (1.1k) |
 | 27 | `crates/tg-session/tests/all/account_security_conformance.rs` | 3.7k | 0 | `impl ScriptedServer` ~340-710 (370); `fn cloud_password_set_change_passport_reencrypt_and_remove_over_mtproto` ~1100-1600 (470); `fn cloud_password_recovery_and_reset_wait_period_over_mtproto` ~1600-1800 (220); `fn sessions_authorizations_ttl_flags_and_new_auth_updates_over_mtproto` ~1800-2100 (330); `fn notify_settings_scopes_topics_sounds_stories_exceptions_and_updates_over_mtproto` ~2200-2800 (580); `fn account_settings_sync_content_global_privacy_ttl_profile_username_birthday_channel_over_mtproto` ~2800-3200 (420); `fn presence_update_status_timing_self_updates_and_local_settings_mirror_over_mtproto` ~3200-3700 (480) |
 | 28 | `crates/tg-session/tests/all/stickers_sync_conformance.rs` | 3.7k | 0 | `impl ScriptedServer` ~190-640 (450); `fn hash_algorithm_hand_computed_vectors_and_list_hashes` ~930-1100 (200); `fn stickers_masks_emoji_featured_recent_faved_gifs_sync_not_modified_and_timing_over_wire` ~1100-1700 (550); `fn reactions_emoji_statuses_groups_keywords_and_server_hashed_lists_over_wire` ~1700-2600 (910); `fn live_server_updates_dispatch_refetch_and_local_mutations_over_wire` ~2600-3200 (610); `fn sticker_set_loading_variants_install_archived_uninstall_reorder_and_storage_over_wire` ~3200-3700 (470) |
 | 29 | `crates/tg-app-live/src/upload.rs` | 3.6k | 4 | `fn upload_source_async` ~740-1000 (280); `fn upload_outgoing_media_async` ~1100-1600 (480); `fn upload_video_async` ~1600-1800 (160); `impl LiveSession` ~2200-2900 (740); `fn send_history_media_extended` ~3000-3300 (320) |
@@ -3815,7 +3819,7 @@ Files without a `//!` module doc, largest first. Add a doc (what the file owns, 
 - `crates/tg-editor/tests/multi_clip_and_drafts.rs` (760 lines)
 - `crates/tg-calls/tests/call_state_machine.rs` (700 lines)
 - `crates/tg-app-core/src/user_error_tests.rs` (670 lines)
-- `crates/tg-calls/tests/group_calls.rs` (520 lines)
+- `crates/tg-calls/tests/group_calls.rs` (540 lines)
 - `crates/tg-data/tests/all/updates_fsm.rs` (470 lines)
 - `crates/tg-ui/src/over/tests.rs` (460 lines)
 - `crates/tg-data/tests/all/dialogs_and_filters.rs` (410 lines)

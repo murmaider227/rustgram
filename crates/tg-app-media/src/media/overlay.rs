@@ -491,6 +491,10 @@ pub struct MediaOverlayWidget {
     menu_at: Option<Pos2>,
     /// The space bar is down since then, and the speed before it doubled.
     space_held_since: Option<(i64, Option<f64>)>,
+    /// Where the video on show was last asked to start.
+    started_at_ms: i64,
+    /// A video whose stream failed is opened again at this time with the next frame.
+    restart_at_ms: Option<i64>,
 }
 
 impl Default for MediaOverlayWidget {
@@ -571,6 +575,8 @@ impl MediaOverlayWidget {
             chapters_of: None,
             menu_at: None,
             space_held_since: None,
+            started_at_ms: 0,
+            restart_at_ms: None,
         }
     }
 
@@ -823,7 +829,7 @@ impl MediaOverlayWidget {
                     .gallery
                     .current()
                     .is_some_and(|item| item.kind.loops_by_default())
-                    && player.stage() != PlayerStage::Finished,
+                    && player.is_active(),
             ),
             _ => (false, false),
         };
@@ -1175,8 +1181,50 @@ impl MediaOverlayWidget {
         }
     }
 
+    /// Whether the video on show could not be loaded any further.
+    fn is_stream_failed(&self) -> bool {
+        match &self.content {
+            ActiveContent::Video { player, .. } => player.stage() == PlayerStage::Failed,
+            ActiveContent::Error(_) => (self.gallery.current())
+                .is_some_and(|item| matches!(item.kind, MediaItemKind::Video | MediaItemKind::Gif)),
+            _ => false,
+        }
+    }
+
+    /// Play and seek of a video whose stream failed: [`Self::show`] opens it again at
+    /// `position_ms`, or where it stopped (`OverlayWidget::restartAtSeekPosition` with
+    /// `streamedDocumentLoadFailed`). `false` when nothing failed.
+    fn restart_failed(&mut self, position_ms: Option<i64>, world_now_ms: i64) -> bool {
+        if !self.is_stream_failed() {
+            return false;
+        }
+        let stopped_at = match &self.content {
+            ActiveContent::Video { player, .. } => player.position_ms(world_now_ms),
+            _ => self.started_at_ms,
+        };
+        self.restart_at_ms = Some(position_ms.unwrap_or(stopped_at).max(0));
+        self.controls.note_activity(world_now_ms);
+        true
+    }
+
+    /// `OverlayWidget::restartFailedStreamingAt`: the reader keeps its error, so the video gets a
+    /// new one. Full screen stays.
+    fn restart_failed_stream(&mut self, backend: &dyn MediaBackend, world_now_ms: i64) {
+        let Some(position_ms) = self.restart_at_ms.take() else {
+            return;
+        };
+        if self.is_stream_failed()
+            && let Some(item) = self.gallery.current().cloned()
+        {
+            self.read_item(backend, &item, position_ms, false, world_now_ms);
+        }
+    }
+
     /// Seeks the active video to `position_ms`.
     pub fn seek_video(&mut self, position_ms: i64, world_now_ms: i64) {
+        if self.restart_failed(Some(position_ms), world_now_ms) {
+            return;
+        }
         if let ActiveContent::Video { player, .. } = &mut self.content {
             let _ = player.seek(position_ms.max(0), Some(world_now_ms));
             let _ = player.step_video(world_now_ms);
@@ -1209,6 +1257,7 @@ impl MediaOverlayWidget {
         self.chapters_of = None;
         self.menu_at = None;
         self.end_space_boost();
+        self.restart_at_ms = None;
         self.ocr.reset();
         self.playback_sponsored = PlaybackSponsoredOverlay::new();
 
@@ -1259,26 +1308,37 @@ impl MediaOverlayWidget {
                     self.volume,
                 )));
             }
-            _ => {
-                let start = VideoStart {
-                    position_ms: start_pos_ms,
-                    paused: start_paused,
-                    volume: self.volume,
-                    speed: self.speed,
-                };
-                let reading = backend
-                    .shared()
-                    .and_then(|shared| start_reading(shared, item.clone(), start));
-                match reading {
-                    Some(reading) => self.content = ActiveContent::Loading(reading),
-                    None => {
-                        let loaded = read_content(backend, &item, start);
-                        self.show_loaded(&item, loaded, world_now_ms);
-                    }
-                }
-            }
+            _ => self.read_item(backend, &item, start_pos_ms, start_paused, world_now_ms),
         }
         Ok(())
+    }
+
+    /// Reads and decodes `item`; a video starts at `position_ms`.
+    fn read_item(
+        &mut self,
+        backend: &dyn MediaBackend,
+        item: &MediaItem,
+        position_ms: i64,
+        paused: bool,
+        world_now_ms: i64,
+    ) {
+        self.started_at_ms = position_ms;
+        let start = VideoStart {
+            position_ms,
+            paused,
+            volume: self.volume,
+            speed: self.speed,
+        };
+        let reading = backend
+            .shared()
+            .and_then(|shared| start_reading(shared, item.clone(), start));
+        match reading {
+            Some(reading) => self.content = ActiveContent::Loading(reading),
+            None => {
+                let loaded = read_content(backend, item, start);
+                self.show_loaded(item, loaded, world_now_ms);
+            }
+        }
     }
 
     /// Fits the content of `item` with this size into the window.
@@ -1317,8 +1377,13 @@ impl MediaOverlayWidget {
                 {
                     player.attach_audio(output.player_audio());
                 }
+                let full_screen = self.zoom.full_screen_video;
                 if let Some(size) = player.info().video.as_ref().map(|video| video.size) {
                     self.fit_content(item, size.width, size.height);
+                }
+                if full_screen && !self.zoom.full_screen_video {
+                    // The same video again (`restoreReplacedStreaming`).
+                    self.toggle_fullscreen_video();
                 }
                 // They may have been changed while the video was read.
                 let _ = player.set_volume(self.volume);
@@ -1332,7 +1397,7 @@ impl MediaOverlayWidget {
                 let dur = player.total_duration_ms().max(item.duration_ms);
                 self.controls.set_volume(self.volume);
                 self.controls.set_speed(self.speed);
-                self.controls.in_fullscreen = false;
+                self.controls.in_fullscreen = self.zoom.full_screen_video;
                 self.controls.opacity = 1.0;
                 self.controls.note_activity(world_now_ms);
                 self.controls
@@ -1445,6 +1510,7 @@ impl MediaOverlayWidget {
             return events;
         }
 
+        self.restart_failed_stream(backend, world_now_ms);
         self.take_loaded(ctx, world_now_ms);
         // Advance video streaming & upload frame texture.
         self.update_active_texture(ctx, world_now_ms);
@@ -2049,7 +2115,14 @@ impl MediaOverlayWidget {
                 rendered_flip_h,
                 rendered_flip_v,
             } => {
+                let was_active = player.is_active();
                 let outcome = player.step_video(world_now_ms);
+                if was_active && player.stage() == PlayerStage::Failed {
+                    // The play button shows that it stopped (`handleStreamingError`).
+                    self.controls.note_activity(world_now_ms);
+                    self.controls_fade.activate(world_now_ms);
+                    ctx.request_repaint();
+                }
                 drop_unplayed_audio(player);
                 let repaint_after = next_step_delay(outcome.as_ref().ok());
                 let needs_transform_refresh =
@@ -2108,7 +2181,8 @@ impl MediaOverlayWidget {
         world_now_ms: i64,
         events: &mut Vec<OverlayEvent>,
     ) {
-        let is_video = matches!(self.content, ActiveContent::Video { .. });
+        let is_video =
+            matches!(self.content, ActiveContent::Video { .. }) || self.is_stream_failed();
         let (
             left,
             right,
@@ -2379,8 +2453,10 @@ impl MediaOverlayWidget {
 
     fn toggle_video_play_pause(&mut self, world_now_ms: i64) {
         self.paused_by_call = None;
-        let mut now_paused = None;
-        if let ActiveContent::Video { player, .. } = &mut self.content {
+        let mut now_paused = self.restart_failed(None, world_now_ms).then_some(false);
+        if now_paused.is_none()
+            && let ActiveContent::Video { player, .. } = &mut self.content
+        {
             if player.stage() == PlayerStage::Finished {
                 let _ = player.seek(0, Some(world_now_ms));
                 player.start(world_now_ms);
@@ -2404,6 +2480,10 @@ impl MediaOverlayWidget {
             let dur = player.total_duration_ms().max(0);
             let cur = player.position_ms(world_now_ms);
             let target = (cur + delta_ms).clamp(0, dur.max(0));
+            if player.stage() == PlayerStage::Failed {
+                self.restart_failed(Some(target), world_now_ms);
+                return;
+            }
             let _ = player.seek(target, Some(world_now_ms));
             let _ = player.step_video(world_now_ms);
             self.controls.note_activity(world_now_ms);
@@ -2437,7 +2517,9 @@ impl MediaOverlayWidget {
         self.controls.note_activity(world_now_ms);
         match action {
             PlaybackControlsAction::Play => {
-                if let ActiveContent::Video { player, .. } = &mut self.content {
+                if !self.restart_failed(None, world_now_ms)
+                    && let ActiveContent::Video { player, .. } = &mut self.content
+                {
                     if player.stage() == PlayerStage::Finished {
                         let _ = player.seek(0, Some(world_now_ms));
                     }
@@ -2451,6 +2533,8 @@ impl MediaOverlayWidget {
                 }
                 let _ = self.playback_sponsored.set_paused(true, world_now_ms);
             }
+            // A stream that failed starts again where the line is let go.
+            PlaybackControlsAction::SeekProgress(_) if self.is_stream_failed() => {}
             PlaybackControlsAction::SeekProgress(pos_ms)
             | PlaybackControlsAction::SeekFinished(pos_ms) => {
                 self.seek_video(pos_ms, world_now_ms);

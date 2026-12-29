@@ -57,6 +57,24 @@ fn item(id: u64, kind: MediaItemKind) -> MediaItem {
     }
 }
 
+/// A connection that breaks: while `down`, nothing but the start of the file and its index comes.
+struct Flaky {
+    file: MemoryRangeLoader,
+    down: Arc<AtomicBool>,
+}
+
+impl RangeLoader for Flaky {
+    fn size(&self) -> u64 {
+        self.file.size()
+    }
+    fn load_range(&self, offset: u64, len: usize) -> tg_video::Result<Vec<u8>> {
+        if self.down.load(Ordering::Acquire) {
+            return Err(tg_video::StreamingError::LoadFailed.into());
+        }
+        self.file.load_range(offset, len)
+    }
+}
+
 /// A slow disk: files come only while the gate is open.
 struct Disk {
     items: Mutex<Vec<MediaItem>>,
@@ -64,6 +82,8 @@ struct Disk {
     open: AtomicBool,
     /// Small pictures do not come.
     broken: AtomicBool,
+    /// Videos do not come.
+    down: Arc<AtomicBool>,
     /// Threads that read a file.
     readers: Mutex<Vec<ThreadId>>,
     copied: Mutex<Vec<RgbaImage>>,
@@ -92,6 +112,7 @@ impl Window {
             video,
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            down: Arc::default(),
             readers: Mutex::default(),
             copied: Mutex::default(),
             inner: MockMediaBackend::new(),
@@ -121,7 +142,10 @@ impl MediaBackend for Window {
     }
     fn open_range_loader(&self, _: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>> {
         self.0.read();
-        Ok(Arc::new(MemoryRangeLoader::new(self.0.video.clone())?))
+        Ok(Arc::new(Flaky {
+            file: MemoryRangeLoader::new(self.0.video.clone())?,
+            down: Arc::clone(&self.0.down),
+        }))
     }
     fn save_to_disk(&self, _: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
         Ok(destination.to_path_buf())
@@ -634,4 +658,102 @@ fn keys_and_chapters_of_a_video() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
     harness.step();
     assert!(!full(&harness));
+}
+
+/// The clip of [`broken_video`] at a time when its stream has just failed.
+fn broken_video(harness: &mut Harness<'_, Viewer>, window: &Window) -> i64 {
+    step_until(harness, "the video", |v| {
+        v.overlay.controls().position_ms > 200
+    });
+    window.0.down.store(true, Ordering::Release);
+    step_until(harness, "the failure", |v| v.overlay.is_stream_failed());
+    harness.state().overlay.controls().position_ms
+}
+
+fn playing(viewer: &Viewer) -> bool {
+    matches!(&viewer.overlay.content, super::ActiveContent::Video { player, .. }
+        if player.is_active() && !player.is_paused())
+}
+
+fn long_video() -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    tg_video::generate_test_clip(&path, 640, 360, 30, 20_000, false).expect("mp4");
+    let video = std::fs::read(&path).expect("mp4");
+    assert!(
+        video.len() > 4 * tg_video::PART_SIZE as usize,
+        "{}",
+        video.len()
+    );
+    video
+}
+
+/// A part that did not come ended the video for good (TGB-3432).
+#[test]
+fn play_and_seek_start_a_failed_video_again() {
+    let window = Window::new(vec![item(1, MediaItemKind::Video)], long_video());
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    let stopped = broken_video(&mut harness, &window);
+    for _ in 0..20 {
+        harness.step();
+    }
+    let controls = harness.state().overlay.controls();
+    assert!(
+        !controls.show_pause,
+        "the play button shows that it stopped"
+    );
+    assert_eq!(controls.position_ms, stopped, "the time does not run on");
+
+    // Still no connection: it can be tried again and again.
+    harness.key_press(egui::Key::K);
+    harness.step();
+    step_until(&mut harness, "the second failure", |v| {
+        v.overlay.error_message().is_some()
+    });
+    window.0.down.store(false, Ordering::Release);
+    harness.key_press(egui::Key::K);
+    harness.step();
+    step_until(&mut harness, "play", playing);
+    let position = harness.state().overlay.controls().position_ms;
+    assert!(
+        (stopped - 50..stopped + 1_500).contains(&position),
+        "{position}, not {stopped}"
+    );
+
+    broken_video(&mut harness, &window);
+    window.0.down.store(false, Ordering::Release);
+    harness.state_mut().overlay.toggle_fullscreen_video();
+    let now_ms = harness.state().now_ms;
+    harness.state_mut().overlay.seek_video(15_000, now_ms);
+    harness.step();
+    step_until(&mut harness, "seek", playing);
+    let overlay = &harness.state().overlay;
+    assert!((15_000..17_000).contains(&overlay.controls().position_ms));
+    assert!(
+        overlay.zoom_state().full_screen_video,
+        "it stays in full screen"
+    );
+}
+
+/// `Pip::handleStreamingError` closes the small window.
+#[test]
+fn a_failed_video_leaves_picture_in_picture() {
+    let window = Window::new(vec![item(1, MediaItemKind::Video)], long_video());
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    broken_video(&mut harness, &window);
+    let content = std::mem::replace(
+        &mut harness.state_mut().overlay.content,
+        super::ActiveContent::None,
+    );
+    let super::ActiveContent::Video { player, .. } = content else {
+        panic!("no video");
+    };
+    let screen = crate::media::PipRect::new(0, 0, 1000, 700);
+    let shown = item(1, MediaItemKind::Video);
+    let mut pip = crate::media::PipWindow::new(shown, *player, screen, 1.0);
+    let ctx = harness.ctx.clone();
+    let event = pip.show(&ctx, Rect::from_min_size(Pos2::ZERO, SIZE), 10_000);
+    assert!(matches!(event, Some(crate::media::PipEvent::Closed)));
 }

@@ -6,11 +6,11 @@
 //! - `Telegram/SourceFiles/history/view/history_view_transcribe_button.cpp`
 //! - `Telegram/SourceFiles/menu/menu_item_rate_transcribe_session.cpp`
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use tg_api::RpcClient;
 use tg_api::convert::{input_peer_for, peer_id_from_tl};
+use tg_api::{AppConfigValue, RpcClient};
 use tg_session::SessionRuntime;
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::sync::broadcast;
@@ -141,6 +141,8 @@ impl TranscribeLimits {
             trials_remaining: self.trials_count.max(0) as u32,
             trials_refresh_at: self.trials_refresh_at,
             trials_max_secs: (self.trials_max_length_ms / 1000).max(0) as u32,
+            free_here: free_for_peer,
+            trials_offered: self.trials_support,
         }
     }
 
@@ -174,9 +176,30 @@ pub struct TranscribeState {
     pub free_peers: std::collections::HashSet<PeerId>,
     /// Most recent trial-quota toast produced after a `messages.transcribeAudio` response.
     pub last_trial_toast: Option<String>,
+    /// The server said how many free transcriptions there are: from then on its answers count.
+    trials_known: bool,
 }
 
 impl TranscribeState {
+    /// Takes over what the app config says of free transcriptions (`Transcribes::trialsSupport`,
+    /// `trialsCount`, `trialsMaxLengthMs`, `LevelLimits::groupTranscribeLevelMin`).
+    pub(crate) fn read_app_config(&mut self, values: &BTreeMap<String, AppConfigValue>) {
+        let number = |key: &str| match values.get(key) {
+            Some(AppConfigValue::Number(number)) => Some(*number as i32),
+            _ => None,
+        };
+        let seconds = number("transcribe_audio_trial_duration_max").unwrap_or(300);
+        self.limits.trials_max_length_ms = i64::from(seconds) * 1000;
+        self.limits.group_free_transcribe_level = number("group_transcribe_level_min").unwrap_or(6);
+        if !std::mem::replace(&mut self.trials_known, true) {
+            let count = number("transcribe_audio_trial_weekly_number").unwrap_or(0);
+            let until = number("transcribe_audio_trial_cooldown_until").unwrap_or(0);
+            self.limits.trials_support = count > 0 || until > 0;
+            self.limits.trials_count = count.max(0);
+            self.limits.trials_refresh_at = until;
+        }
+    }
+
     /// Creates a fresh transcription state with default limits.
     #[must_use]
     pub fn new() -> Self {
@@ -300,12 +323,26 @@ impl LiveSession {
     #[must_use]
     pub fn transcribe_limits_view(&self, peer_id: Option<PeerId>) -> TranscribeLimitsView {
         let now = now_unix_i32();
-        let free_for = peer_id.is_some_and(|p| {
-            self.transcribes
-                .lock()
-                .is_ok_and(|g| g.free_peers.contains(&p))
-        });
+        let free_for = peer_id.is_some_and(|p| self.transcribes_free_in(p));
         self.transcribe_limits_snapshot().to_view(now, free_for)
+    }
+
+    /// `Transcribes::freeFor`: the boosts of the group are enough.
+    fn transcribes_free_in(&self, peer_id: PeerId) -> bool {
+        let Ok((known, needed)) = self.transcribes.lock().map(|state| {
+            (
+                state.free_peers.contains(&peer_id),
+                state.limits.group_free_transcribe_level,
+            )
+        }) else {
+            return false;
+        };
+        known
+            || (needed > 0
+                && self.read_session(|s| {
+                    let group = s.peer(to_data_peer(peer_id)).and_then(|p| p.as_channel());
+                    group.is_some_and(|g| g.is_megagroup() && g.level_hint >= needed)
+                }))
     }
 
     /// Returns the UI transcription entry for `(peer_id, msg_id)`, if any.
@@ -396,10 +433,7 @@ impl LiveSession {
         // 2. Enforce Premium / trial lock & max duration checks (`history_view_transcribe_button.cpp`).
         let now = now_unix_i32();
         let limits = self.transcribe_limits_snapshot();
-        let free_for = self
-            .transcribes
-            .lock()
-            .is_ok_and(|g| g.free_peers.contains(&peer_id));
+        let free_for = self.transcribes_free_in(peer_id);
 
         if limits.has_lock(now, free_for) {
             return TranscribeToggleOutcome::PremiumRequired {

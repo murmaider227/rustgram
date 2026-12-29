@@ -40,6 +40,7 @@ mod story_acts;
 mod story_grid;
 pub mod strings;
 pub mod top_bar;
+mod unofficial_note;
 pub use tg_app_core::info::values;
 pub mod wrap_widget;
 

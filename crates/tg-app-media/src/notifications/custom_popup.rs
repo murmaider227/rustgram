@@ -17,6 +17,7 @@ use tg_ui::icons::paint_style_icon;
 use tg_ui::tg_style::st;
 use tg_ui::tg_theme::{EmbeddedType, Palette as ThemePalette};
 use tg_ui::theme::{Colors, ThemeManager};
+use tg_ui::userpic::EmptyUserpic;
 
 use crate::notifications::settings::{NotificationPreferences, ScreenCorner};
 use crate::notifications::strings;
@@ -93,6 +94,8 @@ pub struct CustomPopupContent {
     pub subtitle: Option<String>,
     /// Message preview text.
     pub message: String,
+    /// The chat is Saved Messages: the bookmark is its picture.
+    pub is_self: bool,
     /// Two-letter avatar initials.
     pub initials: String,
     /// Avatar circle RGB color.
@@ -112,6 +115,7 @@ fn hidden_content(id: NotificationId) -> CustomPopupContent {
         title: strings::APP_NAME.to_owned(),
         subtitle: None,
         message: tg_lang::tr::lng_notification_preview(),
+        is_self: false,
         initials: String::new(),
         avatar_rgb: [0; 3],
         hide_name_and_photo: true,
@@ -672,13 +676,22 @@ impl CustomPopupManager {
                                 );
                                 // `Notification::updateNotifyDisplay`: the peer's photo
                                 // userpic once loaded, unless names and photos are hidden.
+                                let is_self = shown.is_self && !shown.hide_name_and_photo;
+                                if is_self {
+                                    EmptyUserpic::paint_saved_messages(
+                                        ui.painter(),
+                                        avatar_rect,
+                                        theme,
+                                    );
+                                }
                                 let photo_painted = !shown.hide_name_and_photo
+                                    && !is_self
                                     && tg_ui::userpic_images::paint_userpic_image_in_shape(
                                         ui.painter(),
                                         avatar_rect,
                                         card_id.context.peer_id,
                                     );
-                                if !photo_painted {
+                                if !photo_painted && !is_self {
                                     let avatar_color = if shown.hide_name_and_photo {
                                         active_bg
                                     } else {

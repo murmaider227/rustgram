@@ -1510,3 +1510,35 @@ fn a_change_shown_before_its_request_leaves_the_later_click_on_screen() {
     assert_eq!(*asked.lock().expect("asked"), ["second", "second"]);
     assert_eq!(*screen.lock().expect("screen"), "second");
 }
+
+/// A chat that was left took its place among the pinned ones along, and was pinned when it came
+/// back (27680774). One that could not be left keeps its pin.
+#[test]
+fn a_chat_that_is_left_keeps_no_pin() {
+    let pinned = |live: &LiveSession| {
+        live.read_session(|s| {
+            let history = s.history(data_group()).expect("history");
+            (history.is_pinned(0), history.is_pinned(5))
+        })
+    };
+    let (rpc, mut live) = chat();
+    live.write_session(|s| {
+        for folder in [0, 5] {
+            s.set_pinned(tg_data::DialogKey::History(data_group()), folder, true);
+        }
+    });
+    assert_eq!(pinned(&live), (true, true));
+    rpc.hold();
+    rpc.set_handler(|_, _| None);
+    rpc.refuse_with(Some("CHAT_ADMIN_REQUIRED"));
+    while_drawing(|| live.delete_chat(group(), false)).expect("leave");
+    rpc.answer();
+    assert_eq!(failures(&mut live).len(), 1);
+    assert_eq!(pinned(&live), (true, true));
+
+    rpc.refuse_with(None);
+    rpc.set_handler(|ctor, _| Some(agree(ctor)));
+    while_drawing(|| live.delete_chat(group(), false)).expect("leave");
+    assert_eq!(failures(&mut live), []);
+    assert_eq!(pinned(&live), (false, false));
+}

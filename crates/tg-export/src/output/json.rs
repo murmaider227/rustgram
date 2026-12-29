@@ -27,7 +27,7 @@ use crate::output::stats::Stats;
 use crate::output::{AbstractWriter, OutputFormat};
 use crate::settings::{Environment, Settings};
 use crate::stand_in::{
-    PeerId, TimeId, UserId, base64_url_no_pad, credits_is_empty, credits_is_ton,
+    CreditsAmount, PeerId, TimeId, UserId, base64_url_no_pad, credits_is_empty, credits_is_ton,
 };
 
 /// JSON container kind for nesting stack (port of `details::JsonContext::Type`).
@@ -1254,6 +1254,13 @@ fn serialize_message(
     let push_num = |values: &mut Vec<(String, Vec<u8>)>, key: &str, value: String| {
         values.push((key.to_string(), value.into_bytes()));
     };
+    // Matches C++ `push("price_amount_whole", NumberToString(...))` (string-quoted).
+    let push_price = |values: &mut Vec<(String, Vec<u8>)>, price: CreditsAmount| {
+        push_str(values, "price_amount_whole", &price.whole().to_string());
+        push_str(values, "price_amount_nano", &price.nano().to_string());
+        let ton = credits_is_ton(price);
+        push_str(values, "price_currency", if ton { "TON" } else { "Stars" });
+    };
     let push_peer_id = |values: &mut Vec<(String, Vec<u8>)>, key: &str, peer_id: PeerId| {
         values.push((key.to_string(), wrap_peer_id(peer_id)));
     };
@@ -1698,6 +1705,34 @@ fn serialize_message(
         }
         ServiceAction::StarGift {
             gift_id,
+            offer: true,
+            offer_price,
+            offer_expire_at,
+            offer_accepted,
+            offer_declined,
+            offer_expired,
+            offer_outcome,
+            ..
+        } => {
+            push_from(&mut values, "actor");
+            let action = if *offer_outcome {
+                "star_gift_purchase_offer_declined"
+            } else {
+                "star_gift_purchase_offer"
+            };
+            push_str(&mut values, "action", action);
+            push_num(&mut values, "gift_id", gift_id.to_string());
+            push_price(&mut values, *offer_price);
+            if *offer_outcome {
+                push_bool(&mut values, "expired", *offer_expired);
+            } else {
+                push_num(&mut values, "expires", offer_expire_at.to_string());
+                push_bool(&mut values, "accepted", *offer_accepted);
+                push_bool(&mut values, "declined", *offer_declined);
+            }
+        }
+        ServiceAction::StarGift {
+            gift_id,
             stars,
             text,
             anonymous,
@@ -1796,43 +1831,14 @@ fn serialize_message(
                     push_str(&mut values, "comment", reject_comment);
                 }
             } else {
-                // Matches C++ `push("price_amount_whole", NumberToString(...))` (string-quoted).
-                push_str(
-                    &mut values,
-                    "price_amount_whole",
-                    &price.whole().to_string(),
-                );
-                push_str(&mut values, "price_amount_nano", &price.nano().to_string());
-                push_str(
-                    &mut values,
-                    "price_currency",
-                    if credits_is_ton(*price) {
-                        "TON"
-                    } else {
-                        "Stars"
-                    },
-                );
+                push_price(&mut values, *price);
                 push_num(&mut values, "scheduled_date", schedule_date.to_string());
             }
         }
         ServiceAction::SuggestedPostSuccess { price } => {
             push_from(&mut values, "actor");
             push_str(&mut values, "action", "suggested_post_success");
-            push_str(
-                &mut values,
-                "price_amount_whole",
-                &price.whole().to_string(),
-            );
-            push_str(&mut values, "price_amount_nano", &price.nano().to_string());
-            push_str(
-                &mut values,
-                "price_currency",
-                if credits_is_ton(*price) {
-                    "TON"
-                } else {
-                    "Stars"
-                },
-            );
+            push_price(&mut values, *price);
         }
         ServiceAction::SuggestedPostRefund { payer_initiated } => {
             push_from(&mut values, "actor");

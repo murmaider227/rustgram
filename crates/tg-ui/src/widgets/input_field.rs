@@ -366,6 +366,12 @@ impl<'a> InputField<'a> {
             }
         };
 
+        if !self.placeholder.is_empty() {
+            // The hint is the name of the field, also when it holds text.
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_label(self.placeholder);
+            });
+        }
         if self.password {
             forget_undo(ui.ctx(), edit_id);
         }

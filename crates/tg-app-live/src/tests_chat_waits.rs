@@ -648,3 +648,43 @@ fn a_message_that_comes_after_its_count_is_not_counted_twice() {
     state.record_message_added(data_peer, tg_data::MsgId(10));
     assert_eq!(counts(&mut live), Some(1), "the count that goes with it");
 }
+
+/// The server keeps more favourites than it shows: when one goes, the next one comes back
+/// (cbf40664).
+#[test]
+fn a_hidden_favourite_comes_back_when_another_one_goes() {
+    const STICKER: tg_chat::types::DocumentId = tg_chat::types::DocumentId(9101);
+    const HIDDEN: tg_chat::types::DocumentId = tg_chat::types::DocumentId(9102);
+    let (rpc, mut live) = with_stickers();
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_gone = std::sync::Arc::clone(&gone);
+    rpc.set_handler(move |ctor, _| {
+        use std::sync::atomic::Ordering;
+        use tl_fns::messages as m;
+        match ctor {
+            m::GetFavedStickers::CONSTRUCTOR_ID => {
+                let shown = if is_gone.load(Ordering::Acquire) {
+                    9102
+                } else {
+                    9101
+                };
+                let list = tl_types::messages::FavedStickers {
+                    hash: shown,
+                    packs: Vec::new(),
+                    stickers: vec![make_sticker_doc(shown, 1, "👍", 960, false)],
+                };
+                Some(tl_enums::messages::FavedStickers::FavedStickers(list).to_bytes())
+            }
+            m::FaveSticker::CONSTRUCTOR_ID => {
+                is_gone.store(true, Ordering::Release);
+                Some(true.to_bytes())
+            }
+            _ => None,
+        }
+    });
+    in_background(|| live.refresh_faved_stickers(true).expect("the favourites"));
+    assert!(live.is_sticker_faved(STICKER) && !live.is_sticker_faved(HIDDEN));
+    assert!(!while_drawing(|| live.toggle_faved_sticker(STICKER)));
+    assert!(live.wait_box_work(SOON) && live.wait_panel_background_idle(SOON));
+    assert!(!live.is_sticker_faved(STICKER) && live.is_sticker_faved(HIDDEN));
+}

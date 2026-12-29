@@ -1055,3 +1055,27 @@ fn a_newer_caption_never_overtakes_an_older_one() {
     assert!(host.unsent_edits.is_empty(), "all of it is saved");
     assert!(host.uploads.is_empty());
 }
+
+/// A story that forbids forwarding was in every screenshot and recording (TGB-3433).
+#[test]
+fn a_story_that_forbids_forwarding_keeps_the_window_out_of_captures() {
+    let (mut host, _server) = host();
+    assert!(!host.needs_screenshot_protection(), "nothing is open");
+    let forbid = |host: &mut AppStoriesHost, no_forwards| {
+        let mut story = host.store.lookup(aurora()).expect("story").clone();
+        story.no_forwards = no_forwards;
+        host.store.insert_story(story, NOW);
+    };
+    forbid(&mut host, false);
+    assert!(host.open_story_by_id(aurora().peer, Some(aurora().story)));
+    assert!(!host.needs_screenshot_protection());
+    forbid(&mut host, true);
+    assert!(host.needs_screenshot_protection());
+    assert!(
+        hides_preview(&host.store, aurora(), true),
+        "nor beside another"
+    );
+    assert!(!hides_preview(&host.store, aurora(), false));
+    host.close_for_passcode_lock();
+    assert!(!host.needs_screenshot_protection());
+}

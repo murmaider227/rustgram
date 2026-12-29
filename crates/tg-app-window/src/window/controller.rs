@@ -229,6 +229,8 @@ pub struct WindowController {
     /// The whole chat list kept between frames for lookups by peer (TGB-2920).
     dialogs_snapshot: crate::window::dialogs_snapshot::DialogsSnapshot,
     native_hwnd: isize,
+    /// The story that was drawn last forbids forwarding.
+    story_protected: bool,
     fallback_shortcuts: tg_app_settings::settings::shortcuts::ShortcutManager,
     no_warning_extensions: BTreeSet<String>,
     ip_reveal_warning: bool,
@@ -374,6 +376,7 @@ impl WindowController {
             session_work: session_work::SessionWork::default(),
             dialogs_snapshot: crate::window::dialogs_snapshot::DialogsSnapshot::default(),
             native_hwnd: 0,
+            story_protected: false,
             fallback_shortcuts: tg_app_settings::settings::shortcuts::ShortcutManager::new(),
             no_warning_extensions: BTreeSet::new(),
             ip_reveal_warning: true,
@@ -545,6 +548,31 @@ impl WindowController {
     pub fn sync_screenshot_protection(&mut self, hwnd: isize) {
         self.native_hwnd = hwnd;
         self.media_overlay.sync_screenshot_protection(hwnd);
+    }
+
+    /// Whether the story that was drawn just now may not be captured. The protection ends one
+    /// frame after such a story: until then its picture is still on the screen.
+    pub fn set_story_protected(&mut self, ctx: &egui::Context, protected: bool) {
+        let was = std::mem::replace(&mut self.story_protected, protected);
+        if was && !protected {
+            ctx.request_repaint();
+        }
+        self.protect_window(protected || was);
+    }
+
+    /// Keeps the window out of captures while a story, a view-once message, the viewer or the
+    /// floating video shows protected content.
+    fn protect_window(&mut self, story: bool) {
+        self.media_overlay.set_protected_elsewhere(
+            story
+                || self.main_widget.history().is_view_once_open()
+                || self
+                    .pip_window
+                    .as_ref()
+                    .is_some_and(PipWindow::is_protected),
+        );
+        self.media_overlay
+            .sync_screenshot_protection(self.native_hwnd);
     }
 
     /// Opens the Downloads Manager (`InfoSection::Downloads`) on the main section stack.
@@ -3130,15 +3158,7 @@ impl WindowController {
             self.sync_transfers(&ctx, screen_rect, &palette);
         }
         self.apply_disappearing_events();
-        self.media_overlay.set_protected_elsewhere(
-            self.main_widget.history().is_view_once_open()
-                || self
-                    .pip_window
-                    .as_ref()
-                    .is_some_and(PipWindow::is_protected),
-        );
-        self.media_overlay
-            .sync_screenshot_protection(self.native_hwnd);
+        self.protect_window(self.story_protected);
         self.media_fullscreen
             .sync(&ctx, self.media_overlay.is_open());
 

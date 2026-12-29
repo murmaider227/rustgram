@@ -105,8 +105,16 @@ fn rights_of(peer: &Peer, ctx: SendCheckContext) -> FileSendRights {
             RestrictionCheckResult::WithEveryone => true,
             RestrictionCheckResult::Explicit => false,
         };
-        if peer.as_user().is_some() {
-            return Some(tr::lng_restricted_send_non_premium(peer.name()));
+        if let Some(user) = peer.as_user() {
+            return Some(
+                if user.requires_premium_to_write() && !ctx.account_premium {
+                    tr::lng_restricted_send_non_premium(peer.name())
+                } else if right == ChatBannedRights::SEND_ROUNDVIDEOS {
+                    tr::lng_restricted_send_video_messages(peer.name())
+                } else {
+                    tr::lng_restricted_send_voice_messages(peer.name())
+                },
+            );
         }
         if everyone {
             return Some((notes.everyone)());
@@ -166,6 +174,22 @@ fn rights_of(peer: &Peer, ctx: SendCheckContext) -> FileSendRights {
                 until: |d, t| tr::lng_restricted_send_files_until(d, t),
                 explicit: tr::lng_restricted_send_files,
                 everyone: tr::lng_restricted_send_files_all,
+            },
+        ),
+        voice: note(
+            ChatBannedRights::SEND_VOICES,
+            &Notes {
+                until: |d, t| tr::lng_restricted_send_voice_messages_until(d, t),
+                explicit: tr::lng_restricted_send_voice_messages_group,
+                everyone: tr::lng_restricted_send_voice_messages_all,
+            },
+        ),
+        round: note(
+            ChatBannedRights::SEND_ROUNDVIDEOS,
+            &Notes {
+                until: |d, t| tr::lng_restricted_send_video_messages_until(d, t),
+                explicit: tr::lng_restricted_send_video_messages_group,
+                everyone: tr::lng_restricted_send_video_messages_all,
             },
         ),
         read_only: false,
@@ -255,5 +279,38 @@ mod tests {
             Some(tr::lng_restricted_send_files_until("01.03.33", "9:05"))
         );
         assert_eq!(mine(0).files, Some(tr::lng_restricted_send_files()));
+    }
+
+    /// Voice and round video messages have rights of their own (a92fa2c6).
+    #[test]
+    fn a_group_can_forbid_voice_messages_and_not_round_videos() {
+        let no_voice = group(|g| g.default_restrictions = ChatBannedRights::SEND_VOICES);
+        assert_eq!(
+            no_voice.voice,
+            Some(tr::lng_restricted_send_voice_messages_all())
+        );
+        assert_eq!(no_voice.round, None);
+        let no_round = group(|g| g.restrictions.flags = ChatBannedRights::SEND_ROUNDVIDEOS);
+        assert_eq!(no_round.voice, None);
+        assert_eq!(
+            no_round.round,
+            Some(tr::lng_restricted_send_video_messages_group())
+        );
+
+        let mut user = tg_data::User::new(tg_data::UserId(7001), false);
+        user.first_name = "Mira".to_owned();
+        user.flags
+            .insert(tg_data::UserFlags::VOICE_MESSAGES_FORBIDDEN);
+        let peer = Peer::User(Box::new(user));
+        let refused = rights_of(&peer, SendCheckContext::default());
+        let name = peer.name();
+        assert_eq!(
+            refused.voice,
+            Some(tr::lng_restricted_send_voice_messages(name))
+        );
+        assert_eq!(
+            refused.round,
+            Some(tr::lng_restricted_send_video_messages(name))
+        );
     }
 }

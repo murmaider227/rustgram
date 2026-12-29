@@ -717,6 +717,8 @@ impl LiveActiveWorkspace {
         if self.pending_stories.is_none() || self.stories_host.has_open_window() {
             self.stories_host.update_and_render(ctx, &palette);
         }
+        self.controller
+            .set_story_protected(ctx, self.stories_host.needs_screenshot_protection());
         if self.stories_host.has_video_sound() {
             self.controller.close_pip();
         }

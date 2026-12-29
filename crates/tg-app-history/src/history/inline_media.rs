@@ -1813,8 +1813,9 @@ impl HistoryMediaRuntime {
             .player_mut()
             .finish_seeking(AudioType::Voice, clamped);
         let position_ms = (clamped * f64::from(duration_secs) * 1000.0) as i64;
-        self.inline
-            .seek_item(media_item_id_for_msg(msg_id), position_ms, self.last_now_ms);
+        let item = media_item_id_for_msg(msg_id);
+        self.inline.retry_failed(item);
+        self.inline.seek_item(item, position_ms, self.last_now_ms);
     }
 
     /// Returns the last seek progress (`0.0..=1.0`) recorded for round video `msg_id`, if any.

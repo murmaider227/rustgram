@@ -754,3 +754,64 @@ fn pressing_the_mic_without_a_microphone_shows_the_capture_problem() {
     );
     assert!(fake.recorded_of::<tl_fns::messages::SendMedia>().is_empty());
 }
+
+/// A person takes no voice messages, or a group forbids them: nothing is recorded that could not
+/// be sent, and a note says why (a92fa2c6). Before, the server refused the finished message.
+#[test]
+fn where_voice_messages_are_forbidden_nothing_is_recorded() {
+    let fake = FakeRpcClient::new();
+    let mut harness = start_chat(&fake);
+    harness.state_mut().live.write_session(|s| {
+        let mut peer = s
+            .user(DataUserId(PEER_ID as u64))
+            .expect("the person")
+            .clone();
+        peer.flags
+            .insert(tg_data::UserFlags::VOICE_MESSAGES_FORBIDDEN);
+        s.upsert_user(peer, PeerUpdateFlags::empty());
+    });
+    let click = |harness: &mut Harness<'_, VoiceChat>, label: &str| {
+        let pos = harness.get_by_label(label).rect().center();
+        harness.input_mut().events.push(Event::PointerMoved(pos));
+        harness.step();
+        for pressed in [true, false] {
+            harness.input_mut().events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.step();
+        }
+    };
+    let voice = tg_lang::tr::lng_restricted_send_voice_messages("Account B");
+    let round = tg_lang::tr::lng_restricted_send_video_messages("Account B");
+
+    click(&mut harness, "Record voice message");
+    assert!(!harness.state().widget.compose.is_recording());
+    assert_eq!(harness.state().widget.active_toast(), Some(voice.as_str()));
+
+    harness.state_mut().widget.compose.record_mode =
+        super::compose_extras::RecordButtonMode::RoundVideo;
+    harness.step();
+    click(&mut harness, "Record video message");
+    assert!(!harness.state().widget.compose.is_recording());
+    assert_eq!(harness.state().widget.active_toast(), Some(round.as_str()));
+
+    for (shortcut, note) in [
+        (super::compose::ComposeShortcut::RecordVoice, &voice),
+        (super::compose::ComposeShortcut::RecordRound, &round),
+    ] {
+        // The notes of before go first.
+        let mut frames = 0;
+        while harness.state().widget.active_toast().is_some() {
+            frames += 1;
+            assert!(frames < 400, "the note goes");
+            harness.step();
+        }
+        harness.state_mut().widget.compose.pending_shortcut = Some(shortcut);
+        harness.step();
+        assert!(!harness.state().widget.compose.is_recording());
+        assert_eq!(harness.state().widget.active_toast(), Some(note.as_str()));
+    }
+}

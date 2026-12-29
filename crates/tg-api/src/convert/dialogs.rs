@@ -380,6 +380,7 @@ pub fn apply_tl_dialog_in_folder(
                 if let Some(h) = session.history_mut(from_pid) {
                     h.in_chat_list = false;
                 }
+                session.unpin_everywhere(from_pid);
                 session.sync_dialog_lists(from_pid);
             } else if let Some(chat_id) = peer_id.to_chat()
                 && let Some(to_ch) = session.chat(chat_id).and_then(|c| c.migrated_to)
@@ -387,6 +388,7 @@ pub fn apply_tl_dialog_in_folder(
                 && let Some(h) = session.history_mut(peer_id)
             {
                 h.in_chat_list = false;
+                session.unpin_everywhere(peer_id);
             }
 
             session.sync_dialog_lists(peer_id);

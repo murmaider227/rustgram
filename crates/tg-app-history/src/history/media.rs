@@ -5,7 +5,7 @@
 //! `history_view_document.cpp`, `history_view_sticker.cpp`, `history_view_gif.cpp`,
 //! `history_view_poll.cpp`, and `history_view_media_grouped.cpp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use egui::{
@@ -28,9 +28,9 @@ use tg_ui::painter::image_prepare;
 
 use crate::history::backend::{
     AlbumItem, DocumentAttachment, GameAttachment, GiveawayAttachment, GiveawayResultsAttachment,
-    HistoryMedia, PhotoAttachment, PollAttachment, StickerAttachment, StoryAttachment,
-    TranscribeLimitsView, TranscribeUiEntry, VideoAttachment, VideoStreamAttachment,
-    VoiceAttachment, WidgetAttachment,
+    HistoryMedia, HistoryMessage, PhotoAttachment, PollAttachment, StickerAttachment,
+    StoryAttachment, TranscribeLimitsView, TranscribeUiEntry, VideoAttachment,
+    VideoStreamAttachment, VoiceAttachment, WidgetAttachment,
 };
 use crate::history::inline_media::{
     HistoryMediaRuntime, LottieFrameState, MSG_FILE_OVER_DURATION_SECS, MediaDownloadAction,
@@ -175,11 +175,36 @@ pub struct VoicePlaybackState {
     pub transcriptions: HashMap<MsgId, TranscribeUiEntry>,
     /// Current Premium / free-trial transcription limits synced from `HistoryBackend`.
     pub transcribe_limits: TranscribeLimitsView,
+    /// Voice and round video messages without the transcribe button
+    /// ([`VoicePlaybackState::sync_transcribe_button`]).
+    pub(super) no_transcribe: HashSet<MsgId>,
     /// Waveform bars per message, recomputed only when the waveform or the width changes.
     pub wave_bars: WaveformBarsCache,
 }
 
 impl VoicePlaybackState {
+    /// Notes whether `msg` has the transcribe button, and returns it: view-once messages and
+    /// those that wait for their time have none, nor what the account may not transcribe.
+    pub(super) fn sync_transcribe_button(
+        &mut self,
+        msg: &HistoryMessage,
+        is_scheduled: bool,
+    ) -> bool {
+        let limits = self.transcribe_limits;
+        let offered = match &msg.media {
+            Some(HistoryMedia::Voice(voice)) => limits.offers_voice(voice.duration_secs),
+            Some(HistoryMedia::RoundVideo(_)) => limits.offers_round(),
+            _ => return false,
+        };
+        let shown = offered && !is_scheduled && !msg.extra.has_timer();
+        if shown {
+            self.no_transcribe.remove(&msg.id);
+        } else {
+            self.no_transcribe.insert(msg.id);
+        }
+        shown
+    }
+
     /// Advances active voice playback by `dt_secs` given its total duration.
     pub fn advance(&mut self, msg_id: MsgId, duration_secs: u32, dt_secs: f32) -> bool {
         if self.playing_msg_id != Some(msg_id) || duration_secs == 0 {
@@ -515,6 +540,9 @@ fn paint_history_media_internal(
             } else {
                 paint_round_video(ui, msg_id, rv, rect, colors)
             };
+            if voice_state.no_transcribe.contains(&msg_id) {
+                return base;
+            }
             paint_round_video_transcribe_overlay(
                 ui,
                 msg_id,
@@ -1744,8 +1772,13 @@ fn paint_voice(
     // sample and centred on one line; the bars come from `voice_state.wave_bars`.
     let wave_left = btn_rect.right() + st.thumb_skip as f32;
     let status_width = (rect.right() - wave_left - st.padding.right as f32).floor() as i32;
-    let name_width =
-        (status_width - HISTORY_TRANSCRIBE_SKIP - HISTORY_TRANSCRIBE_SIZE.width).max(0);
+    let has_transcribe = !voice_state.no_transcribe.contains(&msg_id);
+    let transcribe_width = if has_transcribe {
+        HISTORY_TRANSCRIBE_SKIP + HISTORY_TRANSCRIBE_SIZE.width
+    } else {
+        0
+    };
+    let name_width = (status_width - transcribe_width).max(0);
     let wave_avail = waveform_available_width(name_width);
     let wave_top = btn_rect.top();
     let wave_rect = Rect::from_min_size(
@@ -1844,6 +1877,9 @@ fn paint_voice(
         );
     }
 
+    if !has_transcribe {
+        return None;
+    }
     // Voice-to-text transcribe chip button ("→A") + pending spinner + expandable transcript
     // (`history_view_transcribe_button.cpp` & `api_transcribes.cpp`).
     let live_entry = voice_state.transcriptions.get(&msg_id).cloned();

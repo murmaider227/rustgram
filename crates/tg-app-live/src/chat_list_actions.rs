@@ -657,6 +657,7 @@ impl LiveSession {
             unread: Option<i32>,
             unread_mark: bool,
             in_chat_list: bool,
+            pinned: Vec<(tg_data::FilterId, usize)>,
         }
         let peer = to_data_peer(peer_id);
         let _click = self.chat_actions.click();
@@ -680,6 +681,7 @@ impl LiveSession {
                 unread: history.and_then(|h| h.unread_count),
                 unread_mark: history.is_some_and(|h| h.unread_mark),
                 in_chat_list: history.is_some_and(|h| h.in_chat_list),
+                pinned: s.pinned_places(peer),
             };
             (newest, before)
         });
@@ -708,6 +710,7 @@ impl LiveSession {
                     if let Some(history) = s.history_mut(peer) {
                         history.in_chat_list = false;
                     }
+                    s.unpin_everywhere(peer);
                     s.sync_dialog_lists(peer);
                 }
             });
@@ -730,6 +733,7 @@ impl LiveSession {
                         history.unread_mark = before.unread_mark;
                         history.in_chat_list |= before.in_chat_list;
                     }
+                    s.pin_back(peer, &before.pinned);
                     s.sync_dialog_lists(peer);
                 });
                 live.bridge_state().record_reload(peer);

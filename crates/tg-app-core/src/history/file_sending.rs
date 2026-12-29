@@ -32,6 +32,10 @@ pub struct FileSendRights {
     pub music: Option<String>,
     /// Other files.
     pub files: Option<String>,
+    /// Voice messages, which are recorded here.
+    pub voice: Option<String>,
+    /// Round video messages, the same.
+    pub round: Option<String>,
     /// Nothing can be written here at all (a channel of others, a closed topic): no way in is offered.
     pub read_only: bool,
 }

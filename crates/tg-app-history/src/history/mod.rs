@@ -2155,6 +2155,14 @@ impl HistoryWidget {
                     if target_deleted {
                         self.compose.mode = crate::history::compose::ComposeMode::Normal;
                     }
+                    // `History::itemRemoved`: its keyboard goes with the message.
+                    let owner = self.reply_keyboard.state.for_msg_id;
+                    if owner.is_some_and(|owner| {
+                        ids.iter()
+                            .any(|&msg| to_bot_full(FullMsgId { peer: peer_id, msg }) == owner)
+                    }) {
+                        self.reply_keyboard.clear();
+                    }
                     reply_markup_dirty = true;
                 }
                 tg_app_core::history::backend::HistoryLiveUpdate::MessageAdded(msg) => {
@@ -5155,6 +5163,7 @@ impl HistoryWidget {
     fn sync_reply_keyboard_from_loaded(&mut self, peer_id: PeerId, backend: &dyn HistoryBackend) {
         // The buttons of the old group are gone with it (`History::lastKeyboardId`).
         let shown = self.inner.messages().iter().rev();
+        let shown = shown.filter(|m| !self.is_dissolving(peer_id, m.id));
         let from_msgs = shown.take_while(|m| !m.id.is_old_part()).find_map(|m| {
             m.extra
                 .reply_markup

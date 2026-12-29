@@ -344,7 +344,7 @@ impl<D: Decoder> StreamingPlayer<D> {
         self.audio_queue.clear();
         self.eof_reached = false;
         self.last_error = None;
-        if self.stage == PlayerStage::Finished {
+        if matches!(self.stage, PlayerStage::Finished | PlayerStage::Failed) {
             self.stage = PlayerStage::Started;
         }
         let target = position_ms.max(0);
@@ -572,10 +572,19 @@ impl<D: Decoder> StreamingPlayer<D> {
     /// Advances playback to `world_now_ms`, refilling buffers, dropping late frames if
     /// needed, and returning the frame due for presentation (or a wait delay / EOF).
     pub fn step_video(&mut self, world_now_ms: i64) -> Result<FramePopOutcome> {
+        if self.stage == PlayerStage::Failed {
+            return Err(self
+                .last_error
+                .unwrap_or(StreamingError::InvalidData)
+                .into());
+        }
         if self.stage == PlayerStage::Ready && !self.paused_by_user {
             self.start(world_now_ms);
         }
-        self.fill_buffers()?;
+        if let Err(err) = self.fill_buffers() {
+            self.stop_failed(world_now_ms);
+            return Err(err);
+        }
         self.update_starvation(world_now_ms);
         self.sync_audio_playing();
         // Audio-master sync (`VideoTrackObject::trackTime` with `syncVideoByAudio`): the clock
@@ -587,7 +596,13 @@ impl<D: Decoder> StreamingPlayer<D> {
             self.clock.sync_to_audio(point);
         }
         let track_now = self.clock.track_time(world_now_ms).track_time_ms;
-        let caught_up = self.catch_up(track_now)?;
+        let caught_up = match self.catch_up(track_now) {
+            Ok(caught_up) => caught_up,
+            Err(err) => {
+                self.stop_failed(world_now_ms);
+                return Err(err);
+            }
+        };
         let mut outcome = self.video_queue.pop_ready(track_now, self.options.speed);
         if let FramePopOutcome::Ready { dropped, .. } = &mut outcome {
             *dropped += caught_up;
@@ -618,6 +633,17 @@ impl<D: Decoder> StreamingPlayer<D> {
             _ => {}
         }
         Ok(outcome)
+    }
+
+    /// The stream broke off (`Player::fail`): the time stays at the picture on show and the sound
+    /// ends. [`Self::seek`] plays on if the decoder can read again.
+    fn stop_failed(&mut self, world_now_ms: i64) {
+        self.video_queue.clear();
+        if self.current_video_frame.is_some() {
+            self.clock.seek(self.video_position_ms, Some(world_now_ms));
+        }
+        self.clock.pause(world_now_ms);
+        self.sync_audio_playing();
     }
 
     /// After the UI thread was late (a long layout, a busy machine), the whole frame queue can be

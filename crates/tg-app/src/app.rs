@@ -145,6 +145,7 @@ impl TgforkApp {
     ) -> Self {
         let restore_position = settings.window_position;
         follow_time_format(&cc.egui_ctx);
+        crate::startup::script_fonts::install(&cc.egui_ctx);
         let demo = DemoShell::new(cc, mock_session, settings, settings_path);
         Self {
             demo: Some(Box::new(demo)),
@@ -188,6 +189,7 @@ impl TgforkApp {
         let restore_position = settings.window_position;
         let egui_ctx = Some(cc.egui_ctx.clone());
         follow_time_format(&cc.egui_ctx);
+        crate::startup::script_fonts::install(&cc.egui_ctx);
         // Auto-night mode: the live windows of the real app follow the system dark mode.
         crate::window::controller::follow_platform_dark_mode();
         let mut live_host = match prefetch {
@@ -674,6 +676,8 @@ impl DemoShell {
         self.controller.exchange_studio_theme(ctx);
         self.stories
             .update_and_render(ctx, &self.controller.palette());
+        self.controller
+            .set_story_protected(ctx, self.stories.needs_screenshot_protection());
         if self.stories.take_update_app_request() {
             self.controller.request_update_check();
         }

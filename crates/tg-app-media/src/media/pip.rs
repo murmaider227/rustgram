@@ -528,6 +528,10 @@ impl PipWindow {
         world_now_ms: i64,
     ) -> Option<PipEvent> {
         self.step(ctx, world_now_ms);
+        if self.player.stage() == PlayerStage::Failed {
+            // `Pip::handleStreamingError`.
+            return Some(PipEvent::Closed);
+        }
         ensure_tdesktop_fonts(ctx);
         let colors = MediaColors::from_ctx(ctx);
         let pip_controls_fg = colors.color_or("mediaviewPipControlsFg", MEDIAVIEW_PIP_CONTROLS_FG);

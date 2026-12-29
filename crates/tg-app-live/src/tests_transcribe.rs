@@ -385,3 +385,47 @@ fn transcribe_premium_trial_limits_cooldown_and_too_long() {
     assert!(err_entry.failed);
     assert!(err_entry.too_long);
 }
+
+/// The app config says who may transcribe without Premium (`Transcribes::trialsSupport`,
+/// `freeFor`): before, everybody was offered two free transcriptions.
+#[test]
+fn the_server_says_whether_there_are_free_transcriptions() {
+    use std::collections::BTreeMap;
+    use tg_api::AppConfigValue;
+    let (live, person) = build_live_session_with_peer(FakeTranscribeRpc::new(), 5555, false);
+    let config = |values: &[(&str, f64)]| {
+        let values: BTreeMap<_, _> = values
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), AppConfigValue::Number(*value)))
+            .collect();
+        live.transcribes
+            .lock()
+            .expect("transcribes")
+            .read_app_config(&values);
+    };
+    config(&[
+        ("group_transcribe_level_min", 3.0),
+        ("transcribe_audio_trial_duration_max", 120.0),
+    ]);
+    let limits = live.transcribe_limits_view(Some(person));
+    assert!(!limits.offers_voice(5) && !limits.offers_round());
+
+    // A group with enough boosts pays for its members.
+    let group = tg_data::PeerId::from_channel(tg_data::ChannelId(77));
+    let level = |level| {
+        live.write_session(|s| {
+            let mut channel = tg_data::Channel::new(tg_data::ChannelId(77));
+            channel.set_flags(tg_data::ChannelFlags::MEGAGROUP);
+            channel.level_hint = level;
+            s.upsert_channel(channel, tg_data::PeerUpdateFlags::empty());
+        });
+        let view = live.transcribe_limits_view(Some(crate::convert::from_data_peer(group)));
+        (view.offers_voice(120), view.offers_voice(121))
+    };
+    assert_eq!(level(2), (false, false));
+    assert_eq!(level(3), (true, false));
+
+    // The number of the answers counts from here on.
+    config(&[("transcribe_audio_trial_weekly_number", 2.0)]);
+    assert!(!live.transcribe_limits_view(Some(person)).offers_voice(5));
+}

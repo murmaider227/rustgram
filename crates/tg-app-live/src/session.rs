@@ -7459,6 +7459,15 @@ impl InfoBackend for LiveSession {
         crate::contacts_extras::import_no_paid_messages_token(self, peer_id, token)
     }
 
+    fn unofficial_client_of(&self, peer_id: PeerId) -> Option<String> {
+        self.read_session(|s| {
+            let user = s.peer(to_data_peer(peer_id))?.as_user()?;
+            let risk = tg_data::UserFlags::UNOFFICIAL_SECURITY_RISK;
+            // The own profile is Saved Messages.
+            (!user.is_self() && user.flags.contains(risk)).then(|| user.first_name.clone())
+        })
+    }
+
     fn contact_note(&self, peer_id: PeerId) -> Option<tg_text::TextWithEntities> {
         crate::contacts_extras::contact_note(self, peer_id)
     }

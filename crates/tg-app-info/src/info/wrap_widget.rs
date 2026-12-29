@@ -49,6 +49,7 @@ use crate::info::profile_controls::{
 use crate::info::profile_tabs::{
     ProfileStoriesAction, ProfileStoriesSection, SavedMusicAction, SavedMusicSection,
 };
+use crate::info::unofficial_note::show_unofficial_note;
 use tg_app_core::core_types::dto::community::CommunityPeerLinkAction;
 
 use crate::info::cover_look::CoverInk;
@@ -1167,6 +1168,9 @@ impl InfoWrapWidget {
                     let profile_balance = backend.peer_profile_balance(peer_id);
                     let active_photo_ref =
                         self.resolve_active_profile_photo_ref(&*backend, peer_id);
+                    if let Some(name) = backend.unofficial_client_of(peer_id) {
+                        show_unofficial_note(ui, &name, colors);
+                    }
                     let buttons = cover_buttons(&peer, in_third_column);
                     let own_shown = own.as_ref();
                     if let Some(own) = own_shown {

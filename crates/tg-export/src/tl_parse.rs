@@ -46,6 +46,14 @@ pub fn parse_peer_id(peer: &tl_e::Peer) -> PeerId {
     }
 }
 
+/// The gift an offer is for: its id, and the name and number of a unique one.
+fn offered_gift(gift: &tl_e::StarGift) -> (u64, String, i32) {
+    match gift {
+        tl_e::StarGift::StarGift(g) => (g.id as u64, String::new(), 0),
+        tl_e::StarGift::Unique(g) => (g.id as u64, g.title.clone(), g.num),
+    }
+}
+
 /// Converts a TL `StarsAmount` into `CreditsAmount` (`CreditsAmountFromTL`).
 pub fn parse_credits_amount(amount: &tl_e::StarsAmount) -> CreditsAmount {
     match amount {
@@ -823,6 +831,8 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
             ServiceAction::StarGift {
                 gift_id,
                 stars,
+                title: String::new(),
+                num: 0,
                 text: a
                     .message
                     .as_ref()
@@ -836,6 +846,7 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
                 offer_accepted: false,
                 offer_declined: false,
                 offer_expired: false,
+                offer_outcome: false,
             }
         }
         tl_e::MessageAction::StarGiftUnique(a) => {
@@ -846,6 +857,8 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
             ServiceAction::StarGift {
                 gift_id,
                 stars,
+                title: String::new(),
+                num: 0,
                 text: a
                     .message
                     .as_ref()
@@ -859,16 +872,16 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
                 offer_accepted: false,
                 offer_declined: false,
                 offer_expired: false,
+                offer_outcome: false,
             }
         }
         tl_e::MessageAction::StarGiftPurchaseOffer(a) => {
-            let gift_id = match &a.gift {
-                tl_e::StarGift::StarGift(g) => g.id as u64,
-                tl_e::StarGift::Unique(g) => g.id as u64,
-            };
+            let (gift_id, title, num) = offered_gift(&a.gift);
             ServiceAction::StarGift {
                 gift_id,
                 stars: 0,
+                title,
+                num,
                 text: Vec::new(),
                 anonymous: false,
                 limited: true,
@@ -878,16 +891,16 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
                 offer_accepted: a.accepted,
                 offer_declined: a.declined,
                 offer_expired: false,
+                offer_outcome: false,
             }
         }
         tl_e::MessageAction::StarGiftPurchaseOfferDeclined(a) => {
-            let gift_id = match &a.gift {
-                tl_e::StarGift::StarGift(g) => g.id as u64,
-                tl_e::StarGift::Unique(g) => g.id as u64,
-            };
+            let (gift_id, title, num) = offered_gift(&a.gift);
             ServiceAction::StarGift {
                 gift_id,
                 stars: 0,
+                title,
+                num,
                 text: Vec::new(),
                 anonymous: false,
                 limited: true,
@@ -897,6 +910,7 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
                 offer_accepted: false,
                 offer_declined: true,
                 offer_expired: a.expired,
+                offer_outcome: true,
             }
         }
         tl_e::MessageAction::PaidMessagesRefunded(a) => ServiceAction::PaidMessagesRefunded {

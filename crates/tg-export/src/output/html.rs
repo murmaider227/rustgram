@@ -29,6 +29,7 @@ use crate::data::{
 };
 use crate::output::assets::EXPORT_HTML_ASSETS;
 use crate::output::file::OutputFile;
+use crate::output::gift_offer::gift_offer_text;
 use crate::output::result::OutputResult;
 use crate::output::stats::Stats;
 use crate::output::{AbstractWriter, OutputFormat};
@@ -754,13 +755,17 @@ impl<'a> PeersMap<'a> {
             .unwrap_or(&self.empty_user)
     }
 
-    fn wrap_peer_name(&self, peer_id: PeerId) -> String {
+    fn peer_name(&self, peer_id: PeerId) -> String {
         let name = self.peer(peer_id).name();
         if name.is_empty() {
             "Deleted".to_string()
         } else {
-            serialize_html_string(&name)
+            name
         }
+    }
+
+    fn wrap_peer_name(&self, peer_id: PeerId) -> String {
+        serialize_html_string(&self.peer_name(peer_id))
     }
 
     fn wrap_user_name(&self, user_id: UserId) -> String {
@@ -4988,6 +4993,17 @@ impl HtmlWrap {
                 "You won a prize in a giveaway organized by {}.\n Your prize is {amount} Telegram Stars.",
                 peers.wrap_peer_name(*peer_id)
             ),
+            ServiceAction::StarGift { offer: true, .. } => {
+                let other = if message.out {
+                    dialog.peer_id
+                } else {
+                    message.from_id
+                };
+                let name = peers.peer_name(other);
+                let text =
+                    gift_offer_text(&message.action, message.out, &name, self.utc_offset_seconds);
+                serialize_html_string(&text)
+            }
             ServiceAction::StarGift { stars, .. } => {
                 format!("{service_from} sent you a gift of {stars} Telegram Stars.")
             }

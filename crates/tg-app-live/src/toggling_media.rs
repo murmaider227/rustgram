@@ -167,6 +167,10 @@ pub fn toggle_faved_sticker(
             id: input_doc,
             unfave: !faved,
         })?;
+    if ok && !faved {
+        // One that did not fit among the favourites comes back.
+        let _ = live.refresh_faved_stickers(true);
+    }
     live.bridge_state().notify_ui();
     Ok(ok)
 }

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tg_app_core::stand_in::types::MsgId;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_ui::userpic_images::UserpicImage;
 
 use crate::notifications::backend::IncomingMessageNotification;
@@ -39,7 +39,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 /// Shows one message notification through the native manager and returns the toast image.
-fn toast_image(with_photo: bool, tag: &str) -> image::RgbaImage {
+fn toast_image(peer: PeerId, with_photo: bool, tag: &str) -> image::RgbaImage {
     let dir = temp_dir(tag);
     let mut sys = NotificationSystem::headless(
         NotificationPreferences::default(),
@@ -47,7 +47,6 @@ fn toast_image(with_photo: bool, tag: &str) -> image::RgbaImage {
         dir.clone(),
     );
     sys.set_manager_type(ManagerType::Native, 0);
-    let peer = MockNotifyBackend::PEER_SUPPORT_DESK;
     if with_photo {
         let photo = photo();
         sys.set_userpic_photo_lookup(Some(Arc::new(move |peer_id| {
@@ -95,16 +94,26 @@ fn is_magenta(px: &image::Rgba<u8>) -> bool {
 
 #[test]
 fn a_native_toast_shows_the_loaded_photo() {
-    let with_photo = toast_image(true, "photo");
+    let desk = MockNotifyBackend::PEER_SUPPORT_DESK;
+    let with_photo = toast_image(desk, true, "photo");
     let c = with_photo.width() / 2;
     assert!(is_magenta(with_photo.get_pixel(c, c)), "the photo");
     assert_eq!(with_photo.get_pixel(0, 0).0[3], 0, "masked to a circle");
 
-    let empty = toast_image(false, "empty");
+    let empty = toast_image(desk, false, "empty");
     assert!(
         !is_magenta(empty.get_pixel(c, c)),
         "no photo: the empty userpic"
     );
+}
+
+/// `GenerateUserpic`: a reminder comes from Saved Messages, not from the account.
+#[test]
+fn a_reminder_has_the_picture_of_saved_messages() {
+    let saved = MockNotifyBackend::PEER_SAVED_MESSAGES;
+    let with_photo = toast_image(saved, true, "saved_photo");
+    assert!(!with_photo.pixels().any(is_magenta), "not the own photo");
+    assert_eq!(with_photo, toast_image(saved, false, "saved"));
 }
 
 #[test]

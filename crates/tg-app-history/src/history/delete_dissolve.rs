@@ -98,6 +98,12 @@ impl HistoryWidget {
         ctx.request_repaint();
     }
 
+    /// Whether the message is deleted and only waits in the list to turn to dust.
+    pub(crate) fn is_dissolving(&self, peer_id: PeerId, msg_id: MsgId) -> bool {
+        let pending = self.pending_dissolve.as_ref();
+        pending.is_some_and(|pending| pending.peer == peer_id && pending.ids.contains(&msg_id))
+    }
+
     /// Before the list paints: once the snapshot has come (or did not), the waiting messages
     /// turn to dust and leave the list.
     pub(crate) fn finish_pending_dissolve(

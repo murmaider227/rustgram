@@ -350,3 +350,21 @@ fn media_for_adults_is_shown_after_the_question() {
     ctrl.sensitive_agreed(&ctx, of, None, false);
     assert!(!hidden(&mut ctrl));
 }
+
+#[test]
+fn the_window_stays_protected_until_the_picture_of_a_story_is_gone() {
+    let ctx = egui::Context::default();
+    let mut ctrl = controller(MockSession::new(true));
+    ctrl.set_native_hwnd(78);
+    frame(&mut ctrl, &ctx);
+    ctrl.set_story_protected(&ctx, true);
+    assert!(ctrl.media_overlay.is_screenshot_protected(78));
+    frame(&mut ctrl, &ctx);
+    assert!(ctrl.media_overlay.is_screenshot_protected(78));
+    // The next story may be captured, but this one is still on the screen.
+    ctrl.set_story_protected(&ctx, false);
+    assert!(ctrl.media_overlay.is_screenshot_protected(78));
+    frame(&mut ctrl, &ctx);
+    ctrl.set_story_protected(&ctx, false);
+    assert!(!ctrl.media_overlay.is_screenshot_protected(78));
+}

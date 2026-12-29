@@ -759,12 +759,19 @@ fn data_message_to_bot_chat_message(session: &Session, msg: &Message) -> BotChat
     }
 }
 
+/// The buttons that came with `msg`. A keyboard for certain people is nothing to the others: neither
+/// shown nor taken away (`History::applyReplyKeyboard`).
+pub(crate) fn buttons_for_me(msg: &Message) -> Option<ReplyMarkupData> {
+    let markup = reply_markup_from_data(msg.reply_markup.as_ref()?);
+    let for_others = markup.is_selective() && !markup.is_inline() && !msg.mentions_me();
+    (!for_others).then_some(markup)
+}
+
 fn find_active_reply_keyboard(messages: &[&Message]) -> Option<(BotFullMsgId, ReplyMarkupData)> {
     for msg in messages.iter().rev() {
-        let Some(ref raw) = msg.reply_markup else {
+        let Some(converted) = buttons_for_me(msg) else {
             continue;
         };
-        let converted = reply_markup_from_data(raw);
         if converted.is_inline() {
             continue;
         }
@@ -1726,5 +1733,39 @@ impl BotsBackend for LiveSession {
             self.bridge_state().notify_ui();
         }
         Ok(bot_recommendations_from_tl(&resp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In a group everybody was shown the buttons a bot had sent to one person.
+    #[test]
+    fn buttons_for_certain_people_are_not_shown_to_the_others() {
+        let keyboard = |id: i64, selective, mentions_me| {
+            let text = tg_data::TextWithEntities::plain("Choose");
+            let group = DataPeerId::from_channel(tg_data::ChannelId(77));
+            let mut msg = Message::new_text(group, tg_data::MsgId(id), None, 1, text);
+            msg.reply_markup = Some(tg_data::ReplyMarkup::ForceReply {
+                single_use: false,
+                selective,
+                placeholder: String::new(),
+            });
+            msg.flags
+                .set(tg_data::MessageFlags::MENTIONS_ME, mentions_me);
+            msg
+        };
+        let shown =
+            |messages: &[&Message]| find_active_reply_keyboard(messages).map(|(id, _)| id.msg.0);
+        let (all, others, me) = (
+            keyboard(1, false, false),
+            keyboard(2, true, false),
+            keyboard(3, true, true),
+        );
+        assert_eq!(shown(&[&others]), None);
+        assert_eq!(shown(&[&all, &others]), Some(1), "that of before stays");
+        assert_eq!(shown(&[&all, &me, &others]), Some(3));
+        assert!(buttons_for_me(&others).is_none() && buttons_for_me(&me).is_some());
     }
 }

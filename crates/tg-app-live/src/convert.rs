@@ -1688,10 +1688,7 @@ pub fn message_to_history_message_with_resolvers(
         translated_text: None,
         link_preview,
         replies_count: msg.replies_count.map(|c| c.max(0) as u32),
-        reply_markup: msg
-            .reply_markup
-            .as_ref()
-            .map(tg_bots::tl_convert::reply_markup_from_data),
+        reply_markup: crate::bots::buttons_for_me(msg),
         rich_message: None,
         ttl_seconds: msg.ttl_media_seconds(),
         ttl_viewed: session.ttl_media_expired(msg, now_unix_i32()),

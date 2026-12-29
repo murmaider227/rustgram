@@ -19,6 +19,7 @@ use egui::{
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 use tg_data::{FullStoryId, PeerId, ReactionId, TimeId};
+use tg_platform::screenshot_protection::screenshot_protection_supported;
 use tg_stories::{
     PauseState, RecentViewsType, ReplyAreaKind, ReplyAreaState, ReplyContext, ReplyPlaceholder,
     ReplyWriteRestriction, SiblingPreview, StealthActivationDecision, StoriesContext, StoriesEvent,
@@ -111,6 +112,12 @@ impl HasWork for StoryViewerOverlay {
     fn work(&mut self) -> &mut ViewWork<Self> {
         &mut self.work
     }
+}
+
+/// The picture of a story beside the one on show stays away when it forbids forwarding: the
+/// window is protected for the shown one only (`HidesPreview`, `media_stories_sibling.cpp`).
+fn hides_preview(store: &StoriesStore, id: FullStoryId, supported: bool) -> bool {
+    supported && store.lookup(id).is_ok_and(|story| story.no_forwards)
 }
 
 /// The question of the open box.
@@ -522,6 +529,15 @@ impl StoryViewerOverlay {
         true
     }
 
+    /// Whether the window may not be captured: the story on show forbids forwarding
+    /// (`OverlayWidget::contentNeedsScreenshotProtection`).
+    #[must_use]
+    pub fn needs_screenshot_protection(&self, store: &StoriesStore) -> bool {
+        self.controller
+            .shown_id()
+            .is_some_and(|id| store.lookup(id).is_ok_and(|story| story.no_forwards))
+    }
+
     /// Closes the viewer and stops active video playback.
     pub fn close(&mut self, store: &mut StoriesStore, media_cache: &mut StoryMediaCache) {
         self.controller.close(store);
@@ -668,6 +684,12 @@ impl StoryViewerOverlay {
                 let _ = media_cache.ensure_photo(ctx, sid, &asset);
             }
         }
+        let protects = screenshot_protection_supported();
+        let [left_picture, right_picture] = [&left_sib, &right_sib].map(|sib| {
+            let id = sib.as_ref()?.full_id();
+            let shown = !hides_preview(store, id, protects);
+            shown.then(|| Some(media_cache.preview_texture(id)?.id()))?
+        });
 
         let mut close_requested = false;
         let mut jump_delta: Option<i32> = None;
@@ -712,7 +734,7 @@ impl StoryViewerOverlay {
                         &layout.sibling_left,
                         left,
                         backend,
-                        media_cache,
+                        left_picture,
                         self.sibling_slide_offset,
                         "story_sibling_left",
                     )
@@ -725,7 +747,7 @@ impl StoryViewerOverlay {
                         &layout.sibling_right,
                         right,
                         backend,
-                        media_cache,
+                        right_picture,
                         self.sibling_slide_offset,
                         "story_sibling_right",
                     )
@@ -1079,7 +1101,7 @@ impl StoryViewerOverlay {
         card: &SiblingCardLayout,
         sibling: &SiblingPreview,
         backend: &dyn StoriesBackend,
-        media_cache: &StoryMediaCache,
+        picture: Option<egui::TextureId>,
         slide_offset: f32,
         id_salt: &str,
     ) -> bool {
@@ -1102,9 +1124,9 @@ impl StoryViewerOverlay {
             CornerRadius::same(STORIES_RADIUS as u8),
             Color32::from_rgb(0x18, 0x20, 0x2A),
         );
-        if let Some(tex) = media_cache.preview_texture(sibling.full_id()) {
+        if let Some(picture) = picture {
             painter.image(
-                tex.id(),
+                picture,
                 draw_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,

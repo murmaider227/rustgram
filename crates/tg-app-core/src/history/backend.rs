@@ -462,6 +462,26 @@ pub struct TranscribeLimitsView {
     pub trials_refresh_at: i32,
     /// Maximum audio duration in seconds for free-trial transcriptions.
     pub trials_max_secs: u32,
+    /// The group pays with its boosts (`Transcribes::freeFor`).
+    pub free_here: bool,
+    /// The server gives free transcriptions to people without Premium
+    /// (`Transcribes::trialsSupport`).
+    pub trials_offered: bool,
+}
+
+impl TranscribeLimitsView {
+    /// Whether a voice message this long has the button (`Document::countOptimalSize`).
+    #[must_use]
+    pub const fn offers_voice(&self, duration_secs: u32) -> bool {
+        self.is_premium
+            || ((self.free_here || self.trials_offered) && duration_secs <= self.trials_max_secs)
+    }
+
+    /// Whether round video messages have it (`Gif::ensureTranscribeButton`).
+    #[must_use]
+    pub const fn offers_round(&self) -> bool {
+        self.is_premium || self.trials_offered
+    }
 }
 
 impl Default for TranscribeLimitsView {
@@ -472,6 +492,8 @@ impl Default for TranscribeLimitsView {
             trials_remaining: 2,
             trials_refresh_at: 0,
             trials_max_secs: 300,
+            free_here: false,
+            trials_offered: true,
         }
     }
 }

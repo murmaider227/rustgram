@@ -3819,6 +3819,11 @@ impl ChatHelpersBackend for LiveSession {
                     // The list may have been read again before the server had the change.
                     if is_last(live) {
                         show(live, next);
+                        // One that did not fit among the favourites comes back (cbf40664).
+                        if !next {
+                            let _ = live.refresh_faved_stickers(true);
+                            live.bridge_state().notify_ui();
+                        }
                     }
                 })
                 .inspect_err(|_| show(live, currently_faved))

@@ -19,6 +19,7 @@ pub mod platform;
 pub mod profile_paths;
 pub mod profiler;
 pub mod scale_restart;
+pub mod script_fonts;
 pub mod smoke_test;
 pub mod startup_update;
 pub use crate::core_types::restore_windows;

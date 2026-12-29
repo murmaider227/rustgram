@@ -194,6 +194,8 @@ pub struct MockBackend {
     pub profile_extras: ProfileExtrasMockStore,
     /// The own profile in place of the made-up one.
     pub own_page: Option<tg_app_core::info::own_profile::OwnProfile>,
+    /// A person with an insecure client.
+    pub unofficial_client: Option<PeerId>,
     /// How the own phone was covered last.
     pub phone_covered: Option<bool>,
     /// WP-27 communities, managed bots, moderation, welcome messages, and anti-spam mock store.
@@ -1089,6 +1091,7 @@ impl MockBackend {
                 mock_peers::CHANNEL_DIGEST,
             ),
             own_page: None,
+            unofficial_client: None,
             phone_covered: None,
             profile_extras: ProfileExtrasMockStore::new_for_peers(
                 mock_peers::SAVED_MESSAGES,
@@ -1354,6 +1357,10 @@ fn populate_sample_media(
 }
 
 impl InfoBackend for MockBackend {
+    fn unofficial_client_of(&self, peer_id: PeerId) -> Option<String> {
+        (self.unofficial_client == Some(peer_id)).then(|| "Mira".to_owned())
+    }
+
     fn account_number(&self) -> u64 {
         self.server.account
     }

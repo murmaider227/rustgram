@@ -375,6 +375,27 @@ fn group_call_session_join_mute_raise_hand_volume_and_speaking_indicators() {
         GroupCallAction::ResolveUnknownSsrcs { ssrcs, .. } if ssrcs == &[8888]
     )));
 
+    // The server does not name this speaker, who goes on speaking: it is not asked each time.
+    let mut asked = 0;
+    for now_ms in (12_300..32_000).step_by(300) {
+        session.audio_levels_updated(
+            &[AudioLevelSample {
+                ssrc: 8888,
+                level: 0.9,
+                voice: true,
+            }],
+            now_ms,
+        );
+        session.on_timer(GroupCallTimerKind::CheckLastSpoke, now_ms + 100);
+        for action in session.take_actions() {
+            if let GroupCallAction::ResolveUnknownSsrcs { ssrcs, .. } = action {
+                asked += 1;
+                session.handle_resolved_unknown_participants(&[], &ssrcs, now_ms + 200);
+            }
+        }
+    }
+    assert_eq!(asked, 1, "once more in twenty seconds");
+
     // Leave cleanly: HangingUp -> LeaveGroupCall -> Ended.
     session.hangup();
     assert_eq!(session.state(), GroupCallState::HangingUp);

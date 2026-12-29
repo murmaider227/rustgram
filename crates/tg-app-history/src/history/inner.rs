@@ -35,7 +35,8 @@ use crate::bots::inline_keyboard::{InlineKeyboardActivation, InlineKeyboardState
 use crate::history::album::{self, AlbumView, Albums};
 use crate::history::backend::{
     HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo, HistorySlice, Loadable,
-    MessageSummaryEntry, ReplyLink, ServiceAction, to_hist_full, to_hist_peer,
+    MessageSummaryEntry, ReplyLink, ServiceAction, TranscribeLimitsView, to_hist_full,
+    to_hist_peer,
 };
 use crate::history::bubble::{
     InlineKeyboardRenderCtx, MessagePaintEvent, ReactionUserpics, ServiceCardAction,
@@ -3237,7 +3238,7 @@ impl HistoryInnerWidget {
         // `total_height()`, and `max_scroll` already reflect exact item heights on the very first
         // frame instead of overshooting `ScrollArea`'s previous-frame `max_offset`.
         if self.pending_scroll_to_bottom && !self.messages.is_empty() {
-            self.voice_state.transcribe_limits = backend.transcribe_limits(Some(self.peer_id));
+            self.sync_transcribe_limits(&*backend);
             let overscan = 160;
             for _ in 0..4 {
                 let total_items_h = self.list.items_height();
@@ -3446,7 +3447,7 @@ impl HistoryInnerWidget {
                 self.request_backlog_media(ui.ctx(), vis_top, vis_bottom, &*backend);
 
                 // Sync live voice/round-video transcription state and limits for visible items.
-                self.voice_state.transcribe_limits = backend.transcribe_limits(Some(self.peer_id));
+                self.sync_transcribe_limits(&*backend);
                 for v in &visible {
                     self.sync_voice_transcription_for(v.index, backend);
                     self.sync_summary_state_for(v.index, backend);
@@ -5413,6 +5414,7 @@ impl HistoryInnerWidget {
         if item.attach_meta.is_hidden {
             return false;
         }
+        let is_scheduled = self.is_scheduled();
         let album = self.albums.view_mut(own.id);
         // The whole album is laid out as the message that draws it.
         let whole;
@@ -5424,7 +5426,9 @@ impl HistoryInnerWidget {
             None => own,
         };
         let show_sender_in_chat = matches!(peer.summary.kind, PeerKind::Group);
-        let transcribe_h = expanded_transcribe_height(msg, &self.voice_state);
+        let has_transcribe = (self.voice_state).sync_transcribe_button(msg, is_scheduled);
+        let transcribe_h =
+            has_transcribe.then(|| expanded_transcribe_height(msg, &self.voice_state));
         let expanded_quotes = self
             .text_states
             .get(&msg.id)
@@ -5479,6 +5483,29 @@ impl HistoryInnerWidget {
                 }
             }
             self.layout_cache.remove(&msg.id);
+        }
+    }
+
+    /// What the account may transcribe. Voice messages are narrower without the button.
+    fn sync_transcribe_limits(&mut self, backend: &dyn HistoryBackend) {
+        let limits = backend.transcribe_limits(Some(self.peer_id));
+        let was = std::mem::replace(&mut self.voice_state.transcribe_limits, limits);
+        let offers = |limits: TranscribeLimitsView| {
+            let max = limits.trials_max_secs;
+            (
+                limits.offers_voice(0),
+                limits.offers_voice(u32::MAX),
+                limits.offers_round(),
+                max,
+            )
+        };
+        if offers(was) == offers(limits) {
+            return;
+        }
+        for msg in &self.messages {
+            if let Some(HistoryMedia::Voice(_) | HistoryMedia::RoundVideo(_)) = msg.media {
+                self.layout_cache.remove(&msg.id);
+            }
         }
     }
 
@@ -5758,7 +5785,7 @@ fn build_media_input(
     text_max_width: i32,
     bottom_info_w: i32,
     info_width: i32,
-    transcribe_text_height: i32,
+    transcribe_text_height: Option<i32>,
 ) -> Option<MediaInput> {
     let media = msg.media.as_ref()?;
     let caption_w = media_textual_max_width(has_text, text_max_width);
@@ -5836,8 +5863,8 @@ fn build_media_input(
                 status_width: status_w,
                 thumbed_link_width: 0,
                 is_unread_media: v.is_unread,
-                has_transcribe_button: true,
-                transcribe_text_height,
+                has_transcribe_button: transcribe_text_height.is_some(),
+                transcribe_text_height: transcribe_text_height.unwrap_or(0),
                 skip_block_width: bottom_info_w + 12,
                 bottom_info_first_line_width: bottom_info_w,
             })
@@ -5896,7 +5923,9 @@ fn build_media_input(
             skip_block_width: bottom_info_w + 12,
             bottom_info_first_line_width: bottom_info_w,
         }),
-        HistoryMedia::RoundVideo(rv) if transcribe_text_height > 0 => {
+        HistoryMedia::RoundVideo(rv)
+            if let Some(transcribe_text_height @ 1..) = transcribe_text_height =>
+        {
             let side = rv
                 .diameter_px
                 .min(tg_history::consts::MAX_VIDEO_MESSAGE_SIZE);
@@ -6087,7 +6116,7 @@ fn compute_item_layout_egui(
         colors,
         fonts,
         factcheck_extra_h,
-        transcribe_text_height,
+        Some(transcribe_text_height),
         summary_entry,
         &[],
         true,
@@ -6114,7 +6143,7 @@ pub(super) fn single_message_layout(
         colors,
         &fonts,
         0,
-        0,
+        Some(0),
         None,
         &[],
         true,
@@ -6138,7 +6167,7 @@ fn compute_item_layout_egui_with_quotes(
     colors: &HistoryColors,
     fonts: &FontMetrics,
     factcheck_extra_h: i32,
-    transcribe_text_height: i32,
+    transcribe_text_height: Option<i32>,
     summary_entry: Option<&MessageSummaryEntry>,
     expanded_quotes: &[usize],
     large_emoji: bool,
@@ -6598,12 +6627,13 @@ fn file_part_size(
     expanded_quotes: &[usize],
     fonts: &FontMetrics,
 ) -> Size {
-    let own = build_media_input(msg, true, false, 0, bottom_info_w, 0, 0).map_or(0, |media| {
-        media
-            .layout(MSG_MAX_WIDTH, true, false, fonts)
-            .optimal_size
-            .width
-    });
+    let own =
+        build_media_input(msg, true, false, 0, bottom_info_w, 0, Some(0)).map_or(0, |media| {
+            media
+                .layout(MSG_MAX_WIDTH, true, false, fonts)
+                .optimal_size
+                .width
+        });
     let head = file_head_height(msg);
     if msg.text.is_empty() {
         return Size::new(width.unwrap_or(own), head);
@@ -6792,12 +6822,20 @@ fn compute_item_layout_headless(
     let info_w = tg_history::BottomInfoLayout::compute(&bottom_info, i32::MAX, fonts)
         .optimal_size
         .width;
-    let media = build_media_input(msg, has_header, has_body_text, tw, bottom_info_w, info_w, 0)
-        .or_else(|| {
-            large
-                .as_ref()
-                .map(|emoji| large_emoji_media_input(emoji, info_w))
-        });
+    let media = build_media_input(
+        msg,
+        has_header,
+        has_body_text,
+        tw,
+        bottom_info_w,
+        info_w,
+        Some(0),
+    )
+    .or_else(|| {
+        large
+            .as_ref()
+            .map(|emoji| large_emoji_media_input(emoji, info_w))
+    });
 
     let inline_keyboard = msg
         .extra

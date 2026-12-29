@@ -571,3 +571,18 @@ fn capture_what_can_be_done_with_the_own_profile() {
         },
     );
 }
+
+/// The server says whose client is insecure, and their profile warns of it (TGB-3433).
+#[test]
+fn the_profile_of_a_person_with_an_insecure_client_warns() {
+    const MIRA: PeerId = mock_peers::USER_MIRA;
+    let warning = tr::lng_profile_unofficial_warning("", "Mira");
+    let mut page = page(|_| {});
+    page.state_mut().wrap = InfoWrapWidget::for_peer(MIRA);
+    page.step();
+    assert!(!has(&page, warning.trim()));
+    // It comes with the full profile, while the page is open.
+    page.state_mut().backend.unofficial_client = Some(MIRA);
+    page.step();
+    assert!(has(&page, warning.trim()));
+}

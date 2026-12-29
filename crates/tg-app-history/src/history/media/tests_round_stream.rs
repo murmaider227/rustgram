@@ -4,10 +4,12 @@
 //! downloaded the whole file first (TGB-2997) and started it only then.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tg_app_core::core_types::misc::InlineDocumentData;
+use tg_app_media::media::inline::InlineFrameState;
 use tg_audio::AudioType;
 use tg_video::{MemoryRangeLoader, PART_SIZE, RangeLoader};
 
@@ -23,6 +25,8 @@ struct GatedLoader {
     released: Mutex<HashSet<u64>>,
     changed: Condvar,
     served: Mutex<HashSet<u64>>,
+    /// The connection is gone: nothing comes.
+    down: AtomicBool,
 }
 
 impl GatedLoader {
@@ -32,6 +36,7 @@ impl GatedLoader {
             released: Mutex::new(HashSet::new()),
             changed: Condvar::new(),
             served: Mutex::new(HashSet::new()),
+            down: AtomicBool::new(false),
         })
     }
 
@@ -61,6 +66,9 @@ impl RangeLoader for GatedLoader {
     }
 
     fn load_range(&self, offset: u64, len: usize) -> tg_video::Result<Vec<u8>> {
+        if self.down.load(Ordering::Acquire) {
+            return Err(tg_video::StreamingError::LoadFailed.into());
+        }
         let first = offset / PART_SIZE;
         let last = (offset + len.max(1) as u64 - 1) / PART_SIZE;
         let released = self.released.lock().unwrap_or_else(PoisonError::into_inner);
@@ -297,4 +305,113 @@ fn a_long_round_video_autoplays_from_a_stream_when_it_is_on_screen() {
     );
     assert_eq!(rt.round_video_phase(ROUND), RoundVideoPhase::SilentLoop);
     assert!(!rt.is_round_video_unmuted(ROUND));
+}
+
+/// The same file with its index (`moov`) at the end, as a camera writes it.
+fn index_at_the_end(file: &[u8]) -> Vec<u8> {
+    let number = |bytes: &[u8]| u32::from_be_bytes(bytes[..4].try_into().expect("4 bytes"));
+    let (mut rest, mut index, mut at) = (Vec::new(), Vec::new(), 0);
+    while at < file.len() {
+        let len = number(&file[at..]) as usize;
+        let atom = &file[at..at + len];
+        if &atom[4..8] == b"moov" {
+            assert!(
+                !rest.windows(4).any(|w| w == b"mdat"),
+                "it was at the start"
+            );
+            index = atom.to_vec();
+        } else {
+            rest.extend_from_slice(atom);
+        }
+        at += len;
+    }
+    let moved = index.len() as u32;
+    let tables: Vec<usize> = (0..index.len() - 4)
+        .filter(|&i| &index[i..i + 4] == b"stco")
+        .collect();
+    assert!(!tables.is_empty(), "the index says where the samples are");
+    for table in tables {
+        for i in 0..number(&index[table + 8..]) as usize {
+            let place = table + 12 + 4 * i;
+            let offset = number(&index[place..]) - moved;
+            index[place..place + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+    }
+    rest.extend_from_slice(&index);
+    rest
+}
+
+/// Plays until the circle has a picture and the sound is at `sound_ms`.
+fn play_until(
+    rt: &mut HistoryMediaRuntime,
+    ctx: &egui::Context,
+    now_ms: &mut i64,
+    what: &str,
+    done: impl Fn(&HistoryMediaRuntime, Option<&InlineFrameState>) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let frame = rt.round_clip_frame(ctx, ROUND, 240, true, *now_ms);
+        if done(rt, frame.as_ref()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        rt.advance_audio_ms(20);
+        *now_ms += 20;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn shows_and_sounds(rt: &HistoryMediaRuntime, frame: Option<&InlineFrameState>) -> bool {
+    frame.is_some_and(|f| f.texture.is_some() && f.error.is_none()) && position_ms(rt) >= 500
+}
+
+/// The index of such a file is read first, and it plays from the stream like any other
+/// (TGB-3432).
+#[test]
+fn a_round_video_with_its_index_at_the_end_plays_while_it_downloads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("round.mp4");
+    tg_video::generate_test_clip(&path, 480, 480, 30, 20_000, true).expect("the clip");
+    let file = std::fs::read(&path).expect("read the clip");
+    let loader = GatedLoader::new(index_at_the_end(&file));
+    let parts = loader.part_count();
+    assert!(parts >= 8, "the file spans several parts: {parts}");
+    // The index is read, some of the file before it, and the start.
+    let late = parts - 4;
+    for part in (0..parts).filter(|part| *part != late) {
+        loader.release(part);
+    }
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.register_descriptor(ROUND, not_downloaded());
+    rt.click_round_video(PEER, ROUND, "Ivo Marten", 8, 1_000);
+    rt.provide_voice_stream(ROUND, Some(Arc::clone(&loader) as Arc<dyn RangeLoader>));
+    let (ctx, mut now_ms) = (egui::Context::default(), 1_000);
+    play_until(&mut rt, &ctx, &mut now_ms, "it plays", shows_and_sounds);
+    assert!(!loader.served().contains(&late), "not all of it came");
+    loader.release(late);
+}
+
+/// The picture of a round video whose stream failed stays away until it is clicked, and then
+/// comes back (TGB-3432).
+#[test]
+fn a_click_starts_a_failed_round_video_again() {
+    let loader = GatedLoader::new(round_file());
+    for part in 0..loader.part_count() {
+        loader.release(part);
+    }
+    loader.down.store(true, Ordering::Release);
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.register_descriptor(ROUND, not_downloaded());
+    rt.click_round_video(PEER, ROUND, "Ivo Marten", 8, 1_000);
+    rt.provide_voice_stream(ROUND, Some(Arc::clone(&loader) as Arc<dyn RangeLoader>));
+    let (ctx, mut now_ms) = (egui::Context::default(), 1_000);
+    play_until(&mut rt, &ctx, &mut now_ms, "it fails", |rt, frame| {
+        let (active, ..) = rt.audio_item_state(ROUND, AudioType::Voice);
+        !active && frame.is_some_and(|f| f.error.is_some())
+    });
+    rt.sync_round_video(ROUND, 8, now_ms);
+    loader.down.store(false, Ordering::Release);
+    rt.click_round_video(PEER, ROUND, "Ivo Marten", 8, now_ms);
+    play_until(&mut rt, &ctx, &mut now_ms, "it plays", shows_and_sounds);
 }

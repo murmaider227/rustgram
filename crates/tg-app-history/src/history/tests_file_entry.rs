@@ -878,6 +878,7 @@ fn a_chat_without_files_says_so_before_the_dialog() {
         music: no.clone(),
         files: no,
         read_only: false,
+        ..FileSendRights::default()
     };
     press(&mut window, "Attach");
     assert_eq!(note(&mut window), "No media in this group.");
