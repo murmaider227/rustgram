@@ -1,6 +1,6 @@
 //! Headless `wgpu` image snapshot tests for Main Window in Day and Night modes.
 
-use egui_kittest::{OsThreshold, SnapshotOptions};
+use egui_kittest::SnapshotOptions;
 use std::sync::Mutex;
 
 use egui::Vec2;
@@ -47,9 +47,10 @@ fn build_deterministic_snapshot_harness() -> egui_kittest::Harness<'static, AppT
     harness
 }
 
-/// The software renderer on Linux rounds a few edge pixels of round pictures differently.
+/// The software renderers of Linux and Windows round a few edge pixels of round pictures differently,
+/// and the pictures may be drawn on either.
 fn main_window_options() -> SnapshotOptions {
-    SnapshotOptions::new().threshold(OsThreshold::new(0.6).linux(1.0))
+    SnapshotOptions::new().threshold(1.0)
 }
 
 #[test]
