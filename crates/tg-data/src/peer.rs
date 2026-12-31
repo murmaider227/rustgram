@@ -710,6 +710,8 @@ bitflags! {
         const COMMUNITY_COLLAPSED     = 1 << 47;
         /// Group has welcome messages enabled.
         const HAS_WELCOME_MESSAGES    = 1 << 48;
+        /// The account follows the channel in News and not in the list of chats.
+        const IN_NEWS                 = 1 << 49;
     }
 }
 
@@ -1599,6 +1601,20 @@ pub struct MegagroupInfo {
     pub slowmode_seconds: i32,
     /// Timestamp of the current account's last message in this group.
     pub slowmode_last_message: TimeId,
+    /// A message of the server says that the account joined (`joinedMessageFound`).
+    pub joined_message_found: bool,
+}
+
+/// How the account got into a channel (`inviter`, `inviteDate`, `inviteViaRequest` of
+/// `ChannelData`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinedAs {
+    /// Who added it; the account itself when it joined.
+    pub inviter: UserId,
+    /// When.
+    pub date: TimeId,
+    /// An administrator let it in.
+    pub via_request: bool,
 }
 
 impl MegagroupInfo {
@@ -1672,6 +1688,10 @@ pub struct Channel {
     /// Active group call / live stream `(call_id, access_hash)` when loaded from
     /// `channelFull.call` or `updateGroupCall` (`PeerData::groupCall`).
     pub group_call: Option<(CallId, u64)>,
+    /// How the account got in; `None` when the server did not say.
+    pub joined: Option<JoinedAs>,
+    /// The server was asked for [`Self::joined`].
+    pub joined_known: bool,
 }
 
 impl Channel {
@@ -1707,6 +1727,8 @@ impl Channel {
             bot_verify_details: None,
             mg_info: None,
             group_call: None,
+            joined: None,
+            joined_known: false,
         }
     }
 

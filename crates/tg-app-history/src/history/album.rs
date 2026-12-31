@@ -92,6 +92,7 @@ impl AlbumView {
         let caption = caption_index(messages, mode).and_then(|i| messages.get(i));
         // `GroupedMedia::displayedEditBadge`: an edit of any part.
         message.edited = messages.iter().any(|m| m.edited);
+        message.extra.edited_date = messages.iter().find_map(|m| m.extra.edited_date);
         message.is_sending = messages.iter().any(|m| m.is_sending);
         message.extra.send_failed = messages.iter().any(|m| m.extra.send_failed);
         message.extra.caption_above = messages.iter().any(|m| m.extra.caption_above);

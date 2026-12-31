@@ -7,13 +7,14 @@
 //! itself shows the same, but names the topic where the message is about one, see
 //! [`topic_text_in_chat`] (`Element::contextDependentServiceText`).
 
+use tg_app_core::history::backend::{ServiceLink, ServiceLinkTarget};
 use tg_data::{
     ChannelId, FullMsgId, Message, MessageContent, MessageMedia, Peer, PeerId, ServiceAction,
     Session, StarsAmount, TodoItemData, UniqueGiftName, UserId,
 };
 use tg_lang::tr;
 
-use crate::convert::{format_short_time, now_unix_i32, unix_to_local_datetime};
+use crate::convert::{format_short_time, from_data_peer, now_unix_i32, unix_to_local_datetime};
 use crate::preview_text::{
     call_text, duration_words, is_broadcast_peer, peer_real_name, peer_short_name, pinned_text,
 };
@@ -32,21 +33,75 @@ struct Context<'a> {
     /// `_from->isSelf()`.
     from_self: bool,
     is_post: bool,
+    /// Whom the names in the text are of, when somebody asks for links; see [`Marks`].
+    marks: Option<Marks>,
+}
+
+/// The names in a text are put between two signs of a private range while the phrases of the
+/// language are filled in: the first sign says which peer it is.
+type Marks = std::cell::RefCell<Vec<PeerId>>;
+
+const FIRST_MARK: u32 = 0xF_0000;
+const LAST_MARK: u32 = 0xF_FFF0;
+const MARK_END: char = '\u{FFFF1}';
+
+fn marked(marks: Option<&Marks>, peer: PeerId, name: String) -> String {
+    let Some(marks) = marks.filter(|_| !name.is_empty()) else {
+        return name;
+    };
+    let mut marks = marks.borrow_mut();
+    let number = u32::try_from(marks.len()).unwrap_or(u32::MAX);
+    let mark = FIRST_MARK
+        .checked_add(number)
+        .filter(|mark| *mark < LAST_MARK);
+    let Some(mark) = mark.and_then(char::from_u32) else {
+        return name;
+    };
+    marks.push(peer);
+    format!("{mark}{name}{MARK_END}")
+}
+
+/// Takes the signs of [`marked`] out of `text`.
+fn links_of(text: &str, peers: &[PeerId]) -> (String, Vec<ServiceLink>) {
+    let mut plain = String::with_capacity(text.len());
+    let (mut links, mut open) = (Vec::new(), None);
+    let mut at = 0;
+    for c in text.chars() {
+        if c == MARK_END {
+            if let Some((start, peer)) = open.take() {
+                links.push(ServiceLink {
+                    chars: start..at,
+                    target: ServiceLinkTarget::Peer(from_data_peer(peer)),
+                });
+            }
+        } else if (FIRST_MARK..LAST_MARK).contains(&u32::from(c)) {
+            let number = usize::try_from(u32::from(c) - FIRST_MARK).unwrap_or(usize::MAX);
+            open = peers.get(number).map(|peer| (at, *peer));
+        } else {
+            plain.push(c);
+            at += 1;
+        }
+    }
+    (plain, links)
 }
 
 /// The text of `action`; empty where Telegram Desktop shows nothing (`PrepareEmptyText`).
 #[must_use]
 pub fn service_text(session: &Session, msg: &Message, action: &ServiceAction) -> String {
-    let from_id = msg.from_id.unwrap_or(msg.peer_id);
-    let cx = Context {
-        session,
-        msg,
-        from_id,
-        from: peer_real_name(session, from_id),
-        from_self: from_id == session.self_peer_id(),
-        is_post: msg.is_post() || is_broadcast_peer(session, msg.peer_id),
-    };
-    cx.text(action)
+    Context::new(session, msg, None).text(action)
+}
+
+/// [`service_text`] with the names in it as links to the profiles.
+#[must_use]
+pub fn service_text_with_links(
+    session: &Session,
+    msg: &Message,
+    action: &ServiceAction,
+) -> (String, Vec<ServiceLink>) {
+    let cx = Context::new(session, msg, Some(Marks::default()));
+    let text = cx.text(action);
+    let peers = cx.marks.map(Marks::into_inner).unwrap_or_default();
+    links_of(&text, &peers)
 }
 
 /// Whether `action` has no text at all and is drawn as nothing.
@@ -453,13 +508,37 @@ struct UniqueGiftText<'a> {
     craft: bool,
 }
 
+impl<'a> Context<'a> {
+    fn new(session: &'a Session, msg: &'a Message, marks: Option<Marks>) -> Self {
+        let from_id = msg.from_id.unwrap_or(msg.peer_id);
+        let name = peer_real_name(session, from_id);
+        Self {
+            session,
+            msg,
+            from_id,
+            from: marked(marks.as_ref(), from_id, name),
+            from_self: from_id == session.self_peer_id(),
+            is_post: msg.is_post() || is_broadcast_peer(session, msg.peer_id),
+            marks,
+        }
+    }
+}
+
 impl Context<'_> {
     fn name(&self, peer: PeerId) -> String {
-        peer_real_name(self.session, peer)
+        marked(
+            self.marks.as_ref(),
+            peer,
+            peer_real_name(self.session, peer),
+        )
     }
 
     fn short(&self, peer: PeerId) -> String {
-        peer_short_name(self.session, peer)
+        marked(
+            self.marks.as_ref(),
+            peer,
+            peer_short_name(self.session, peer),
+        )
     }
 
     fn user(&self, user: UserId) -> String {

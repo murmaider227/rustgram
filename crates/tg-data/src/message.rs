@@ -479,20 +479,35 @@ pub struct PollMedia {
     pub photo: Option<PhotoData>,
     /// Attached document (used when there is no photo).
     pub document: Option<DocumentData>,
+    /// A place on the map (used when there is neither).
+    pub place: Option<Box<MessageMedia>>,
 }
 
 impl PollMedia {
+    /// The same as media of a message.
+    #[must_use]
+    pub fn to_media(&self) -> Option<MessageMedia> {
+        let photo = self.photo.clone().map(Box::new).map(MessageMedia::Photo);
+        let document = self.document.clone().map(Box::new);
+        let file = photo.or_else(|| document.map(MessageMedia::Document));
+        file.or_else(|| self.place.as_deref().cloned())
+    }
+
     /// Builds the poll media of a message media; `None` when it holds no photo or document.
     #[must_use]
     pub fn from_media(media: &MessageMedia) -> Option<Self> {
         match media {
             MessageMedia::Photo(photo) => Some(Self {
                 photo: Some((**photo).clone()),
-                document: None,
+                ..Self::default()
             }),
             MessageMedia::Document(doc) => Some(Self {
-                photo: None,
                 document: Some((**doc).clone()),
+                ..Self::default()
+            }),
+            MessageMedia::Location(_) | MessageMedia::Venue(_) => Some(Self {
+                place: Some(Box::new(media.clone())),
+                ..Self::default()
             }),
             _ => None,
         }
@@ -518,6 +533,9 @@ pub struct PollData {
     pub quiz: bool,
     /// Whether this account made the poll (`PollData::creator`).
     pub creator: bool,
+    /// Whether the results are kept until the poll is closed
+    /// (`PollData::Flag::HideResultsUntilClose`).
+    pub hides_results: bool,
     /// Optional countdown duration in seconds.
     pub close_period: Option<i32>,
     /// Optional close timestamp.
@@ -2516,6 +2534,16 @@ impl Message {
     pub fn media(&self) -> Option<&MessageMedia> {
         match &self.content {
             MessageContent::Regular { media, .. } => Some(media),
+            _ => None,
+        }
+    }
+
+    /// The file of the message: its media, or what stands above the question of a poll.
+    #[must_use]
+    pub fn file(&self) -> Option<&DocumentData> {
+        match self.media()? {
+            MessageMedia::Document(document) => Some(document),
+            MessageMedia::Poll(poll) => poll.attached_media.as_deref()?.document.as_ref(),
             _ => None,
         }
     }

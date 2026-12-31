@@ -127,6 +127,14 @@ fn bot_inline_callback_button_shows_spinner_and_toast() {
                     .is_some_and(|t| t.contains("Catalog synced"))
         },
     );
+    // The answer is said once: a second toast of the window came with it.
+    let shown = harness
+        .output()
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Catalog synced")))
+        .count();
+    assert!(shown <= 1, "{shown} toasts");
 }
 
 #[test]

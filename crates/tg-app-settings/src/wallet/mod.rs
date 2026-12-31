@@ -966,8 +966,7 @@ impl AppWalletHost {
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen_rect, 1.0);
                 if over.beside(resp.clicked()) {
                     close_requested = true;
                 }

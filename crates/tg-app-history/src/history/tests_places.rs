@@ -750,7 +750,7 @@ fn selected_scheduled_messages_are_sent_at_once() {
         "the server does not forward them"
     );
     // From the bar; "Cancel" leaves everything as it is.
-    let bar = harness.get_by_label("Send now  2").rect().center();
+    let bar = harness.get_by_label("SEND NOW  2").rect().center();
     click(&mut harness, bar, PointerButton::Primary);
     answer(&mut harness, "Send 2 messages now?", "Cancel");
     assert_eq!(shown(&harness), [PHOTO, FILE, LINK, OWN]);
@@ -989,7 +989,7 @@ fn messages_of_a_place_can_be_selected_copied_and_forwarded() {
             harness.state().widget.list().selected_msg_ids(),
             [FILE, LINK]
         );
-        harness.get_by_label("Forward  2").click();
+        harness.get_by_label("FORWARD  2").click();
         settle(&mut harness);
         let actions = &harness.state().actions;
         assert!(
@@ -1280,7 +1280,7 @@ fn a_refused_forward_keeps_the_selection() {
     menu(&mut harness, LINK, "Select");
     let file = bubble(&harness, FILE).right_center() + Vec2::new(60.0, 0.0);
     click(&mut harness, file, PointerButton::Primary);
-    harness.get_by_label("Forward  2").click();
+    harness.get_by_label("FORWARD  2").click();
     settle(&mut harness);
     assert!(harness.state().actions.is_empty());
     assert_eq!(harness.state().widget.list().selected_count(), 2);

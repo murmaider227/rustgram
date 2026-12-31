@@ -21,6 +21,9 @@ faults below.
   `LayoutSection::leading_space` moved later rows of the paragraph to the left or put an empty row between them.
 - `src/text/text_layout_types.rs`: `Row::rtl`, `Row::complex`, `Row::extra_glyphs`, `Glyph::rtl`, `Glyph::cluster_tail`; the cursor
   methods of `Row` and `Galley` ask `bidi.rs` in such rows.
+- `src/batch.rs` is new, called from `src/tessellator.rs`: shapes that touch nothing painted in between go into an earlier
+  mesh with their texture, so a chat of thirty rows is a few draw calls instead of a hundred. The pixels are the same; the
+  tests are `crates/tg-ui/src/draw_call_tests.rs`.
 - `src/shapes/text_shape.rs`, `src/text/mod.rs`, `Cargo.toml`: the new fields, the module, and `unicode-bidi` and `unicode-script`,
   which the program contained before.
 

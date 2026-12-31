@@ -10,7 +10,7 @@ use std::ops::Range;
 use tg_app_core::dialogs::backend::{DialogMediaPreview, DialogMediaPreviewKind};
 use tg_data::{
     DocumentData, DocumentKind, EntityKind, ForwardInfo, Message, MessageContent, MessageMedia,
-    Peer, PeerId as DataPeerId, Session, TextWithEntities,
+    Peer, PeerId as DataPeerId, Session, TextWithEntities, WebPageData,
 };
 use tg_lang::tr;
 
@@ -334,6 +334,17 @@ pub fn message_preview_text(session: &Session, msg: &Message) -> String {
     }
 }
 
+/// The look of a service text in the chat list.
+#[must_use]
+pub const fn service_preview() -> DialogMediaPreview {
+    DialogMediaPreview {
+        kind: DialogMediaPreviewKind::Service,
+        stripped_thumb: None,
+        use_service_color: true,
+        has_caption: false,
+    }
+}
+
 /// Structured chat-list media/service preview metadata for `msg` (`HistoryItem::toPreview`),
 /// driving leading preview icons/thumbnails and blue `dialogsTextFgService` tinting in
 /// `dialogs/layout.rs`.
@@ -342,16 +353,12 @@ pub fn message_media_preview(msg: &Message) -> Option<DialogMediaPreview> {
     match &msg.content {
         MessageContent::Empty => None,
         MessageContent::Service(_) if crate::convert::displays_nothing(msg) => None,
-        MessageContent::Service(_) => Some(DialogMediaPreview {
-            kind: DialogMediaPreviewKind::Service,
-            stripped_thumb: None,
-            use_service_color: true,
-            has_caption: false,
-        }),
+        MessageContent::Service(_) => Some(service_preview()),
         MessageContent::Regular { text, media } => {
             let caption_non_empty = !one_line(&text.text).is_empty();
             match media {
-                MessageMedia::Empty | MessageMedia::WebPage(_) | MessageMedia::Unsupported => None,
+                MessageMedia::Empty | MessageMedia::Unsupported => None,
+                MessageMedia::WebPage(page) => Some(web_page_preview(page, caption_non_empty)),
                 MessageMedia::Photo(p) => {
                     let ttl = p.ttl_seconds.is_some_and(|t| t > 0);
                     let has_caption = caption_non_empty && !ttl;
@@ -458,11 +465,36 @@ pub fn message_media_preview(msg: &Message) -> Option<DialogMediaPreview> {
     }
 }
 
+/// `MediaWebPage::toPreview`: the message with the small picture of its page in front, when the
+/// page is a photo, a video or a document.
+fn web_page_preview(page: &WebPageData, has_text: bool) -> DialogMediaPreview {
+    let has_picture = matches!(page.kind.as_str(), "photo" | "video" | "gif" | "document");
+    let (kind, stripped_thumb) = match (&page.photo, &page.document) {
+        _ if !has_picture => (DialogMediaPreviewKind::Photo, None),
+        (Some(photo), _) => (DialogMediaPreviewKind::Photo, photo.stripped_thumb.clone()),
+        (None, Some(doc)) if doc.kind == DocumentKind::Video => {
+            (DialogMediaPreviewKind::Video, doc.stripped_thumb.clone())
+        }
+        (None, Some(doc)) if doc.kind == DocumentKind::Gif => {
+            (DialogMediaPreviewKind::Gif, doc.stripped_thumb.clone())
+        }
+        _ => (DialogMediaPreviewKind::Photo, None),
+    };
+    DialogMediaPreview {
+        kind,
+        stripped_thumb,
+        use_service_color: !has_text,
+        has_caption: has_text,
+    }
+}
+
 /// `Media*::toPreview(...).text`. `mini_images` is `ToPreviewOptions::generateImages`: the
 /// chat list draws mini thumbnails and then shows a caption alone; a reply header does not
 /// (`HistoryItem::inReplyText`) and shows "{media}, {caption}".
 pub(crate) fn regular_preview(media: &MessageMedia, caption: &str, mini_images: bool) -> String {
     match media {
+        // A page alone is its address in the list (`MediaWebPage::toPreview`).
+        MessageMedia::WebPage(page) if mini_images && caption.is_empty() => page.url.clone(),
         MessageMedia::Empty | MessageMedia::WebPage(_) | MessageMedia::Unsupported => {
             caption.to_owned()
         }

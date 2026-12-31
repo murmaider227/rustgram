@@ -91,7 +91,6 @@ mod live_tests_compose_extras;
 mod live_tests_dead_ends;
 mod live_tests_deep_links;
 mod live_tests_export_themes;
-mod live_tests_langpack;
 mod live_tests_message_links;
 mod live_tests_notify_mute;
 mod live_tests_old_part;

@@ -306,13 +306,13 @@ fn a_poll_reply_shows_the_poll_or_answer_media() {
         ],
         attached_media: Some(Box::new(PollMedia {
             photo: Some(attached.clone()),
-            document: None,
+            ..PollMedia::default()
         })),
         answer_media: vec![(
             vec![1],
             PollMedia {
-                photo: None,
                 document: Some(answer_doc.clone()),
+                ..PollMedia::default()
             },
         )],
         ..PollData::default()

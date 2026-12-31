@@ -428,7 +428,7 @@ fn wp31_live_promo_suggestions_fetch_activate_and_dismiss_via_fake_rpc() {
     assert_eq!(next_key, "BIRTHDAY_SETUP");
 
     // 3. Clicking BIRTHDAY_SETUP opens Settings -> Information (where Birthday setup lives).
-    harness.get_by_label("Add Your Birthday").click();
+    harness.get_by_label("Add your birthday! 🎂").click();
     harness.step();
     harness.step();
 

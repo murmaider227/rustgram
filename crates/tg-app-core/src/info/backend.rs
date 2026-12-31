@@ -242,6 +242,8 @@ pub enum SharedMediaTab {
     Music,
     /// Saved / shared GIF animations.
     Gifs,
+    /// Polls. They have a list of their own and no tab among the others.
+    Polls,
 }
 
 impl SharedMediaTab {
@@ -265,6 +267,7 @@ impl SharedMediaTab {
             Self::Voice => "Voice",
             Self::Music => "Music",
             Self::Gifs => "GIFs",
+            Self::Polls => "Polls",
         }
     }
 
@@ -278,6 +281,7 @@ impl SharedMediaTab {
             Self::Voice => "Voice Messages",
             Self::Music => "Shared Music",
             Self::Gifs => "Shared GIFs",
+            Self::Polls => "Polls",
         }
     }
 
@@ -291,6 +295,7 @@ impl SharedMediaTab {
             Self::Voice => tg_lang::tr::lng_media_type_audios(),
             Self::Music => tg_lang::tr::lng_media_type_songs(),
             Self::Gifs => tg_lang::tr::lng_media_type_gifs(),
+            Self::Polls => tg_lang::tr::lng_media_type_polls(),
         }
     }
 
@@ -304,6 +309,7 @@ impl SharedMediaTab {
             Self::Voice => 3,
             Self::Music => 4,
             Self::Gifs => 5,
+            Self::Polls => 6,
         }
     }
 
@@ -316,6 +322,7 @@ impl SharedMediaTab {
             2 => Self::Links,
             3 => Self::Voice,
             4 => Self::Music,
+            6 => Self::Polls,
             _ => Self::Gifs,
         }
     }
@@ -356,6 +363,8 @@ pub struct SharedMediaCounts {
     pub music: u32,
     /// Shared GIFs count.
     pub gifs: u32,
+    /// Polls count.
+    pub polls: u32,
     /// Groups in common (for users).
     pub common_groups: u32,
 }
@@ -371,6 +380,7 @@ impl SharedMediaCounts {
         self.voice += other.voice;
         self.music += other.music;
         self.gifs += other.gifs;
+        self.polls += other.polls;
     }
 
     /// Returns the count for a specific [`SharedMediaTab`].
@@ -383,6 +393,7 @@ impl SharedMediaCounts {
             SharedMediaTab::Voice => self.voice,
             SharedMediaTab::Music => self.music,
             SharedMediaTab::Gifs => self.gifs,
+            SharedMediaTab::Polls => self.polls,
         }
     }
 }
@@ -484,6 +495,19 @@ pub enum MediaItem {
         /// File size in bytes.
         size_bytes: u64,
     },
+    /// A poll.
+    Poll {
+        /// Unique item message id.
+        id: i32,
+        /// Month/date section heading.
+        date_group: String,
+        /// The question.
+        question: String,
+        /// What kind of poll it is and how many voted.
+        about: String,
+        /// Formatted date/time.
+        date_label: String,
+    },
     /// Shared GIF tile.
     Gif {
         /// Unique item message id.
@@ -509,6 +533,7 @@ impl MediaItem {
             | Self::Link { id, .. }
             | Self::Voice { id, .. }
             | Self::Music { id, .. }
+            | Self::Poll { id, .. }
             | Self::Gif { id, .. } => *id = new,
         }
     }
@@ -523,6 +548,7 @@ impl MediaItem {
             | Self::Link { id, .. }
             | Self::Voice { id, .. }
             | Self::Music { id, .. }
+            | Self::Poll { id, .. }
             | Self::Gif { id, .. } => id,
         }
     }
@@ -537,6 +563,7 @@ impl MediaItem {
             | Self::Link { date_group, .. }
             | Self::Voice { date_group, .. }
             | Self::Music { date_group, .. }
+            | Self::Poll { date_group, .. }
             | Self::Gif { date_group, .. } => date_group,
         }
     }
@@ -590,6 +617,7 @@ impl MediaItem {
                     || performer.to_lowercase().contains(query_lower)
             }
             Self::Gif { label, .. } => label.to_lowercase().contains(query_lower),
+            Self::Poll { question, .. } => question.to_lowercase().contains(query_lower),
         }
     }
 }
@@ -1206,6 +1234,166 @@ pub fn pins_after(on_top: &[i32], stories: &[i32], pin: bool) -> Vec<i32> {
         pinned.extend(on_top.iter().filter(|id| !stories.contains(id)));
     }
     pinned
+}
+
+/// What a profile offers to do with a chat, beside what its [`PeerProfile`] says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileOffers {
+    /// The account is not in the group or channel and may ask to be (`notInChats`).
+    pub can_join: bool,
+    /// `Ui::CanSendStarGiftTo`.
+    pub takes_gifts: bool,
+    /// The account may post stories for it (`Media::Stories::CanPostStory`).
+    pub can_add_story: bool,
+    /// What a bot can be told; `None` for everything else.
+    pub bot: Option<BotOffers>,
+}
+
+impl ProfileOffers {
+    /// What every chat of this kind offers; for sessions without a server.
+    #[must_use]
+    pub fn of_kind(kind: InfoPeerKind) -> Self {
+        Self {
+            takes_gifts: kind == InfoPeerKind::User,
+            bot: (kind == InfoPeerKind::Bot).then(|| BotOffers {
+                joins_groups: true,
+                ..BotOffers::default()
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+/// The rows about a bot (`ActionsFiller::addInviteToGroupAction`, `addBotCommandActions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotOffers {
+    /// It can be a member of groups (`!cantJoinGroups`).
+    pub joins_groups: bool,
+    /// The rights of an administrator it asks for in groups.
+    pub group_rights: ChatAdminRights,
+    /// The rights of an administrator it asks for in channels; it cannot be there without any.
+    pub channel_rights: ChatAdminRights,
+    /// Its commands `/help`, `/settings` and `/privacy`, as the bot writes them.
+    pub help: Option<String>,
+    /// See [`Self::help`].
+    pub settings: Option<String>,
+    /// See [`Self::help`].
+    pub privacy: Option<String>,
+    /// Where its privacy policy is, when it has one of its own.
+    pub privacy_url: String,
+}
+
+impl BotOffers {
+    /// The rights the bot gets in `chat`, none for a plain member; `None` where the account cannot
+    /// add it (`AddBotToGroupBoxController::needToCreateRow`).
+    #[must_use]
+    pub fn rights_in(&self, chat: &PeerProfile) -> Option<ChatAdminRights> {
+        match chat.kind {
+            InfoPeerKind::Channel => {
+                let may = chat.can_manage_admins && !self.channel_rights.is_empty();
+                may.then_some(self.channel_rights)
+            }
+            InfoPeerKind::Supergroup if chat.can_manage_admins && !self.group_rights.is_empty() => {
+                Some(self.group_rights)
+            }
+            // `chat->isChat() && chat->asChat()->canAddAdmins()`.
+            InfoPeerKind::Group if chat.can_manage_admins && !self.group_rights.is_empty() => {
+                Some(self.group_rights)
+            }
+            InfoPeerKind::Group | InfoPeerKind::Supergroup => {
+                let may = self.joins_groups && chat.can_add_members;
+                may.then(ChatAdminRights::empty)
+            }
+            InfoPeerKind::User | InfoPeerKind::Bot | InfoPeerKind::SavedMessages => None,
+        }
+    }
+
+    /// What the row says (`InviteToChatButton`); `None`: the bot goes nowhere.
+    #[must_use]
+    pub fn invite_label(&self) -> Option<String> {
+        match (self.joins_groups, !self.channel_rights.is_empty()) {
+            (true, true) => Some(tg_lang::tr::lng_profile_add_bot_as_admin()),
+            (true, false) => Some(tg_lang::tr::lng_profile_invite_to_group()),
+            (false, true) => Some(tg_lang::tr::lng_profile_invite_to_channel()),
+            (false, false) => None,
+        }
+    }
+
+    /// The text under the row (`InviteToChatAbout`).
+    #[must_use]
+    pub fn invite_about(&self) -> Option<String> {
+        let in_groups = self.joins_groups && !self.group_rights.is_empty();
+        match (in_groups, !self.channel_rights.is_empty()) {
+            (true, true) => Some(tg_lang::tr::lng_profile_add_bot_as_admin_about()),
+            (true, false) => Some(tg_lang::tr::lng_profile_invite_to_group_about()),
+            (false, true) => Some(tg_lang::tr::lng_profile_invite_to_channel_about()),
+            (false, false) => None,
+        }
+    }
+}
+
+/// What the box «Edit contact» of a person starts with (`Controller` in
+/// `boxes/peers/edit_contact_box.cpp`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContactToEdit {
+    /// First name.
+    pub first_name: String,
+    /// Last name.
+    pub last_name: String,
+    /// The number as the server gave it; empty when it is hidden.
+    pub phone: String,
+    /// The private note.
+    pub note: tg_text::TextWithEntities,
+    /// Whether the person is a contact already.
+    pub is_contact: bool,
+    /// The box asks whether they may see the own number (`PeerBarSetting::NeedContactsException`).
+    pub asks_to_share_phone: bool,
+    /// They take money for messages, so nothing can be suggested to them.
+    pub charges_for_messages: bool,
+    /// Shows a photo that only the own account sees.
+    pub has_personal_photo: bool,
+    /// Their date of birth is known.
+    pub has_birthday: bool,
+}
+
+impl ContactToEdit {
+    /// The same from what a profile shows; for sessions without a server.
+    #[must_use]
+    pub fn of_profile(peer: &PeerProfile, note: Option<tg_text::TextWithEntities>) -> Self {
+        let (first, last) = peer.title.split_once(' ').unwrap_or((&peer.title, ""));
+        Self {
+            first_name: first.to_owned(),
+            last_name: last.to_owned(),
+            phone: peer.phone.clone().unwrap_or_default(),
+            note: note.unwrap_or_default(),
+            is_contact: peer.is_contact,
+            has_birthday: peer.birthday.is_some(),
+            ..Self::default()
+        }
+    }
+}
+
+/// What the box «Edit contact» saves.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContactEdit {
+    /// First name.
+    pub first_name: String,
+    /// Last name.
+    pub last_name: String,
+    /// The note, when it was changed.
+    pub note: Option<tg_text::TextWithEntities>,
+    /// The person may see the own number.
+    pub share_phone: bool,
+}
+
+impl ContactEdit {
+    /// Both names in one line.
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{} {}", self.first_name, self.last_name)
+            .trim()
+            .to_owned()
+    }
 }
 
 /// Data backend contract for all Info/Profile screens and Peer/Utility boxes.
@@ -2554,6 +2742,62 @@ pub trait InfoBackend: Send {
     ) -> Result<crate::core_types::dto::contacts_extras::NoPaidMessagesTokenImportResult, String>
     {
         Err("Importing no-paid-messages tokens is not available.".to_owned())
+    }
+
+    /// What the profile offers about `peer_id`.
+    fn profile_offers(&self, peer_id: PeerId) -> ProfileOffers {
+        let peer = self.peer_profile(peer_id);
+        peer.map(|peer| ProfileOffers::of_kind(peer.kind))
+            .unwrap_or_default()
+    }
+
+    /// What the box «Edit contact» of a person starts with; `None` when they are not known.
+    fn contact_to_edit(&self, _peer_id: PeerId) -> Option<ContactToEdit> {
+        None
+    }
+
+    /// Saves the name and the note of a person, and adds them to the contacts when they are not
+    /// there yet (`contacts.addContact`, `boxes/peers/edit_contact_box.cpp`).
+    fn save_contact(&mut self, _peer_id: PeerId, _edit: &ContactEdit) -> Result<(), String> {
+        Err("Saving contacts is not available.".to_owned())
+    }
+
+    /// Sends the contact of `person` to every chat in `targets` with `comment` under it
+    /// (`ApiWrap::shareContact`).
+    fn share_contact(
+        &mut self,
+        _person: PeerId,
+        _targets: &[PeerId],
+        _comment: &str,
+    ) -> Result<(), String> {
+        Err("Sharing contacts is not available.".to_owned())
+    }
+
+    /// What the share box opens for `peer`; `None` for a chat that is chosen itself. It never waits:
+    /// what is not known yet is asked for (`ShareTopicGrid`).
+    fn share_inside(&self, _peer: PeerId) -> Option<crate::info::share_inside::ShareInside> {
+        None
+    }
+
+    /// Whether `peer` is a community: a row of chats and no chat itself.
+    fn is_community(&self, _peer: PeerId) -> bool {
+        false
+    }
+
+    /// Sends into a topic what the share box holds; how many messages were forwarded.
+    fn share_into_topic(
+        &mut self,
+        _peer: PeerId,
+        _topic: crate::stand_in::types::MsgId,
+        _content: &crate::info::share_inside::ShareContent,
+    ) -> Result<usize, String> {
+        Err("Sending into topics is not available.".to_owned())
+    }
+
+    /// Whether a contact, a link or a file may be sent into `peer_id`
+    /// (`Data::CanSend(thread, ChatRestriction::SendOther)`).
+    fn can_share_into(&self, _peer_id: PeerId) -> bool {
+        true
     }
 
     /// Returns the cached private contact note for `peer_id`, if any.

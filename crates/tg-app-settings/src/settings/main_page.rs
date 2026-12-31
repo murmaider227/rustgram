@@ -9,11 +9,9 @@ use egui::{Align2, CursorIcon, Id, Pos2, Rect, Sense, Ui, Vec2};
 use tg_core::{CoreSettings, GlobalConfig};
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, InputFieldStyle};
+use tg_ui::stand_in::Colors;
 use tg_ui::tg_style::st;
-use tg_ui::theme::resolve_color_ref;
 use tg_ui::userpic::EmptyUserpic;
-use tg_ui::widgets::input_field::InputField;
 
 use super::SettingsSection;
 use super::backend::SettingsBackend;
@@ -21,9 +19,10 @@ use super::faq_suggestions::FaqSuggestionsState;
 use super::recent_searches::RecentSettingsSearches;
 use super::scale::{ScaleChange, render_scale_controls};
 use super::strings;
+use super::suggestions::Suggestions;
 use super::widgets::{
     SETTINGS_LIST_SKIP, SettingsIconKind, paint_tinted_icon, settings_divider, settings_row,
-    settings_row_pad_x, settings_section_divider, subsection_title,
+    settings_row_pad_x, settings_search_row, settings_section_divider, subsection_title,
 };
 
 /// Indexed settings search entry mirroring `Settings::SearchEntry` (`settings_search.cpp`).
@@ -273,6 +272,7 @@ pub fn render_main_settings_page(
         &mut recent,
         active_language_name,
         1,
+        &mut Suggestions::default(),
         backend,
         colors,
     )
@@ -290,6 +290,7 @@ pub fn render_main_settings_page_with_extras(
     recent_searches: &mut RecentSettingsSearches,
     active_language_name: &str,
     device_pixel_ratio: i32,
+    suggestions: &mut Suggestions,
     backend: &dyn SettingsBackend,
     colors: &dyn Colors,
 ) -> MainPageOutput {
@@ -305,27 +306,21 @@ pub fn render_main_settings_page_with_extras(
     // 1. Settings search field (`settings_search.cpp`), shown once the header search icon opens it.
     let search_open = settings_search_open(ui.ctx()) || !search_query.is_empty();
     if search_open {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_space(pad_x);
-            let avail = (ui.available_width() - pad_x).max(180.0);
-            if ui
-                .ctx()
-                .data_mut(|d| d.remove_temp::<bool>(search_focus_id()))
-                .unwrap_or(false)
-            {
-                let edit_id = ui.make_persistent_id(SEARCH_FIELD_SALT).with("_edit");
-                ui.memory_mut(|m| m.request_focus(edit_id));
-            }
-            InputField::single_line(
-                SEARCH_FIELD_SALT,
-                search_query,
-                strings::SEARCH_SETTINGS_PLACEHOLDER,
-                InputFieldStyle::rounded_search(colors),
-            )
-            .width(avail)
-            .show(ui);
-        });
+        if ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<bool>(search_focus_id()))
+            .unwrap_or(false)
+        {
+            let edit_id = ui.make_persistent_id(SEARCH_FIELD_SALT).with("_edit");
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+        settings_search_row(
+            ui,
+            SEARCH_FIELD_SALT,
+            search_query,
+            &tr::lng_dlg_filter(),
+            colors,
+        );
     }
 
     if !search_query.trim().is_empty() {
@@ -518,12 +513,14 @@ pub fn render_main_settings_page_with_extras(
             out.navigate = Some(SettingsSection::Information);
         }
 
-        // Right-aligned QR code button (`st::info_profile_labeled_button_qr`).
-        let qr_btn_size = 36.0_f32;
-        let qr_rect = Rect::from_center_size(
+        // Right-aligned QR code button (`Cover::refreshQrButtonGeometry`).
+        let qr_btn_size = st::info_profile_labeled_button_qr.width.scaled() as f32;
+        let qr_right = st::info_profile_cover.right_skip.scaled()
+            - st::info_profile_labeled_button_qr_inset.scaled();
+        let qr_rect = Rect::from_min_size(
             Pos2::new(
-                cover_rect.right() - pad_x - qr_btn_size * 0.5 + 8.0,
-                av_rect.center().y,
+                cover_rect.right() - qr_right as f32 - qr_btn_size,
+                cover_rect.top() + ((cover_h - qr_btn_size) / 2.0).floor(),
             ),
             Vec2::splat(qr_btn_size),
         );
@@ -558,7 +555,7 @@ pub fn render_main_settings_page_with_extras(
             Align2::LEFT_TOP,
             profile.full_name(),
             egui::FontId::new(16.0, tg_ui::fonts::family_semibold()),
-            resolve_color_ref(st::settings_cover_name.text_fg, colors),
+            colors.color("windowBoldFg"),
         );
 
         let phone_text = if profile.phone_hidden {
@@ -617,6 +614,9 @@ pub fn render_main_settings_page_with_extras(
 
     settings_section_divider(ui, colors);
     ui.add_space(SETTINGS_LIST_SKIP);
+
+    // `BuildValidationSuggestions`: what the server asks the person to confirm.
+    super::suggestions::show(ui, suggestions, &profile.phone, colors, &mut out);
 
     // 3. Main Settings sections (`BuildSectionButtons` in `settings_main.cpp`).
     let sections: [(String, SettingsIconKind, SettingsSection, Option<&str>); 9] = [
@@ -772,7 +772,7 @@ fn section_break(ui: &mut Ui, colors: &dyn Colors) {
 }
 
 /// Formats the cover phone in international format (`Ui::FormatPhone`, e.g. `+999 66 1 2345`).
-fn format_cover_phone(raw: &str) -> String {
+pub(super) fn format_cover_phone(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains(' ') {
         return trimmed.to_owned();
@@ -825,7 +825,7 @@ fn premium_section(ui: &mut Ui, colors: &dyn Colors, out: &mut MainPageOutput) {
         &tr::lng_business_title(),
         None,
         None,
-        Some(SettingsIconKind::Business),
+        Some(SettingsIconKind::Earn),
         false,
         false,
         colors,

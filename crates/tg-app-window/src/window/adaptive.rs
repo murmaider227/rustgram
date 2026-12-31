@@ -459,9 +459,17 @@ mod tests {
         assert_eq!(at_932.third_width, COLUMN_MIN_WIDTH_THIRD);
     }
 
+    /// `Core::WindowColumns::thirdSectionInfoEnabled` is on in a new profile.
+    #[test]
+    fn a_new_profile_has_the_info_in_the_third_column() {
+        let layout = compute_column_layout(base_inputs(1440), &WindowColumnsState::default());
+        assert_eq!(layout.window_layout, WindowLayout::ThreeColumn);
+    }
+
     #[test]
     fn wide_window_without_third_section_stays_normal() {
-        let cols = WindowColumnsState::default();
+        let mut cols = WindowColumnsState::default();
+        cols.set_third_section_info_enabled(false);
         let wide = compute_column_layout(base_inputs(1400), &cols);
         assert_eq!(wide.window_layout, WindowLayout::Normal);
         assert_eq!(wide.third_width, 0);
@@ -474,6 +482,7 @@ mod tests {
         // tdesktop has no `columnMaximalWidthLeft` cap; only the chat keeps 380 px.
         let body = 1600;
         let mut cols = WindowColumnsState::default();
+        cols.set_third_section_info_enabled(false);
         cols.update_dialogs_width_ratio(dialogs_drag_to_ratio(800, body), false);
         let layout = compute_column_layout(base_inputs(body), &cols);
         assert_eq!(layout.dialogs_width, 800);
@@ -514,6 +523,7 @@ mod tests {
         assert_eq!(ratio, 0.0);
 
         let mut cols = WindowColumnsState::default();
+        cols.set_third_section_info_enabled(false);
         cols.update_dialogs_width_ratio(ratio, false);
         let layout = compute_column_layout(base_inputs(1000), &cols);
         assert!(layout.dialogs_small_column);

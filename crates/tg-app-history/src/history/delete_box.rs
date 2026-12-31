@@ -423,11 +423,7 @@ impl DeleteConfirmBoxState {
             .fixed_pos(screen.min)
             .show(&ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                );
+                tg_ui::dim::dim(ui.painter(), rect, 1.0);
                 if over.beside(resp.clicked()) {
                     action = Some(DeleteConfirmAction::Cancelled);
                 }

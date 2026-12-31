@@ -974,11 +974,17 @@ pub struct PollInput {
     pub answer_media_width: i32,
     /// True if the poll shows a bottom action button ("VIEW RESULTS" / "VOTE").
     pub has_bottom_button: bool,
+    /// The width the poll would like and its height in the bubble it gets, when whoever draws it
+    /// has measured it: used instead of everything above.
+    pub measured: Option<Size>,
 }
 
 /// Computes optimal size for a poll (`Poll::countOptimalSize`, `history_view_poll.cpp:2209-2236`).
 #[must_use]
 pub fn count_poll_optimal_size(input: &PollInput, fonts: &FontMetrics) -> Size {
+    if let Some(measured) = input.measured {
+        return measured;
+    }
     let paddings = MSG_PADDING.horizontal();
     let mut max_width = MSG_FILE_MIN_WIDTH;
     max_width = max_width.max(paddings + input.description_width);
@@ -1014,6 +1020,9 @@ pub fn count_poll_current_size(
     let width = new_width
         .min(optimal.width)
         .max(MSG_FILE_MIN_WIDTH.min(new_width));
+    if let Some(measured) = input.measured {
+        return Size::new(width, measured.height);
+    }
     Size::new(width, count_poll_height(input, fonts))
 }
 

@@ -203,10 +203,12 @@ fn send_shortcut_rules_enter_and_ctrl_enter() {
     assert!(!SendShortcut::Enter.should_send(true, true, false));
     assert!(!SendShortcut::Enter.should_send(true, false, true));
     assert!(!SendShortcut::Enter.should_send(false, false, false));
+    // `InputField::ShouldSubmit`: Ctrl and Shift together send with both settings.
+    assert!(SendShortcut::Enter.should_send(true, true, true));
 
     assert!(!SendShortcut::CtrlEnter.should_send(true, false, false));
     assert!(SendShortcut::CtrlEnter.should_send(true, false, true));
-    assert!(!SendShortcut::CtrlEnter.should_send(true, true, true));
+    assert!(SendShortcut::CtrlEnter.should_send(true, true, true));
 }
 
 #[test]

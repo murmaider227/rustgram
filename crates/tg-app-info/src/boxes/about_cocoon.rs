@@ -124,11 +124,7 @@ impl AboutCocoonBoxState {
             .fixed_pos(screen.min)
             .show(ui.ctx(), |ui| {
                 let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    r,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 125),
-                );
+                tg_ui::dim::dim(ui.painter(), r, 1.0);
                 if resp.clicked() {
                     backdrop_clicked = true;
                 }

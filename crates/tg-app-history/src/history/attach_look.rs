@@ -1721,7 +1721,7 @@ impl AttachFilesBoxState {
             .fixed_pos(screen.min)
             .show(&ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, style.layer_bg);
+                tg_ui::dim::dim(ui.painter(), rect, 1.0);
             });
         let mut action = None;
         let mut press = None;

@@ -3,6 +3,7 @@
 //! Port origin: `Telegram/SourceFiles/ui/boxes/confirm_box.h`
 //! and `Telegram/SourceFiles/ui/boxes/confirm_box.cpp`.
 
+use crate::boxes::delete_chat::{HeaderPicture, icon_with_title};
 use egui::Ui;
 use tg_lang::tr;
 use tg_ui::layers::{BoxButton, BoxModal};
@@ -69,6 +70,17 @@ pub enum ConfirmTag {
     },
     /// Confirmed irreversible upgrade to a Broadcast Group (`channels.convertToGigagroup`).
     ConvertToGigagroup(tg_app_core::stand_in::types::PeerId),
+    /// Confirmed adding a bot to a group.
+    AddBot {
+        /// The bot.
+        bot_id: tg_app_core::stand_in::types::PeerId,
+        /// The group.
+        chat: tg_app_core::stand_in::types::PeerId,
+    },
+    /// Confirmed deleting a contact (`contacts.deleteContacts`).
+    DeleteContact(tg_app_core::stand_in::types::PeerId),
+    /// Confirmed taking back the photo of a person that only the own account sees.
+    ResetContactPhoto(tg_app_core::stand_in::types::PeerId),
     /// Confirmed deactivating all collectible usernames (`channels.deactivateAllUsernames`).
     DeactivateAllUsernames(tg_app_core::stand_in::types::PeerId),
 }
@@ -92,6 +104,21 @@ pub struct ConfirmBoxState {
     pub checkbox_checked: bool,
     /// Tag identifying what to execute on confirmation.
     pub tag: ConfirmTag,
+    /// A person and their picture over the text, with a title (`Ui::IconWithTitle`).
+    pub person: Option<ConfirmPerson>,
+}
+
+/// Who a question is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmPerson {
+    /// Whose picture it is.
+    pub peer_id: tg_app_core::stand_in::types::PeerId,
+    /// Their name.
+    pub name: String,
+    /// The color of the picture without a photo.
+    pub color_index: u8,
+    /// The words beside the picture.
+    pub title: String,
 }
 
 impl ConfirmBoxState {
@@ -112,7 +139,23 @@ impl ConfirmBoxState {
             checkbox_label: None,
             checkbox_checked: false,
             tag,
+            person: None,
         }
+    }
+
+    /// «Delete contact» (`PeerMenuDeleteContact`).
+    #[must_use]
+    pub fn delete_contact(peer: &tg_app_core::info::backend::PeerProfile) -> Self {
+        let text = tr::lng_sure_delete_contact(&peer.title);
+        let tag = ConfirmTag::DeleteContact(peer.id);
+        let mut state = Self::new("", text, tr::lng_box_delete(), tag).attention(true);
+        state.person = Some(ConfirmPerson {
+            peer_id: peer.id,
+            name: peer.title.clone(),
+            color_index: peer.color_index,
+            title: tr::lng_info_delete_contact(),
+        });
+        state
     }
 
     /// Marks the confirm action as destructive (`attentionBoxButton`).
@@ -138,14 +181,29 @@ impl ConfirmBoxState {
         } else {
             BoxButton::default_btn("confirm", &self.confirm_label)
         };
-        BoxModal::new(id, &self.title)
-            .width(st::box_width.0 as f32 + 20.0)
+        let mut modal = BoxModal::new(id, &self.title)
+            .width(st::box_width.0 as f32)
             .add_button(BoxButton::default_btn("cancel", &self.cancel_label))
-            .add_button(confirm_btn)
+            .add_button(confirm_btn);
+        modal.show_close_button = false;
+        modal
     }
 
     /// Renders the modal body inside `ui`.
     pub fn show_body(&mut self, ui: &mut Ui, colors: &dyn Colors) {
+        if let Some(person) = &self.person {
+            ui.add_space(st::default_vertical_list_skip.0 as f32);
+            let picture = HeaderPicture::Peer {
+                peer_id: person.peer_id,
+                title: &person.name,
+                color_index: person.color_index,
+                is_forum: false,
+            };
+            icon_with_title(ui, picture, person.title.clone(), colors);
+        }
+        if self.title.is_empty() {
+            ui.add_space(st::box_padding.top.0 as f32);
+        }
         FlatLabel::plain(&self.body, FlatLabelStyle::box_label(colors))
             .id_salt("confirm_body")
             .show(ui);

@@ -15,13 +15,18 @@ use tg_data::{
 };
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 
+use tg_app_core::chat_helpers::backend::ChatHelpersBackend;
+use tg_app_core::dialogs::backend::DialogListQuery;
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::history::pending_sends::{BackgroundFailure, ChatAction};
 use tg_app_core::notifications::settings::NotifySound;
 use tg_app_core::stand_in::types::{FilterId, MsgId, PeerId};
+use tg_app_core::user_error::{LimitBoxKind, PinsLimit, PinsPlace};
 
 use crate::chat_actions::{Answer, Change, Lane, Thing, ask_updates};
-use crate::convert::{history_messages_ordered, now_unix_i32, to_data_msg, to_data_peer};
+use crate::convert::{
+    from_data_peer, history_messages_ordered, now_unix_i32, to_data_msg, to_data_peer,
+};
 use crate::dialogs_actions::{build_input_notify_settings, ui_sound_to_tl_and_token};
 use crate::media::with_rpc_timeout;
 use crate::session::{LIVE_RPC_TIMEOUT, LiveSession, MAIN_FOLDER_ID, data_filter_to_tl};
@@ -55,6 +60,18 @@ fn pinned_order(session: &Session, archived: bool) -> Vec<DialogKey> {
         session.main_list()
     };
     list.pinned().order().to_vec()
+}
+
+/// `FindWastedPin`: a pinned group that became a supergroup and is not in the list any more.
+fn wasted_pin(session: &Session, archived: bool) -> Option<DataPeerId> {
+    pinned_order(session, archived).into_iter().find_map(|key| {
+        let DialogKey::History(peer) = key else {
+            return None;
+        };
+        let chat = session.peer(peer)?.as_chat()?;
+        let is_shown = session.history(peer).is_some_and(|h| h.in_chat_list);
+        (chat.is_deactivated() && !is_shown).then_some(peer)
+    })
 }
 
 /// Puts `key` at `place` among the pinned chats, or takes it from them.
@@ -401,6 +418,60 @@ impl LiveSession {
         !archived
     }
 
+    /// The box to show instead of pinning `chats` in `list` (`PinnedLimitReached`, `Selection::pin`).
+    pub(crate) fn pins_refused(
+        &self,
+        chats: &[PeerId],
+        list: DialogListQuery,
+    ) -> Option<LimitBoxKind> {
+        let (place, more, taken) = self.read_session(|s| match list {
+            DialogListQuery::Filter(folder) if folder != FilterId::ALL => {
+                let folder = s.filters().get(folder.0)?;
+                let is_new = |&&peer: &&PeerId| !folder.always.contains(&to_data_peer(peer));
+                let more = chats.iter().filter(is_new).count();
+                Some((PinsPlace::ChatFolder, more, folder.always.len()))
+            }
+            list => {
+                let archived = list == DialogListQuery::Archive;
+                let order = pinned_order(s, archived);
+                let is_new =
+                    |&&peer: &&PeerId| !order.contains(&DialogKey::History(to_data_peer(peer)));
+                let more = chats.iter().filter(is_new).count();
+                let wasted = usize::from(chats.len() == 1 && wasted_pin(s, archived).is_some());
+                let place = if archived {
+                    PinsPlace::Archive
+                } else {
+                    PinsPlace::Main
+                };
+                Some((place, more, order.len() - wasted))
+            }
+        })?;
+        let config = |key: &str, default| self.config_number(key, f64::from(default)) as i32;
+        PinsLimit::new(place, taken, config).refusal(more, self.is_premium())
+    }
+
+    /// [`Self::toggle_chat_pin`]; a group that is no more gives its place when there is none left.
+    pub(crate) fn toggle_pin_for_wasted(&self, peer_id: PeerId, archived: bool) -> bool {
+        let key = DialogKey::History(to_data_peer(peer_id));
+        let (is_new, taken, wasted) = self.read_session(|s| {
+            let order = pinned_order(s, archived);
+            (!order.contains(&key), order.len(), wasted_pin(s, archived))
+        });
+        if let Some(wasted) = wasted.filter(|_| is_new) {
+            let place = if archived {
+                PinsPlace::Archive
+            } else {
+                PinsPlace::Main
+            };
+            let config = |key: &str, default| self.config_number(key, f64::from(default)) as i32;
+            let limit = PinsLimit::new(place, taken, config);
+            if limit.refusal(1, self.is_premium()).is_some() {
+                self.toggle_chat_pin(from_data_peer(wasted), archived);
+            }
+        }
+        self.toggle_chat_pin(peer_id, archived)
+    }
+
     /// Pins a chat in the main list or the archive, or unpins it; returns whether it is pinned now.
     pub(crate) fn toggle_chat_pin(&self, peer_id: PeerId, archived: bool) -> bool {
         let peer = to_data_peer(peer_id);
@@ -657,7 +728,7 @@ impl LiveSession {
             unread: Option<i32>,
             unread_mark: bool,
             in_chat_list: bool,
-            pinned: Vec<(tg_data::FilterId, usize)>,
+            pinned: crate::removal_hold::PinPlaces,
         }
         let peer = to_data_peer(peer_id);
         let _click = self.chat_actions.click();
@@ -670,6 +741,11 @@ impl LiveSession {
         {
             return;
         }
+        // Of several chats that go together the others are gone already.
+        let held_pins = self
+            .removal_hold
+            .as_ref()
+            .and_then(|hold| hold.pins_of(peer));
         let (newest, before) = self.read_session(|s| {
             let history = s.history(peer);
             let newest = history
@@ -681,7 +757,7 @@ impl LiveSession {
                 unread: history.and_then(|h| h.unread_count),
                 unread_mark: history.is_some_and(|h| h.unread_mark),
                 in_chat_list: history.is_some_and(|h| h.in_chat_list),
-                pinned: s.pinned_places(peer),
+                pinned: held_pins.unwrap_or_else(|| s.pinned_places(peer)),
             };
             (newest, before)
         });
@@ -720,6 +796,7 @@ impl LiveSession {
             Removal::Delete => ChatAction::DeleteChat,
         };
         let top = i32::try_from(newest.0).unwrap_or(0);
+        let hold = self.removal_hold.clone();
         let change = Change::new(
             Lane::Chat(peer),
             action,
@@ -738,7 +815,14 @@ impl LiveSession {
                 });
                 live.bridge_state().record_reload(peer);
             },
-            move |live| ask(live, top),
+            move |live| async move {
+                if let Some(hold) = hold
+                    && !hold.wait().await
+                {
+                    return Err(crate::removal_hold::TAKEN_BACK.to_owned());
+                }
+                ask(live, top).await
+            },
         );
         // Messages the server told of again while it was asked go with the answer.
         self.act(change.of(Thing::Removed(peer)).in_parts().shown_again());

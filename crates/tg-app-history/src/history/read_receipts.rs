@@ -9,8 +9,8 @@
 
 use egui::accesskit::Role;
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    Align2, Area, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use tg_app_core::core_types::dto::engagement::{
     DEFAULT_CHAT_READ_MARK_SIZE_THRESHOLD, DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS, MessageAuthorInfo,
@@ -33,6 +33,12 @@ use crate::history::theme::HistoryColors;
 pub const MENU_ID_SEEN_BY: &str = "wp61_seen_by";
 /// The row while the server is asked; it does nothing.
 pub const MENU_ID_LOADING: &str = "wp61_loading";
+/// When the message was edited.
+pub const MENU_ID_EDITED: &str = "when_edited";
+/// When an edited message was sent.
+pub const MENU_ID_SENT: &str = "when_sent";
+/// When a forwarded message was written first.
+pub const MENU_ID_ORIGINAL: &str = "when_original";
 /// Menu item action ID for 1:1 DM `"Read at HH:MM"` / `"read · show when"`.
 pub const MENU_ID_READ_AT: &str = "wp61_read_at";
 /// Menu item action ID for channel `"Sent by {user}"` (`channels.getMessageAuthor`).
@@ -218,6 +224,45 @@ impl ContextMenuEngagementInfo {
     }
 }
 
+/// The row that says when a message was edited, or when a forwarded one was written first
+/// (`AddWhenEditedForwardedAuthorActionHelper`). It does nothing.
+pub(super) fn append_when_edited(items: &mut Vec<MenuItem>, msg: &HistoryMessage, now_unix: i64) {
+    let row = if msg.forward.is_some() {
+        let date = msg.extra.forward_date.filter(|date| *date > 0);
+        date.map(|date| (MENU_ID_ORIGINAL, format_read_timestamp(date, now_unix)))
+    } else if !msg.edited {
+        None
+    } else if msg.extra.edited_date.is_some() {
+        // The time of the edit is under the message; the menu says when it was sent.
+        let at = tg_history::datetime::LocalDateTime::from_unix_local(i64::from(msg.date_unix));
+        let time = tg_history::datetime::format_time_short(at);
+        let day = tg_app_core::dates::day_of_month_short_at(msg.date_unix, now_unix);
+        Some((MENU_ID_SENT, tr::lng_sent_on(&day, &time)))
+    } else {
+        let date = msg.extra.menu_edit_date.filter(|date| *date > 0);
+        date.map(|date| (MENU_ID_EDITED, format_read_timestamp(date, now_unix)))
+    };
+    let Some((id, label)) = row else {
+        return;
+    };
+    // A chat with a person has it over the time of reading, others under who has seen it.
+    let id_of = |item: &MenuItem| match item {
+        MenuItem::Action { id, .. } => id.clone(),
+        _ => String::new(),
+    };
+    let read = items.iter().position(|item| id_of(item) == MENU_ID_READ_AT);
+    let row = MenuItem::action(id, label);
+    match read {
+        Some(at) => items.insert(at, row),
+        None => {
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
+            items.push(row);
+        }
+    }
+}
+
 /// Formats a 1:1 DM [`OutboxReadDateStatus`] row label for the message context menu.
 #[must_use]
 pub fn format_dm_read_date_label(status: OutboxReadDateStatus, reference_now_unix: i64) -> String {
@@ -314,11 +359,7 @@ impl SeenByModalWidget {
             Id::unique(("tg_seen_by_backdrop", self.peer_id.0, self.msg_id.0)),
             Sense::click(),
         );
-        ui.painter().rect_filled(
-            full_rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-        );
+        tg_ui::dim::dim(ui.painter(), full_rect, 1.0);
         if over.beside(backdrop_resp.clicked()) || over.back() {
             closed = true;
         }
@@ -580,5 +621,53 @@ mod tests {
             ..group(12)
         };
         assert!(!asks(PeerKind::Group, "", hidden));
+    }
+
+    /// Under who has read it in a group, over the time of reading in a chat with a person.
+    #[test]
+    fn the_menu_says_when_a_message_was_edited_or_written_first() {
+        const NOW: i64 = 1_795_340_000;
+        let when = |date: i32| format_read_timestamp(date, NOW);
+        let labels = |mut items: Vec<MenuItem>, msg: &HistoryMessage| -> Vec<String> {
+            append_when_edited(&mut items, msg, NOW);
+            let label = |item: &MenuItem| match item {
+                MenuItem::Action { label, .. } => label.clone(),
+                _ => "-".to_owned(),
+            };
+            items.iter().map(label).collect()
+        };
+        let read = || {
+            vec![
+                MenuItem::action("reply", "Reply"),
+                MenuItem::Separator,
+                MenuItem::action(MENU_ID_READ_AT, "read"),
+            ]
+        };
+        let mut msg = HistoryMessage {
+            date_unix: 1_795_300_000,
+            edited: true,
+            ..HistoryMessage::default()
+        };
+        msg.extra.menu_edit_date = Some(1_795_330_000);
+        let edited = when(1_795_330_000);
+        assert_eq!(labels(read(), &msg), ["Reply", "-", &edited, "read"]);
+        let reply = || vec![MenuItem::action("reply", "Reply")];
+        assert_eq!(labels(reply(), &msg), ["Reply", "-", &edited]);
+        // The time of the edit is under the message: the menu says when it was sent.
+        msg.extra.edited_date = msg.extra.menu_edit_date;
+        let sent = labels(reply(), &msg);
+        assert_eq!(sent.len(), 3);
+        assert_ne!(sent[2], edited);
+        // A forwarded one was written at another time.
+        msg.forward = Some(crate::history::backend::ForwardHeader {
+            from_name: "Anna".to_owned(),
+            from_peer: None,
+            original_date: String::new(),
+        });
+        msg.extra.forward_date = Some(1_795_000_000);
+        let first = when(1_795_000_000);
+        assert_eq!(labels(reply(), &msg), ["Reply", "-", &first]);
+        let plain = HistoryMessage::default();
+        assert_eq!(labels(reply(), &plain), ["Reply"]);
     }
 }

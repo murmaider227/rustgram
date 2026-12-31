@@ -66,6 +66,7 @@ impl IntroScreenshotApp {
         let palette = Palette::for_mode(ThemeMode::Day);
         cc.egui_ctx
             .set_visuals(palette.to_egui_visuals(ThemeMode::Day));
+        tg_ui::fonts::register_tdesktop_fonts(&cc.egui_ctx);
         let mut app = Self {
             docs_dir,
             index: 0,
@@ -184,7 +185,12 @@ fn capture_intro_screenshots() {
                 use winit::platform::windows::EventLoopBuilderExtWindows;
                 builder.with_any_thread(true);
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_any_thread(true);
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 let _ = builder;
             }

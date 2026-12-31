@@ -44,7 +44,7 @@ const SHOTS: [Shot; 7] = [
     Shot {
         name: "main",
         chat: HIKERS,
-        theme: EmbeddedType::DayBlue,
+        theme: EmbeddedType::Default,
         prepare: |_| {},
         pointer: None,
         click: None,
@@ -62,7 +62,7 @@ const SHOTS: [Shot; 7] = [
     Shot {
         name: "channel",
         chat: DETOURS,
-        theme: EmbeddedType::DayBlue,
+        theme: EmbeddedType::Default,
         prepare: |c| {
             if let Some(session) = c.session_mut() {
                 session.show_peer_info(DETOURS, SectionShow::forward().with_animated(false));
@@ -84,7 +84,7 @@ const SHOTS: [Shot; 7] = [
     Shot {
         name: "panel",
         chat: READERS,
-        theme: EmbeddedType::DayBlue,
+        theme: EmbeddedType::Default,
         prepare: |c| c.main_widget_mut().tabbed_panel_mut().show_immediate(),
         pointer: None,
         click: None,
@@ -102,7 +102,7 @@ const SHOTS: [Shot; 7] = [
     Shot {
         name: "settings",
         chat: HIKERS,
-        theme: EmbeddedType::DayBlue,
+        theme: EmbeddedType::Default,
         prepare: |c| {
             if let Some(session) = c.session_mut() {
                 session.show_settings(SettingsPage::ChatSettings);
@@ -182,10 +182,12 @@ fn night_wallpaper() -> BackgroundConfig {
 }
 
 fn open(shot: &Shot, settings_dir: &Path) -> Harness<'static, App> {
-    let settings = ShellSettings {
+    let mut settings = ShellSettings {
         folders_sidebar_enabled: true,
         ..ShellSettings::default()
     };
+    // The invented groups have no list of members to show there.
+    settings.columns.third_section_info_enabled = false;
     let mut controller = WindowController::with_session(
         showcase_session(),
         settings,

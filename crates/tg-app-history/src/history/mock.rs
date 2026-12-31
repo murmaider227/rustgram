@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use tg_app_core::history::peer_menu::ChannelMove;
 
 use tg_media::audio::waveform_encode_5bit;
 use tg_text::TextWithEntities;
@@ -858,6 +859,7 @@ impl MockHistoryStore {
                     total_voters: 21,
                     explanation: None,
                     sending: Vec::new(),
+                    ..Default::default()
                 })),
                 service: None,
                 reply: None,
@@ -2752,6 +2754,14 @@ impl HistoryBackend for MockHistoryStore {
         let info = self.peer_info(peer_id)?;
         let mut caps = tg_app_core::history::peer_menu::PeerMenuCaps::from_peer_info(&info);
         caps.am_in &= !self.ext.outside.contains(&peer_id);
+        caps.archived = self.ext.archived.contains(&peer_id);
+        caps.gifts_available = self.ext.takes_gifts;
+        let last = self
+            .ext
+            .channel_moves
+            .iter()
+            .rfind(|(id, _)| *id == peer_id);
+        caps.in_news = matches!(last, Some((_, ChannelMove::OutOfChats)));
         Some(caps)
     }
 
@@ -2815,6 +2825,16 @@ impl HistoryBackend for MockHistoryStore {
             entries: who.iter().map(entry).collect(),
             next_offset: None,
         })
+    }
+
+    fn move_channel(&mut self, peer_id: PeerId, to: ChannelMove) -> Result<(), String> {
+        self.ext.channel_moves.push((peer_id, to));
+        if to == ChannelMove::IntoChats {
+            self.ext.outside.remove(&peer_id);
+        } else {
+            self.ext.outside.insert(peer_id);
+        }
+        Ok(())
     }
 
     fn join_chat(&mut self, peer_id: PeerId) -> Result<(), String> {

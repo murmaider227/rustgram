@@ -133,6 +133,8 @@ pub fn paint_sponsored_banner(
     colors: &HistoryColors,
 ) -> Option<SponsoredBannerAction> {
     let mut action = None;
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
     let card_rect = rect.shrink2(Vec2::new(10.0, 4.0));
     let compact = card_rect.width() < 460.0;
     ui.painter()

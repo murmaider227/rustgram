@@ -1104,8 +1104,9 @@ fn collect_scope_exceptions(
                 continue;
             }
             let notify = &peer.common().notify;
-            let has_explicit = notify.mute_until.is_some() || notify.sound.is_some();
-            if !has_explicit {
+            // `NotifySettings::updateException`: only a time of its own makes an exception, a
+            // sound does not; the own account is none (`SkipAddException`).
+            if notify.mute_until.is_none() || pid == session.self_peer_id() {
                 continue;
             }
             // Match `NotifySettings::isMuted` (`data/notify/data_notify_settings.cpp:547-561`):
@@ -1626,6 +1627,7 @@ pub fn apply_stored_session_settings_live(
 
     if let Ok(mut c) = live.cache.lock() {
         c.archive_collapsed = stored.archive_collapsed;
+        c.archive_in_main_menu = stored.archive_in_main_menu;
         c.phone_hidden = stored.phone_number_hidden;
         c.auto_download = auto_dl;
         c.auto_download_from_tdata = has_custom_auto_download;
@@ -1644,6 +1646,7 @@ pub fn collect_stored_session_settings_live(
     let mut out = base.clone();
     if let Ok(c) = live.cache.lock() {
         out.archive_collapsed = c.archive_collapsed;
+        out.archive_in_main_menu = c.archive_in_main_menu;
         out.phone_number_hidden = c.phone_hidden;
         out.trusted_mini_app_bots = c.trusted_mini_app_bots.clone();
         if c.auto_download_from_tdata || c.auto_download_loaded {

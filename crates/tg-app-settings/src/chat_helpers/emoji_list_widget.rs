@@ -97,12 +97,15 @@ fn footer_icons_for(section: Section) -> (Icon, Icon) {
     }
 }
 
-/// Inner margin of the scrolling emoji / sticker lists: `defaultEmojiPan.margin` plus
-/// `defaultEmojiPan.padding` (left 7 + 7, right 7 + 4, bottom 7).
+/// Where the scrolling lists start in the panel (`TabbedSelector::updateScrollGeometry`).
+pub(crate) const LIST_LEFT: i32 = st::emoji_pan_radius.0;
+
+/// Inner margin of the scrolling emoji / sticker lists: [`LIST_LEFT`] and the scroll bar plus
+/// `defaultEmojiPan.padding` (left 8 + 7, right 7 + 4, bottom 7).
 pub(crate) fn emoji_list_margin() -> Margin {
     let pan = &st::default_emoji_pan;
     Margin {
-        left: (pan.margin.left.0 + pan.padding.left.0) as i8,
+        left: (LIST_LEFT + pan.padding.left.0) as i8,
         right: (pan.margin.right.0 + pan.padding.right.0) as i8,
         top: 0,
         bottom: pan.padding.bottom.0 as i8,
@@ -149,8 +152,6 @@ pub struct EmojiListWidget {
     section_cache: UnicodeSections,
     active_group: Option<usize>,
     mood_icons: MoodIconCache,
-    mood_groups_polled_at: Option<f64>,
-    mood_groups_from_server: bool,
     settings_requested: bool,
     columns: usize,
     /// The found or the recent emoji as read last.
@@ -215,8 +216,6 @@ impl EmojiListWidget {
             reads: 0,
             active_group: None,
             mood_icons: MoodIconCache::default(),
-            mood_groups_polled_at: None,
-            mood_groups_from_server: false,
             settings_requested: false,
             columns: EMOJI_COLUMNS,
         }
@@ -274,25 +273,8 @@ impl EmojiListWidget {
     /// error keeps the groups already shown (the built-in [`EMOJI_MOOD_GROUPS`] until the server
     /// answers), as tdesktop keeps its last `messages.emojiGroups` on a failed request.
     pub fn refresh_mood_groups(&mut self, backend: &dyn ChatHelpersBackend, now: f64) {
-        let interval = if self.mood_groups_from_server {
-            MOOD_GROUPS_POLL_SECS
-        } else {
-            MOOD_GROUPS_RETRY_SECS
-        };
-        if self
-            .mood_groups_polled_at
-            .is_some_and(|at| now >= at && now - at < interval)
-        {
-            return;
-        }
-        self.mood_groups_polled_at = Some(now);
-        let groups = backend
-            .emoji_groups()
-            .map(|list| mood_groups_from_server(&list))
-            .unwrap_or_default();
-        if !groups.is_empty() {
-            self.mood_groups_from_server = true;
-            self.set_mood_groups(groups);
+        if self.mood_icons.refresh(backend, now, |b| b.emoji_groups()) {
+            self.active_group = None;
         }
     }
 
@@ -555,7 +537,7 @@ impl EmojiListWidget {
         let now = ui.input(|i| i.time);
         self.refresh_mood_groups(backend, now);
         self.custom.refresh(backend);
-        if !self.mood_groups_from_server {
+        if !self.mood_icons.are_from_server {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(MOOD_GROUPS_RETRY_SECS));
         }
@@ -839,8 +821,8 @@ impl EmojiListWidget {
             let side = btn.width.0 as f32;
             let btn_rect = Rect::from_min_size(
                 Pos2::new(
-                    rect.right() - side,
-                    rect.top() + pan.header_top.0 as f32 - 4.0,
+                    rect.right() - side - 3.0,
+                    rect.top() + pan.header_top.0 as f32,
                 ),
                 Vec2::splat(side),
             );
@@ -1360,6 +1342,8 @@ pub struct MoodGroup {
     pub icon: String,
     /// Emoticons the group filters by.
     pub emoticons: Vec<String>,
+    /// The custom emoji of the group's icon; `0` for a built-in group.
+    pub icon_emoji_id: u64,
 }
 
 impl MoodGroup {
@@ -1372,6 +1356,7 @@ impl MoodGroup {
             title: title.into(),
             icon,
             emoticons,
+            icon_emoji_id: 0,
         }
     }
 }
@@ -1382,6 +1367,7 @@ impl From<&EmojiMoodGroup> for MoodGroup {
             title: group.title.to_owned(),
             icon: group.icon.to_owned(),
             emoticons: group.emoticons.iter().map(|e| (*e).to_owned()).collect(),
+            icon_emoji_id: 0,
         }
     }
 }
@@ -1401,7 +1387,10 @@ pub fn mood_groups_from_server(groups: &[EmojiGroupInfo]) -> Vec<MoodGroup> {
     groups
         .iter()
         .filter(|g| !g.is_premium && !g.emoticons.is_empty())
-        .map(|g| MoodGroup::new(g.title.clone(), g.emoticons.clone()))
+        .map(|g| MoodGroup {
+            icon_emoji_id: g.icon_emoji_id.cast_unsigned(),
+            ..MoodGroup::new(g.title.clone(), g.emoticons.clone())
+        })
         .collect()
 }
 
@@ -1417,6 +1406,8 @@ pub fn default_mood_groups() -> Vec<MoodGroup> {
 pub struct MoodIconCache {
     groups: Vec<MoodGroup>,
     textures: HashMap<usize, Option<TextureHandle>>,
+    polled_at: Option<f64>,
+    are_from_server: bool,
 }
 
 impl Default for MoodIconCache {
@@ -1424,6 +1415,8 @@ impl Default for MoodIconCache {
         Self {
             groups: default_mood_groups(),
             textures: HashMap::new(),
+            polled_at: None,
+            are_from_server: false,
         }
     }
 }
@@ -1457,6 +1450,41 @@ impl MoodIconCache {
         self.groups = groups;
         self.textures.clear();
         true
+    }
+
+    /// Takes the groups out of `read` when it is time to; `true` when they are other ones.
+    pub(crate) fn refresh(
+        &mut self,
+        backend: &dyn ChatHelpersBackend,
+        now: f64,
+        read: impl FnOnce(&dyn ChatHelpersBackend) -> Result<Vec<EmojiGroupInfo>, String>,
+    ) -> bool {
+        let ids = self.groups.iter().map(|g| g.icon_emoji_id);
+        let missing: Vec<u64> = ids
+            .filter(|id| {
+                *id != 0 && !tg_ui::custom_emoji::has_registered_custom_emoji(&id.to_string())
+            })
+            .collect();
+        if !missing.is_empty() {
+            backend.want_custom_emoji(&missing);
+        }
+        let interval = if self.are_from_server {
+            MOOD_GROUPS_POLL_SECS
+        } else {
+            MOOD_GROUPS_RETRY_SECS
+        };
+        let is_fresh = |at: f64| now >= at && now - at < interval;
+        if self.polled_at.is_some_and(is_fresh) {
+            return false;
+        }
+        self.polled_at = Some(now);
+        let groups = read(backend).map(|list| mood_groups_from_server(&list));
+        let groups = groups.unwrap_or_default();
+        if groups.is_empty() {
+            return false;
+        }
+        self.are_from_server = true;
+        self.set_groups(groups)
     }
 
     fn texture(&mut self, ctx: &egui::Context, index: usize) -> Option<egui::TextureId> {
@@ -1574,7 +1602,7 @@ pub(crate) fn render_tabbed_search(
     let pan = &st::default_emoji_pan;
     let height = ts.height.0 as f32;
     let outer = ui.available_rect_before_wrap();
-    let margin_left = (pan.margin.left.0 + pan.search_margin.left.0) as f32;
+    let margin_left = (LIST_LEFT + pan.search_margin.left.0) as f32;
     let margin_right = (pan.margin.right.0 + pan.search_margin.right.0) as f32;
     let margin_top = pan.search_margin.top.0 as f32;
     let margin_bottom = pan.search_margin.bottom.0 as f32;
@@ -1608,7 +1636,8 @@ pub(crate) fn render_tabbed_search(
     let icon_rect = Rect::from_min_size(
         Pos2::new(
             search_btn.left() + ts.search.icon_position.x.0 as f32,
-            search_btn.center().y - 12.0,
+            // `iconPosition.y` of -1: in the middle, on a whole pixel.
+            search_btn.top() + ((height - 24.0) / 2.0).floor(),
         ),
         Vec2::splat(24.0),
     );
@@ -1674,8 +1703,8 @@ pub(crate) fn render_tabbed_search(
     let font = FontId::proportional(ts.field.style.font.size.0 as f32);
     // `defaultTabbedSearchField`: `textMargins` + `placeholderMargins` = 4 px before the text.
     let text_rect = Rect::from_min_max(
-        Pos2::new(field_rect.left() + 4.0, field_rect.top() + 5.0),
-        Pos2::new(field_rect.right() - 2.0, field_rect.bottom() - 5.0),
+        Pos2::new(field_rect.left() + 4.0, field_rect.top() + 4.0),
+        Pos2::new(field_rect.right() - 2.0, field_rect.bottom() - 6.0),
     );
     let hint = if text_rect.width() >= HINT_MIN_WIDTH {
         tr::lng_dlg_filter()
@@ -1736,12 +1765,15 @@ pub(crate) fn render_tabbed_search(
             if active {
                 painter.circle_filled(slot.center(), group_w / 2.0 - skip, bg_active);
             }
-            if let Some(tex) = icons.texture(&ctx, idx) {
+            let color = if active { fg_active } else { fg };
+            if paint_group_icon(&ctx, &painter, icons, idx, slot.center(), color) {
+                // The drawing of the server.
+            } else if let Some(tex) = icons.texture(&ctx, idx) {
                 painter.image(
                     tex,
                     Rect::from_center_size(slot.center(), Vec2::splat(GROUP_ICON_DRAW_SIZE)),
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    if active { fg_active } else { fg },
+                    color,
                 );
             }
             if resp.clicked() {
@@ -1789,6 +1821,37 @@ pub(crate) fn render_tabbed_search(
         Sense::hover(),
     );
     out
+}
+
+/// `SearchWithGroups::IconSizeOverride`: the size of the server's icon of a group.
+const GROUP_ICON_SIZE: f32 = 22.0;
+
+/// Paints the custom emoji the server made the icon of a group. Returns `false` while it is not
+/// there.
+fn paint_group_icon(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    icons: &MoodIconCache,
+    index: usize,
+    center: Pos2,
+    color: Color32,
+) -> bool {
+    let id = icons.groups().get(index).map_or(0, |g| g.icon_emoji_id);
+    let id = id.to_string();
+    if !tg_ui::custom_emoji::has_registered_custom_emoji(&id) {
+        return false;
+    }
+    // `GroupsStrip::paintButtons`: `(height - size) / 2` in whole pixels.
+    let corner = center - Vec2::splat(GROUP_ICON_SIZE / 2.0);
+    let corner = Pos2::new(corner.x.floor(), corner.y.floor());
+    let rect = Rect::from_min_size(corner, Vec2::splat(GROUP_ICON_SIZE));
+    // `LimitedLoopsEmoji` with `stopAtLastFrame`: the drawing is made up while it plays.
+    let look = tg_ui::custom_emoji::CustomEmojiPaintContext {
+        paused: true,
+        force_last_frame: true,
+        ..tg_ui::custom_emoji::CustomEmojiPaintContext::playing(0.0, color)
+    };
+    tg_ui::custom_emoji::paint_registered_custom_emoji(ctx, painter, &id, rect, look)
 }
 
 /// Below this width the field shows no hint: the strip was moved over it.

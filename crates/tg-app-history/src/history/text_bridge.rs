@@ -106,6 +106,22 @@ pub fn message_text_style() -> TextStyle {
     }
 }
 
+/// The width of a space, rounded up.
+const SPACE_WIDTH: i32 = 4;
+
+/// The width a text is wrapped at in the room `inner` its bubble gives it. The painter counts the
+/// space a line was broken at, tdesktop does not (nor does the bubble that shrank to its lines):
+/// without room for it the last word of the widest line would go to the next one.
+#[must_use]
+pub fn painted_wrap(text: &TextWithEntities, inner: i32) -> i32 {
+    let widest = tg_history::consts::MSG_MAX_WIDTH - tg_history::consts::MSG_PADDING.horizontal();
+    if inner >= widest || tg_ui::bidi::needs_own_selection(&text.text) {
+        // Lines of right-to-left text are placed from the right edge of this width.
+        return inner;
+    }
+    (inner + SPACE_WIDTH).min(widest)
+}
+
 /// Measures a [`TextWithEntities`] string's `(single_line_width, wrapped_height, longest_wrapped_line_width)`
 /// at `max_wrap_width` using `egui::Painter` layout.
 #[must_use]
@@ -145,9 +161,24 @@ pub fn measure_rich_text(
     );
     let wrap_galley = ui.painter().layout_job(wrap_job);
     let wrapped_h = wrap_galley.size().y.ceil() as i32;
-    let real_w = wrap_galley.size().x.ceil() as i32;
+    let real_w = wrap_galley.rows.iter().map(row_text_width).max();
+    let real_w = real_w.unwrap_or_default();
 
     (single_w, wrapped_h, real_w)
+}
+
+/// Width of a wrapped line without the space it was broken at: that takes no room in a bubble
+/// (`Ui::Text::String::countDimensions`).
+fn row_text_width(row: &egui::epaint::text::PlacedRow) -> i32 {
+    if row
+        .glyphs
+        .last()
+        .is_none_or(|last| !last.chr.is_whitespace())
+    {
+        return row.size.x.ceil() as i32;
+    }
+    let mut visible = row.glyphs.iter().rev().filter(|g| !g.chr.is_whitespace());
+    visible.next().map_or(0, |last| last.max_x().ceil() as i32)
 }
 
 /// Fast headless heuristic text measurement for off-screen height estimation and unit tests.

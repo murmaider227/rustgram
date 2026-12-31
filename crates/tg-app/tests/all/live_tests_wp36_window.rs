@@ -170,8 +170,11 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
         "DialogsBackend::folder_tags_enabled must reflect toggled state live"
     );
 
-    // 2. Folder row "Manage Invite Links" -> multi-link manager loads `chatlists.getExportedInvites`.
-    harness.get_by_label("Manage Invite Links: Work").click();
+    // 2. The links of a folder, from the menu of its row: the manager loads
+    // `chatlists.getExportedInvites`.
+    harness.get_by_label("Edit Folder: Work").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Manage Invite Links").click();
     for _ in 0..5 {
         harness.step();
     }

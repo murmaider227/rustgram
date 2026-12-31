@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
     tg_app::startup::profiler::init_from_env();
     tg_app::startup::frame_trace::init_from_env();
     tg_ui::fonts::enable_system_monospace();
+    tg_ui::text::set_code_header(tg_lang::tr::lng_code_block_header_copy);
     tg_app_history::history::inline_media::enable_background_decode();
     tg_app::startup::run_from_cli()
 }

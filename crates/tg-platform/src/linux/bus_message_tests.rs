@@ -1,5 +1,5 @@
 //! RUSTSEC-2026-0724: a D-Bus message with an unknown header field or flag is read, not an error that ends the
-//! connection. The repair is in `vendor/zbus`.
+//! connection. Repaired in zbus 5.19.1.
 
 use zbus::message::Header;
 use zbus::zvariant::serialized::Context;

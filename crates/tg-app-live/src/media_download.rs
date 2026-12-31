@@ -116,7 +116,7 @@ pub fn running(live: &LiveSession, peer_id: PeerId, shown: &[MsgId]) -> Vec<Mess
             .map(|&(.., done, total)| (done, total));
         let progress = file.or_else(|| {
             let msg = caching.then(|| message(live, home.0, home.1)).flatten()?;
-            let document = matches!(msg.media()?, tg_data::MessageMedia::Document(_));
+            let document = msg.file().is_some();
             let (key, ..) = document
                 .then(|| LiveMediaCache::download_target(msg.media()?))
                 .flatten()?;

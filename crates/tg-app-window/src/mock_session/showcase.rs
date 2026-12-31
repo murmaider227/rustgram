@@ -281,6 +281,7 @@ fn poll(question: &str, options: &[(&str, u32, bool)]) -> HistoryMedia {
         total_voters: options.iter().map(|o| o.1).sum(),
         explanation: None,
         sending: Vec::new(),
+        ..Default::default()
     })
 }
 

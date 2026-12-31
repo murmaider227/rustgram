@@ -109,6 +109,9 @@ pub struct MockDialogsStore {
     dialogs: Vec<DialogItem>,
     pinned_orders: HashMap<DialogListQuery, Vec<PeerId>>,
     archive_collapsed: bool,
+    archive_in_main_menu: bool,
+    /// What the chat list asked for that a server would do.
+    pub asked: Vec<String>,
     global_peers: Vec<GlobalPeerResult>,
     messages: Vec<MessageSearchResult>,
     top_peers: Vec<TopPeerItem>,
@@ -279,6 +282,8 @@ impl MockDialogsStore {
             dialogs,
             pinned_orders,
             archive_collapsed: false,
+            archive_in_main_menu: false,
+            asked: Vec::new(),
             global_peers,
             messages,
             top_peers,
@@ -1345,6 +1350,35 @@ fn build_top_peers(dialogs: &[DialogItem]) -> Vec<TopPeerItem> {
 }
 
 impl DialogsBackend for MockDialogsStore {
+    fn delete_chat(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
+        self.asked
+            .push(format!("delete {} {revoke}", peer_id.bare()));
+        self.delete_dialog(peer_id);
+        Ok(())
+    }
+
+    fn clear_history_for(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
+        self.asked
+            .push(format!("clear {} {revoke}", peer_id.bare()));
+        self.clear_history(peer_id);
+        Ok(())
+    }
+
+    fn report_spam_and_block(
+        &mut self,
+        peer_id: PeerId,
+        _report_spam: bool,
+        _delete_chat: bool,
+    ) -> Result<(), String> {
+        self.asked.push(format!("block {}", peer_id.bare()));
+        Ok(())
+    }
+
+    fn can_revoke_full_history(&self, peer_id: PeerId) -> bool {
+        let row = self.dialog_by_peer(peer_id);
+        row.is_some_and(|row| row.kind == DialogPeerKind::User)
+    }
+
     fn current_time(&self) -> LocalDateTime {
         self.now
     }
@@ -1452,12 +1486,14 @@ impl DialogsBackend for MockDialogsStore {
             .iter()
             .filter(|d| d.badges.unread)
             .all(|d| d.muted || d.badges.unread_muted);
-        let preview_titles = archived.iter().take(5).map(|d| d.title.clone()).collect();
+        let preview_titles = archived.iter().take(8).map(|d| d.title.clone()).collect();
+        let preview_unread = archived.iter().take(8).map(|d| d.badges.unread).collect();
         Some(ArchiveSummary {
             chat_count: archived.len(),
             unread_count,
             all_muted,
             preview_titles,
+            preview_unread,
             collapsed: self.archive_collapsed,
         })
     }
@@ -1468,6 +1504,14 @@ impl DialogsBackend for MockDialogsStore {
 
     fn set_archive_collapsed(&mut self, collapsed: bool) {
         self.archive_collapsed = collapsed;
+    }
+
+    fn archive_in_main_menu(&self) -> bool {
+        self.archive_in_main_menu
+    }
+
+    fn set_archive_in_main_menu(&mut self, in_menu: bool) {
+        self.archive_in_main_menu = in_menu;
     }
 
     fn toggle_archive(&mut self, peer_id: PeerId) -> bool {
@@ -1884,6 +1928,14 @@ impl DialogsBackend for MockDialogsBackendAdapter {
 
     fn set_archive_collapsed(&mut self, collapsed: bool) {
         with_mock_store_mut(&mut self.0, |s| s.set_archive_collapsed(collapsed));
+    }
+
+    fn archive_in_main_menu(&self) -> bool {
+        with_mock_store(&self.0, MockDialogsStore::archive_in_main_menu)
+    }
+
+    fn set_archive_in_main_menu(&mut self, in_menu: bool) {
+        with_mock_store_mut(&mut self.0, |s| s.set_archive_in_main_menu(in_menu));
     }
 
     fn toggle_archive(&mut self, peer_id: PeerId) -> bool {

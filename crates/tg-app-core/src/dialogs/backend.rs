@@ -9,6 +9,7 @@
 use tg_history::{DialogBadgesState, DialogChatTypeIcon, DialogSendState, LocalDateTime};
 
 use crate::stand_in::types::{FilterId, MsgId, PeerId};
+use crate::user_error::LimitBoxKind;
 
 /// Peer classification used by dialogs rows, icons, and search filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -503,6 +504,9 @@ pub struct ArchiveSummary {
     pub all_muted: bool,
     /// Top archived chat titles shown in the expanded Archive preview line.
     pub preview_titles: Vec<String>,
+    /// Which of `preview_titles` have unread messages (`ComposeFolderListEntryText`: semibold);
+    /// a missing entry is a chat without them.
+    pub preview_unread: Vec<bool>,
     /// Whether the Archive row is currently collapsed to the 37px bar.
     pub collapsed: bool,
 }
@@ -928,6 +932,22 @@ pub trait DialogsBackend: Send {
     /// Sets whether the Archive row is collapsed.
     fn set_archive_collapsed(&mut self, collapsed: bool);
 
+    /// Whether the archive is a row of the main menu and not of the list
+    /// (`SessionSettings::archiveInMainMenu`).
+    fn archive_in_main_menu(&self) -> bool {
+        false
+    }
+
+    /// Moves the archive between the list and the main menu.
+    fn set_archive_in_main_menu(&mut self, _in_menu: bool) {}
+
+    /// Unread messages of all archived chats (`UnreadState::messages`).
+    fn archive_unread_messages(&self) -> u32 {
+        let rows = self.dialog_slice(DialogListQuery::Archive, 0, usize::MAX);
+        let counts = rows.entries.iter().map(|row| row.badges.unread_counter);
+        counts.map(|count| count.max(0).unsigned_abs()).sum()
+    }
+
     /// Moves `peer_id` into or out of the Archive folder; returns the new `archived` state.
     fn toggle_archive(&mut self, peer_id: PeerId) -> bool;
 
@@ -936,6 +956,26 @@ pub trait DialogsBackend: Send {
 
     /// Pins or unpins `peer_id` in `list`; returns the new `pinned` state.
     fn toggle_pin(&mut self, peer_id: PeerId, list: DialogListQuery) -> bool;
+
+    /// The box to show instead of pinning `chats` in `list`: they do not fit (`PinnedLimitReached`).
+    fn pin_refusal(&self, _chats: &[PeerId], _list: DialogListQuery) -> Option<LimitBoxKind> {
+        None
+    }
+
+    /// Whether one more folder fits (`AddCreateFilterAction`).
+    fn can_create_folder(&self) -> bool {
+        true
+    }
+
+    /// The pinned chats of the main list as they are now, also while rows are still those of before.
+    fn pinned_chats(&self) -> Vec<PeerId> {
+        /// More chats than anybody can pin.
+        const PINS: usize = 200;
+        let list = DialogListQuery::Filter(FilterId::ALL);
+        let slice = self.dialog_slice(list, 0, PINS);
+        let pinned = slice.entries.iter().take(slice.pinned_count);
+        pinned.map(|row| row.peer_id).collect()
+    }
 
     /// Moves a pinned dialog from `from_index` to `to_index` within the pinned section of `list`.
     /// Returns `true` if the order changed.
@@ -1172,6 +1212,23 @@ pub trait DialogsBackend: Send {
     fn delete_chat(&mut self, _peer_id: PeerId, _revoke: bool) -> Result<(), String> {
         Err("Deleting chat is not available.".to_owned())
     }
+
+    /// Takes the chats or their messages off the screen and asks the server after `hold`, unless
+    /// [`Self::finish_removal`] says something before (`Dialogs::DeleteChatsWithUndo`,
+    /// `HistoryView::ClearWithUndo`). One that still waits is done first. A program that is closed
+    /// meanwhile leaves the chats as they were.
+    ///
+    /// The default does it at once.
+    fn remove_chats_with_undo(
+        &mut self,
+        removal: &crate::dialogs::removal::ChatsRemoval,
+        _hold: std::time::Duration,
+    ) -> Result<(), String> {
+        removal.now(self)
+    }
+
+    /// Does what waits since [`Self::remove_chats_with_undo`] now, or brings the chats back.
+    fn finish_removal(&mut self, _undo: bool) {}
 
     /// Clears the history with `peer_id` (`ApiWrap::clearHistory`), also for the other side or
     /// for every member when `revoke`. The default ignores `revoke`.

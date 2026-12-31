@@ -12,31 +12,34 @@ use std::collections::VecDeque;
 
 use egui::accesskit::Role;
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense, Shape,
-    Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    Area, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2, WidgetInfo,
 };
 use tg_app_core::core_types::dto::engagement::{
     UNREAD_THINGS_PRELOAD_IF_LESS, UnreadThingsCounts, UnreadThingsKind, UnreadThingsScope,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_lang::tr;
-use tg_ui::fonts::{family_regular, family_semibold};
+use tg_ui::fonts::family_regular;
 use tg_ui::painter::BoxShadow;
-use tg_ui::stand_in::{Align, BoxShadowStyle, Point, UnreadBadgeStyle};
+use tg_ui::stand_in::{BoxShadowStyle, Point};
 use tg_ui::tg_style::st;
-use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge};
 
 use crate::history::backend::HistoryBackend;
+use crate::history::look;
 use crate::history::theme::HistoryColors;
 
 /// Circular diameter of each floating history corner button (`historyToDown` = `42px`).
 pub const UNREAD_FAB_DIAMETER: f32 = 42.0;
-/// Vertical pitch between stacked corner FAB centers (42px circle + 12px badge/skip clearance).
-pub const UNREAD_FAB_STEP_Y: f32 = 54.0;
-/// Right margin from the history canvas edge (`historyToDownPosition.x`).
-pub const UNREAD_FAB_RIGHT_MARGIN: f32 = 16.0;
-/// Bottom margin of the lowest FAB from the history canvas bottom (`historyToDownPosition.y`).
-pub const UNREAD_FAB_BOTTOM_MARGIN: f32 = 14.0;
+/// Vertical pitch between stacked corner buttons (`historyToDown.height` and
+/// `historyUnreadThingsSkip`).
+pub const UNREAD_FAB_STEP_Y: f32 = 66.0;
+/// From the circle to the right edge of the chat (`historyToDownPosition.x` and the room beside
+/// the circle in the button).
+pub const UNREAD_FAB_RIGHT_MARGIN: f32 = 17.0;
+/// From the lowest circle to the bottom of the chat (`historyToDownPosition.y` and the room below
+/// the circle in the button).
+pub const UNREAD_FAB_BOTTOM_MARGIN: f32 = 15.0;
 
 /// Duration of FAB enter/exit opacity + scale transition (ms).
 const FAB_FADE_DURATION_SECS: f64 = 0.16;
@@ -186,14 +189,7 @@ impl HistoryUnreadThingsWidget {
     #[must_use]
     pub fn stack_top_offset(show_scroll_down: bool, counts: UnreadThingsCounts) -> f32 {
         let slots = usize::from(show_scroll_down) + Self::visible_count(counts);
-        if slots == 0 {
-            32.0
-        } else {
-            UNREAD_FAB_BOTTOM_MARGIN
-                + UNREAD_FAB_DIAMETER * 0.5
-                + (slots as f32) * UNREAD_FAB_STEP_Y
-                + 8.0
-        }
+        UNREAD_FAB_BOTTOM_MARGIN + UNREAD_FAB_DIAMETER * 0.5 + (slots as f32) * UNREAD_FAB_STEP_Y
     }
 
     fn queue_mut(&mut self, kind: UnreadThingsKind) -> &mut KindQueueState {
@@ -297,8 +293,7 @@ impl HistoryUnreadThingsWidget {
         {
             event = Some(UnreadThingsEvent::JumpTo { kind, msg_id });
         }
-        let skip = (st::history_unread_things_skip.0 as f32).max(4.0);
-        let step_y = UNREAD_FAB_DIAMETER + skip + 8.0; // 54px pitch for badge clearance
+        let step_y = UNREAD_FAB_STEP_Y;
         let base_x = list_rect.right() - UNREAD_FAB_RIGHT_MARGIN - UNREAD_FAB_DIAMETER * 0.5;
         let mut center_y =
             list_rect.bottom() - UNREAD_FAB_BOTTOM_MARGIN - UNREAD_FAB_DIAMETER * 0.5;
@@ -343,69 +338,31 @@ impl HistoryUnreadThingsWidget {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
 
-            // Ease-out entrance scale `0.94..1.0` + subtle `0.96` press feedback (respects reduced motion).
             let eased = 1.0 - (1.0 - vis).powi(3);
-            let press_scale = if !reduced_motion && resp.is_pointer_button_down_on() {
-                0.96
-            } else {
-                1.0
-            };
-            let scale = if reduced_motion {
-                1.0
-            } else {
-                (0.94 + 0.06 * eased) * press_scale
-            };
-            let radius = (UNREAD_FAB_DIAMETER * 0.5) * scale;
-            let draw_rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-
-            let shadow = BoxShadow::new(BoxShadowStyle {
-                blur_radius: 6.0,
-                offset: Point::new(0.0, 2.0),
-                opacity: 0.22 * eased,
-            });
-            shadow.paint(ui.ctx(), ui.painter(), draw_rect, radius);
-
             let menu_active = self.context_menu.is_some_and(|(k, _)| k == kind);
-            let base_bg = if resp.hovered() || menu_active {
-                colors.to_down_bg_over
-            } else {
-                colors.to_down_bg
+            let mut painter = ui.painter().clone();
+            painter.multiply_opacity(eased);
+            let style = match kind {
+                UnreadThingsKind::Mentions => &st::history_unread_mentions,
+                UnreadThingsKind::Reactions => &st::history_unread_reactions,
+                UnreadThingsKind::PollVotes => &st::history_unread_poll_votes,
             };
-            let bg = scale_alpha(base_bg, eased);
-            let fg = scale_alpha(colors.to_down_fg, eased);
-            let stroke_col = scale_alpha(colors.divider, eased);
-
-            ui.painter().circle_filled(center, radius, bg);
-            ui.painter()
-                .circle_stroke(center, radius, Stroke::new(0.5, stroke_col));
-
-            if resp.has_focus() {
-                ui.painter()
-                    .circle_stroke(center, radius + 2.0, Stroke::new(2.0, colors.accent));
-            }
-
-            paint_unread_kind_icon(ui.painter(), center, kind, fg);
-
-            // Unread counter pill floating above the circle (`paint_unread_badge`).
-            let ui_colors = colors.ui_colors();
-            let badge_style = UnreadBadgeStyle {
-                align: Align::Center,
-                ..UnreadBadgeStyle::default()
-            };
-            let count_str = if count > 999 {
-                "999+".to_owned()
-            } else {
-                count.to_string()
-            };
-            paint_unread_badge(
-                ui.painter(),
-                &count_str,
-                Pos2::new(center.x, draw_rect.top() - 9.0),
-                &badge_style,
-                UnreadBadgeKind::Dialogs,
-                4,
-                &ui_colors,
+            look::paint_corner_button(
+                &painter,
+                btn_rect,
+                style,
+                resp.hovered() || menu_active,
+                resp.is_pointer_button_down_on(),
+                count,
+                colors,
             );
+            if resp.has_focus() {
+                ui.painter().circle_stroke(
+                    center,
+                    UNREAD_FAB_DIAMETER * 0.5 + 2.0,
+                    Stroke::new(2.0, colors.accent),
+                );
+            }
 
             let tooltip = tooltip_text(kind, count);
             if resp.secondary_clicked() {
@@ -584,63 +541,6 @@ fn tooltip_text(kind: UnreadThingsKind, count: u32) -> String {
         }
         UnreadThingsKind::PollVotes => {
             format!("Unread poll votes ({count}) · Right-click to read all")
-        }
-    }
-}
-
-fn scale_alpha(color: Color32, factor: f32) -> Color32 {
-    let a = (f32::from(color.a()) * factor.clamp(0.0, 1.0)).round() as u8;
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
-}
-
-/// Paints the centered `@`, heart, or poll-vote glyph inside an unread FAB circle.
-fn paint_unread_kind_icon(
-    painter: &egui::Painter,
-    center: Pos2,
-    kind: UnreadThingsKind,
-    fg: Color32,
-) {
-    match kind {
-        UnreadThingsKind::Mentions => {
-            painter.text(
-                Pos2::new(center.x, center.y - 0.5),
-                Align2::CENTER_CENTER,
-                "@",
-                FontId::new(19.0, family_semibold()),
-                fg,
-            );
-        }
-        UnreadThingsKind::Reactions => {
-            // Crisp symmetric heart outline matching `history_unread_reaction`.
-            let s = 8.5_f32;
-            let pts = vec![
-                Pos2::new(center.x, center.y + s * 0.78),
-                Pos2::new(center.x - s * 0.88, center.y - s * 0.05),
-                Pos2::new(center.x - s * 0.92, center.y - s * 0.52),
-                Pos2::new(center.x - s * 0.48, center.y - s * 0.84),
-                Pos2::new(center.x, center.y - s * 0.36),
-                Pos2::new(center.x + s * 0.48, center.y - s * 0.84),
-                Pos2::new(center.x + s * 0.92, center.y - s * 0.52),
-                Pos2::new(center.x + s * 0.88, center.y - s * 0.05),
-                Pos2::new(center.x, center.y + s * 0.78),
-            ];
-            painter.add(Shape::line(pts, Stroke::new(1.9, fg)));
-        }
-        UnreadThingsKind::PollVotes => {
-            // Compact 3-row poll bars matching `history_unread_poll_vote-40x40`.
-            let left = center.x - 7.5;
-            let widths = [11.0_f32, 14.5, 8.5];
-            let ys = [center.y - 5.0, center.y, center.y + 5.0];
-            for (y, w) in ys.into_iter().zip(widths) {
-                painter.circle_filled(Pos2::new(left + 1.5, y), 1.6, fg);
-                painter.line_segment(
-                    [
-                        Pos2::new(left + 5.5, y),
-                        Pos2::new(left + 5.5 + w * 0.68, y),
-                    ],
-                    Stroke::new(2.0, fg),
-                );
-            }
         }
     }
 }

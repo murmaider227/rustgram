@@ -86,6 +86,10 @@ pub enum PeerMenuCommand {
     DeleteChat,
     /// "Leave group" / "Leave channel" (`DeleteAndLeaveHandler`).
     LeaveChat,
+    /// The gift beside the button under a channel (`Ui::ShowStarGiftBox`).
+    SendGift,
+    /// "Add contact" in the bar over a chat (`EditContactBox`).
+    AddContact,
 }
 
 const UNMUTE: &str = "peer_menu:unmute";

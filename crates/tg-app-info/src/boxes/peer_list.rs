@@ -69,6 +69,12 @@ pub enum PeerListPurpose {
         /// The kinds of chats it can be opened in.
         peer_types: tg_bots::markup::PeerTypes,
     },
+    /// Picking the group or channel a bot is added to (`AddBotToGroupBoxController`): a click on
+    /// one is the choice.
+    AddBot {
+        /// The bot.
+        bot_id: PeerId,
+    },
     /// Generic peer selection.
     Generic,
 }
@@ -148,6 +154,18 @@ impl PeerListBoxState {
         }
     }
 
+    /// The box that asks where to add `bot_id` (`AddBotToGroupBoxController::Start`).
+    #[must_use]
+    pub fn for_bot(bot_id: PeerId, goes_to_channels: bool) -> Self {
+        let title = if goes_to_channels {
+            tr::lng_bot_choose_chat()
+        } else {
+            tr::lng_bot_choose_group()
+        };
+        let purpose = PeerListPurpose::AddBot { bot_id };
+        Self::new(title, "", PeerSelectionMode::Single, purpose)
+    }
+
     /// Pre-populates selected peers.
     #[must_use]
     pub fn with_selected(mut self, selected: Vec<PeerId>) -> Self {
@@ -193,8 +211,11 @@ impl PeerListBoxState {
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let mut modal = BoxModal::new(id, &self.title)
             .width(st::box_wide_width.0 as f32 + 16.0)
-            .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-            .add_button(BoxButton::default_btn("confirm", &self.confirm_label));
+            .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()));
+        if matches!(self.purpose, PeerListPurpose::AddBot { .. }) {
+            return modal;
+        }
+        modal = modal.add_button(BoxButton::default_btn("confirm", &self.confirm_label));
         if self.mode == PeerSelectionMode::Multi && !self.selected.is_empty() {
             modal = modal.additional_title(format!("{} / 200", self.selected.len()));
         }

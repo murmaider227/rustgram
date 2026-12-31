@@ -403,6 +403,8 @@ pub enum DeepLinkOverlayRequest {
     },
     /// Write a story (`Media::Stories::PostStory`).
     ComposeStory,
+    /// The same for a group or channel of the account.
+    ComposeStoryAs(PeerId),
     /// Open or join a conference / group voice chat call (`tg://call?slug=...` or `?voicechat`).
     JoinCall {
         /// Optional target peer ID (for peer voicechat/livestream links).

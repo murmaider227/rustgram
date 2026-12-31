@@ -720,7 +720,6 @@ fn paint_video_tile(
             Pos2::new(rect.center().x, rect.center().y - 8.0),
             avatar_r,
             &member.peer,
-            avatar_r * 0.72,
         );
         painter.text(
             Pos2::new(rect.center().x, rect.center().y + avatar_r + 4.0),

@@ -17,6 +17,36 @@ use super::plan::StartupPlan;
 
 static RELAUNCH_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// The font chosen in "Font family", from the same file; `None` for the default one.
+#[must_use]
+pub fn read_saved_font(working_dir: &Path) -> Option<String> {
+    let tdata = working_dir.join("tdata");
+    if !tdata.join("settingss").is_file() {
+        return None;
+    }
+    let storage = tg_storage::LocalStorage::open_or_init(&tdata)
+        .map_err(|err| tracing::warn!(%err, "could not read the saved font"))
+        .ok()?;
+    let settings = tg_core::CoreSettings::load_from_local_storage(&storage)
+        .map_err(|err| tracing::warn!(%err, "could not read the saved font"))
+        .ok()?;
+    Some(settings.custom_font_family).filter(|family| !family.is_empty())
+}
+
+/// `style::SetCustomFont` before the window opens. A font that is not installed any more leaves
+/// Open Sans, and the choice stays saved.
+pub fn apply_saved_font(working_dir: &Path) {
+    let Some(family) = read_saved_font(working_dir) else {
+        return;
+    };
+    let fonts = tg_app_settings::settings::system_fonts::SystemFonts::load();
+    let font = fonts.interface_font(&family);
+    if font.is_none() {
+        tracing::warn!(family, "the chosen font is not installed");
+    }
+    tg_ui::fonts::set_interface_font(font);
+}
+
 /// The scale saved in `<working_dir>/tdata/settingss`, or `None` when there is no readable
 /// settings file. Reads only: a missing file is not created.
 #[must_use]
@@ -165,6 +195,23 @@ mod tests {
         );
         write_saved_scale(dir.path(), 150);
         assert_eq!(read_saved_scale(dir.path()), Some(150));
+    }
+
+    #[test]
+    fn the_chosen_font_is_read_from_the_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read_saved_font(dir.path()), None);
+        write_saved_scale(dir.path(), 100);
+        assert_eq!(read_saved_font(dir.path()), None, "nothing is chosen");
+        let mut storage =
+            tg_storage::LocalStorage::open_or_init(dir.path().join("tdata")).expect("open");
+        let settings = tg_core::CoreSettings {
+            custom_font_family: "Liberation Serif".to_owned(),
+            ..Default::default()
+        };
+        settings.save_to_local_storage(&mut storage).expect("save");
+        let saved = read_saved_font(dir.path());
+        assert_eq!(saved.as_deref(), Some("Liberation Serif"));
     }
 
     #[test]

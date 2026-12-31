@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{Color32, ColorImage, Context, Painter, Rect, TextureHandle, TextureOptions, Vec2};
-use tg_lottie::{Composition, Size as LottieSize, render_composition, unpack_gzip};
+use tg_lottie::{Composition, FrameBuffer, Size as LottieSize, render_composition, unpack_gzip};
 use tg_video::{ClipMode, ClipReader, FrameData, Size as VideoSize, ThumbnailOptions};
 
 /// Default square rasterization size in physical pixels for inline custom emoji.
@@ -238,6 +238,25 @@ struct FrameSlot {
     tinted: bool,
 }
 
+/// One frame at `px`. Its colors are multiplied by the alpha already.
+fn lottie_frame(composition: &Composition, slot: FrameSlot, px: u32) -> FrameBuffer {
+    let frame = composition.in_point + slot.index as f64;
+    render_composition(composition, frame, LottieSize::new(px, px))
+}
+
+/// Takes the alpha out of the colors.
+fn straight(mut rgba: Vec<u8>) -> Vec<u8> {
+    for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(*a);
+        if (1..255).contains(&alpha) {
+            for color in [r, g, b] {
+                *color = ((u32::from(*color) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    rgba
+}
+
 impl LoadedEmoji {
     /// The frame `paint_ctx` shows; `None` for a video without frames.
     fn slot(&self, paint_ctx: CustomEmojiPaintContext) -> Option<FrameSlot> {
@@ -313,9 +332,8 @@ impl LoadedEmoji {
     fn decode(&self, slot: FrameSlot, px: u32) -> Option<DecodedEmojiFrame> {
         let (width, height, rgba) = match self {
             Self::Lottie { composition, .. } => {
-                let comp_frame = composition.in_point + slot.index as f64;
-                let fb = render_composition(composition, comp_frame, LottieSize::new(px, px));
-                (fb.width, fb.height, fb.data)
+                let frame = lottie_frame(composition, slot, px);
+                (frame.width, frame.height, straight(frame.data))
             }
             Self::Webm { frames, .. } => {
                 let frame = frames.get(slot.index)?;
@@ -343,9 +361,11 @@ impl LoadedEmoji {
     /// The texture image of `slot` at `px`, built straight from the stored pixels.
     fn color_image(&self, slot: FrameSlot, px: u32) -> ColorImage {
         match self {
-            Self::Lottie { .. } => self
-                .decode(slot, px)
-                .map_or_else(|| rgba_image(0, 0, &[]), |frame| frame.to_color_image()),
+            Self::Lottie { composition, .. } => {
+                let frame = lottie_frame(composition, slot, px);
+                let size = [frame.width as usize, frame.height as usize];
+                ColorImage::from_rgba_premultiplied(size, &frame.data)
+            }
             Self::Webm { frames, .. } => frames.get(slot.index).map_or_else(
                 || rgba_image(0, 0, &[]),
                 |frame| rgba_image(frame.width, frame.height, &frame.rgba),
@@ -922,6 +942,31 @@ mod tests {
             )
             .expect("paused last frame");
         assert_eq!(paused_last.frame_index, 9);
+    }
+
+    /// The renderer multiplies the colors by the alpha; doing it once more makes dark edges.
+    #[test]
+    fn the_edges_of_a_lottie_emoji_keep_their_color() {
+        let json = sample_animated_lottie_json();
+        let loaded = LoadedEmoji::load_lottie(&json, false).expect("emoji");
+        let look = CustomEmojiPaintContext::playing(0.0, Color32::WHITE);
+        let slot = loaded.slot(look).expect("frame");
+        let image = loaded.color_image(slot, 24);
+        let edges = image.pixels.iter().filter(|p| (40..216).contains(&p.a()));
+        let edges: Vec<_> = edges.collect();
+        assert!(!edges.is_empty());
+        let mut whole = image.pixels.iter().filter(|p| p.a() == 255);
+        let whole = f32::from(whole.next().expect("the middle").r());
+        for pixel in edges {
+            let want = whole * f32::from(pixel.a()) / 255.0;
+            assert!((f32::from(pixel.r()) - want).abs() <= 2.0, "{pixel:?}");
+        }
+        let frame = loaded.decode(slot, 24).expect("frame").to_color_image();
+        let same = |(a, b): (&Color32, &Color32)| {
+            let parts = a.to_array().into_iter().zip(b.to_array());
+            parts.into_iter().all(|(a, b)| a.abs_diff(b) <= 2)
+        };
+        assert!(image.pixels.iter().zip(&frame.pixels).all(same));
     }
 
     #[test]

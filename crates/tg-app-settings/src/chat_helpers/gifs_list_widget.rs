@@ -8,23 +8,26 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Pos2, Rect, ScrollArea, Sense,
+    Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Pos2, Rect, ScrollArea, Sense,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_chat::DocumentId;
 use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
+use tg_ui::style::{PopupMenuStyle, ToggleStyle};
 use tg_ui::tg_style::st;
+use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
-use crate::chat_helpers::backend::{ChatHelpersBackend, GifCategory, GifItem};
+use crate::chat_helpers::backend::{ChatHelpersBackend, GifCategory, GifItem, StickerMedia};
+use crate::chat_helpers::custom_emoji_sets::FooterScroll;
 use crate::chat_helpers::emoji_list_widget::{
-    EMOJI_FOOTER_HEIGHT, EMOJI_MOOD_GROUPS, MoodIconCache, footer_slot_rect,
-    list_rect_below_search, paint_footer_background, paint_footer_icon, paint_footer_selection,
-    render_tabbed_search,
+    EMOJI_FOOTER_HEIGHT, MoodGroup, MoodIconCache, footer_slot_rect, list_rect_below_search,
+    paint_footer_background, paint_footer_icon, paint_footer_selection, render_tabbed_search,
 };
 use crate::chat_helpers::paint_helper_icon;
-use crate::chat_helpers::stickers_list_widget::paint_clock_icon;
-use crate::chat_helpers::strings;
+use crate::chat_helpers::stickers_list_widget::{
+    StickerMediaCache, fit_rect_keep_aspect, paint_clock_icon,
+};
 use tg_app_core::stand_in::theme::Palette;
 
 /// List padding of the GIFs mosaic (`gifsPadding`).
@@ -138,7 +141,13 @@ pub struct GifsListWidget {
     active_group: Option<usize>,
     mood_icons: MoodIconCache,
     focused_index: Option<usize>,
+    /// The menu of a GIF, and of which.
+    menu: PopupMenuState,
+    menu_of: Option<DocumentId>,
     textures: HashMap<DocumentId, GifTextureSlot>,
+    /// The stickers of the categories.
+    category_icons: StickerMediaCache,
+    footer_scroll: FooterScroll,
     /// What was read last, see [`Self::refresh`].
     read: Option<Arc<GifsRead>>,
     #[cfg(test)]
@@ -189,7 +198,11 @@ impl GifsListWidget {
             active_group: None,
             mood_icons: MoodIconCache::default(),
             focused_index: None,
+            menu: PopupMenuState::new(),
+            menu_of: None,
             textures: HashMap::new(),
+            category_icons: StickerMediaCache::new(),
+            footer_scroll: FooterScroll::default(),
             read: None,
             #[cfg(test)]
             reads: 0,
@@ -252,9 +265,16 @@ impl GifsListWidget {
         self.focused_index = None;
     }
 
-    /// Selects (or clears) an emoji group of the search row ([`EMOJI_MOOD_GROUPS`]).
+    /// Shows `groups` right of the search field, the ones of the emoji tab.
+    pub fn set_mood_groups(&mut self, groups: &[MoodGroup]) {
+        if self.mood_icons.groups() != groups && self.mood_icons.set_groups(groups.to_vec()) {
+            self.active_group = None;
+        }
+    }
+
+    /// Selects (or clears) an emoji group of the search row ([`Self::set_mood_groups`]).
     pub fn set_active_group(&mut self, group: Option<usize>) {
-        self.active_group = group.filter(|&g| g < EMOJI_MOOD_GROUPS.len());
+        self.active_group = group.filter(|&g| g < self.mood_icons.groups().len());
         self.search_query.clear();
         self.category_query.clear();
         self.active_category_id = if self.active_group.is_some() {
@@ -276,7 +296,10 @@ impl GifsListWidget {
         if !typed.is_empty() {
             return typed.to_owned();
         }
-        if let Some(group) = self.active_group.and_then(|g| EMOJI_MOOD_GROUPS.get(g)) {
+        if let Some(group) = self
+            .active_group
+            .and_then(|g| self.mood_icons.groups().get(g))
+        {
             return group.icon.to_owned();
         }
         self.category_query.trim().to_owned()
@@ -380,6 +403,7 @@ impl GifsListWidget {
 
         let time_secs = ui.input(|i| i.time);
         let mut any_visible = false;
+        let mut menu_opens = None;
 
         let dark = ui.ctx().global_style().visuals.dark_mode;
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
@@ -433,11 +457,12 @@ impl GifsListWidget {
                                     tr::lng_inline_bot_no_results()
                                 };
                                 let font = FontId::proportional(13.0);
+                                // The list starts under the tabs there, the search row is in it.
                                 let area = Rect::from_min_size(
-                                    scroll_rect.min,
+                                    body_rect.min,
                                     Vec2::new(
-                                        scroll_rect.width(),
-                                        scroll_rect.height() * 2.0 / 3.0 + 13.0,
+                                        body_rect.width(),
+                                        body_rect.height() * 2.0 / 3.0 + 18.0,
                                     ),
                                 );
                                 ui.painter().text(
@@ -491,16 +516,8 @@ impl GifsListWidget {
                                     );
                                 }
 
-                                // Focus ring or hover tint
-                                let is_focused = self.focused_index == Some(tile.index);
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        screen_rect,
-                                        CornerRadius::same(3),
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, 48),
-                                    );
-                                }
-                                if is_focused {
+                                // Our own: the arrows choose a GIF, so it is seen which one.
+                                if self.focused_index == Some(tile.index) {
                                     ui.painter().rect_stroke(
                                         screen_rect.shrink(1.0),
                                         CornerRadius::same(4),
@@ -508,113 +525,26 @@ impl GifsListWidget {
                                         StrokeKind::Inside,
                                     );
                                 }
-
-                                // Compact GIF badge / hover title bar
-                                let label_rect = Rect::from_min_max(
-                                    Pos2::new(
-                                        screen_rect.left() + 4.0,
-                                        screen_rect.bottom() - 18.0,
-                                    ),
-                                    Pos2::new(
-                                        screen_rect.right() - 4.0,
-                                        screen_rect.bottom() - 3.0,
-                                    ),
-                                );
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        label_rect,
-                                        CornerRadius::same(4),
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, 145),
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(label_rect.left() + 5.0, label_rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        &item.title,
-                                        FontId::proportional(10.5),
-                                        Color32::WHITE,
-                                    );
-                                } else {
-                                    let badge = Rect::from_min_size(
-                                        Pos2::new(
-                                            screen_rect.left() + 4.0,
-                                            screen_rect.top() + 4.0,
-                                        ),
-                                        Vec2::new(26.0, 14.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        badge,
-                                        CornerRadius::same(4),
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                                    );
-                                    ui.painter().text(
-                                        badge.center(),
-                                        Align2::CENTER_CENTER,
-                                        strings::GIF_BADGE,
-                                        FontId::proportional(9.5),
-                                        Color32::WHITE,
-                                    );
+                                // `Gif::paint`: only a saved one has a button, while the
+                                // pointer is over it.
+                                let mut is_deleted = false;
+                                if query.is_empty()
+                                    && item.saved
+                                    && ui.rect_contains_pointer(screen_rect)
+                                {
+                                    is_deleted = show_delete_button(ui, screen_rect, item.id, dark);
+                                }
+                                if is_deleted {
+                                    backend.toggle_saved_gif(item.id);
+                                }
+                                if resp.secondary_clicked()
+                                    && let Some(at) = resp.interact_pointer_pos()
+                                {
+                                    menu_opens = Some((item.id, at));
                                 }
 
-                                // Hover Save / Remove button in top-right corner (`st::sticker_pan_delete_icon_fg` / `st::craft_add_icon`).
-                                let mut save_clicked = false;
-                                if resp.hovered() {
-                                    let btn_r = Rect::from_min_size(
-                                        Pos2::new(
-                                            screen_rect.right() - 22.0,
-                                            screen_rect.top() + 4.0,
-                                        ),
-                                        Vec2::splat(18.0),
-                                    );
-                                    let btn_resp = ui.interact(
-                                        btn_r,
-                                        ui.make_persistent_id((
-                                            "tg_gif_save_btn",
-                                            tile.index,
-                                            item.id.0,
-                                        )),
-                                        Sense::click(),
-                                    );
-                                    let bg_alpha = if btn_resp.hovered() { 180 } else { 125 };
-                                    ui.painter().circle_filled(
-                                        btn_r.center(),
-                                        9.0,
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, bg_alpha),
-                                    );
-                                    let action_icon = if item.saved {
-                                        st::sticker_pan_delete_icon_fg
-                                    } else {
-                                        st::craft_add_icon
-                                    };
-                                    if !paint_helper_icon(
-                                        ui.painter(),
-                                        btn_r.shrink(3.0),
-                                        action_icon,
-                                        dark,
-                                        Some(Color32::WHITE),
-                                    ) {
-                                        ui.painter().text(
-                                            btn_r.center(),
-                                            Align2::CENTER_CENTER,
-                                            if item.saved { "×" } else { "+" },
-                                            FontId::proportional(12.5),
-                                            Color32::WHITE,
-                                        );
-                                    }
-                                    if btn_resp
-                                        .on_hover_text(if item.saved {
-                                            tr::lng_context_delete_gif()
-                                        } else {
-                                            tr::lng_context_save_gif()
-                                        })
-                                        .clicked()
-                                    {
-                                        backend.toggle_saved_gif(item.id);
-                                        save_clicked = true;
-                                    }
-                                }
-
-                                if !save_clicked && resp.clicked() {
-                                    self.focused_index = Some(tile.index);
+                                if !is_deleted && resp.clicked() {
+                                    self.focused_index = None;
                                     event = Some(GifsListEvent::Chosen {
                                         gif_id: item.id,
                                         title: item.title.clone(),
@@ -626,6 +556,11 @@ impl GifsListWidget {
             });
         });
 
+        if let Some((gif, at)) = menu_opens {
+            self.open_menu(ui, gif, at, palette);
+        }
+        self.show_menu(ui, backend, palette);
+
         // 3. Bottom category footer.
         let read = self.refresh(ui, backend);
         self.paint_footer(ui, footer_rect, &read.categories, emoji_cache, palette);
@@ -636,6 +571,33 @@ impl GifsListWidget {
         }
 
         event
+    }
+
+    fn open_menu(&mut self, ui: &Ui, gif: DocumentId, at: Pos2, palette: &Palette) {
+        let style = PopupMenuStyle::from_tg(&st::popup_menu_with_icons, palette);
+        self.menu.open_at(ui.ctx(), at, &style);
+        self.menu_of = Some(gif);
+    }
+
+    /// `AddGifAction` in the menu of a GIF.
+    fn show_menu(&mut self, ui: &Ui, backend: &mut dyn ChatHelpersBackend, palette: &Palette) {
+        let Some(gif) = self.menu_of.filter(|_| self.menu.is_open()) else {
+            return;
+        };
+        let icons = &st::default_compose_icons;
+        let row = if backend.saved_gifs().iter().any(|saved| saved.id == gif) {
+            MenuItem::action("gif", tr::lng_context_delete_gif())
+                .with_style_icon(icons.menu_gif_remove)
+        } else {
+            MenuItem::action("gif", tr::lng_context_save_gif()).with_style_icon(icons.menu_gif_add)
+        };
+        let style = PopupMenuStyle::from_tg(&st::popup_menu_with_icons, palette);
+        let toggle = ToggleStyle::default_toggle(palette);
+        let id = Id::unique("tg_gif_menu");
+        let chosen = self.menu.show(ui.ctx(), id, &[row], &style, &toggle);
+        if chosen.is_some() {
+            backend.toggle_saved_gif(gif);
+        }
     }
 
     fn frame_texture(
@@ -677,19 +639,32 @@ impl GifsListWidget {
         emoji_cache: &mut EmojiTextureCache,
         palette: &Palette,
     ) {
-        // `StickersListFooter` in GIFs mode: left-aligned `iconWidth` slots, rounded selection.
+        // `StickersListFooter` without `stickersSettings`: left-aligned `iconWidth` slots, the
+        // chosen one on a rounded square.
         paint_footer_background(ui, footer_rect, palette);
         let compose = &st::default_compose_icons;
+        let view = footer_rect;
+        let wide = footer_slot_rect(footer_rect, categories.len()).left() - view.left();
+        let moved = self.footer_scroll.follow(ui, view, wide);
+        let footer_rect = footer_rect.translate(Vec2::new(-moved, 0.0));
+        let time = if tg_ui::anim::disabled() {
+            0.0
+        } else {
+            ui.input(|i| i.time)
+        };
+        let unclipped = ui.clip_rect();
+        ui.set_clip_rect(unclipped.intersect(view));
         for (idx, cat) in categories.iter().enumerate() {
             let slot_rect = footer_slot_rect(footer_rect, idx);
-            if slot_rect.right() > footer_rect.right() {
-                break;
+            if !slot_rect.intersects(view) {
+                continue;
             }
             let resp = ui.interact(
-                slot_rect,
+                slot_rect.intersect(view),
                 ui.make_persistent_id(("tg_gif_footer_cat", idx, &cat.id)),
                 Sense::click(),
             );
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &cat.label));
             let active = self.active_group.is_none()
                 && self.search_query.is_empty()
                 && self.active_category_id == cat.id;
@@ -712,19 +687,175 @@ impl GifsListWidget {
                     );
                 }
             } else {
-                let icon_rect = Rect::from_center_size(slot_rect.center(), Vec2::splat(20.0));
-                emoji_cache.paint_emoji_str(
-                    ui.painter(),
-                    ui.ctx(),
-                    &cat.emoji,
-                    icon_rect,
-                    Color32::WHITE,
-                );
+                // `StickersListFooter::IconFrameSize`; the usual emoji until its sticker is here.
+                let icon_rect = Rect::from_center_size(slot_rect.center(), Vec2::splat(24.0));
+                let sticker = tg_ui::animated_emoji::animated_emoji(&cat.emoji);
+                let shown = sticker.and_then(|sticker| {
+                    let json = || StickerMedia::LottieJson(sticker.json.to_string());
+                    let id = DocumentId(sticker.id);
+                    self.category_icons
+                        .texture_with(ui.ctx(), id, time, |_| Some(json()))
+                });
+                if let Some((texture, size, _)) = shown {
+                    ui.painter().image(
+                        texture,
+                        fit_rect_keep_aspect(icon_rect, size),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if !tg_ui::anim::disabled() {
+                        let next = std::time::Duration::from_millis(33);
+                        ui.ctx().request_repaint_after(next);
+                    }
+                } else {
+                    emoji_cache.paint_emoji_str(
+                        ui.painter(),
+                        ui.ctx(),
+                        &cat.emoji,
+                        icon_rect.shrink(2.0),
+                        Color32::WHITE,
+                    );
+                }
             }
 
-            if resp.on_hover_text(&cat.label).clicked() {
+            if resp.clicked() {
                 self.select_category(&cat.id, &cat.query);
             }
         }
+        ui.set_clip_rect(unclipped);
+    }
+}
+
+/// The cross in the corner of a saved GIF (`_delete`); whether it was clicked.
+fn show_delete_button(ui: &Ui, tile: Rect, gif: DocumentId, dark: bool) -> bool {
+    let size = st::sticker_pan_delete_icon_bg.scaled_size();
+    let size = size.map_or(Vec2::ZERO, |size| {
+        Vec2::new(size.width as f32, size.height as f32)
+    });
+    let place = Rect::from_min_size(tile.right_top() - Vec2::new(size.x, 0.0), size);
+    let id = ui.make_persistent_id(("tg_gif_delete_btn", gif.0));
+    let response = ui.interact(place, id, Sense::click());
+    response.widget_info(|| {
+        let label = tr::lng_context_delete_gif();
+        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+    });
+    let (back, cross) = if response.hovered() {
+        (
+            st::sticker_pan_delete_opacity_bg_over,
+            st::sticker_pan_delete_opacity_fg_over,
+        )
+    } else {
+        (
+            st::sticker_pan_delete_opacity_bg,
+            st::sticker_pan_delete_opacity_fg,
+        )
+    };
+    for (icon, opacity) in [
+        (st::sticker_pan_delete_icon_bg, back),
+        (st::sticker_pan_delete_icon_fg, cross),
+    ] {
+        let mut painter = ui.painter().clone();
+        painter.set_opacity(opacity as f32);
+        paint_helper_icon(&painter, place, icon, dark, None);
+    }
+    response.clicked()
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use egui_kittest::{Harness, kittest::Queryable as _};
+
+    use super::*;
+    use crate::chat_helpers::mock::MockChatHelpersBackend;
+
+    /// A category searches by its emoji and leaves the search field empty.
+    #[test]
+    fn a_category_of_the_footer_finds_gifs_by_its_emoji() {
+        let mut emoji = EmojiTextureCache::new();
+        let mut backend = MockChatHelpersBackend::new();
+        let state = GifsListWidget::new();
+        let size = Vec2::new(345.0, 400.0);
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            |ui, list: &mut GifsListWidget| {
+                let palette = Palette::for_mode(tg_app_core::stand_in::theme::ThemeMode::Day);
+                list.show(ui, &mut backend, &mut emoji, &palette);
+            },
+            state,
+        );
+        harness.step();
+        assert_eq!(harness.state().active_category_id(), "recent");
+        harness.get_by_label("\u{1f973}").click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().active_category_id(), "\u{1f973}");
+        assert_eq!(harness.state().effective_query(), "\u{1f973}");
+        assert_eq!(harness.state().search_query(), "");
+    }
+
+    /// `Gif::paint` and `AddGifAction`: a cross for a saved one, and the menu for all.
+    #[test]
+    fn a_gif_is_saved_and_deleted_as_in_the_original() {
+        struct State {
+            list: GifsListWidget,
+            backend: MockChatHelpersBackend,
+            emoji: EmojiTextureCache,
+            chosen: usize,
+        }
+        let state = State {
+            list: GifsListWidget::new(),
+            backend: MockChatHelpersBackend::new(),
+            emoji: EmojiTextureCache::new(),
+            chosen: 0,
+        };
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(345.0, 400.0))
+            .with_context_setup(tg_ui::over::install)
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    let palette = Palette::for_mode(tg_app_core::stand_in::theme::ThemeMode::Day);
+                    let State {
+                        list,
+                        backend,
+                        emoji,
+                        chosen,
+                    } = state;
+                    let event = list.show(ui, backend, emoji, &palette);
+                    *chosen += usize::from(event.is_some());
+                },
+                state,
+            );
+        h.run_steps(3);
+        let saved = |h: &Harness<'_, State>| h.state().backend.saved_gifs().len();
+        let before = saved(&h);
+        assert!(before > 1);
+        let delete = tr::lng_context_delete_gif();
+        assert!(h.query_by_label(&delete).is_none(), "no button at rest");
+        let on_first = Pos2::new(40.0, 80.0);
+        h.hover_at(on_first);
+        h.run_steps(2);
+        h.get_by_label(&delete).click();
+        h.run_steps(3);
+        assert_eq!(saved(&h), before - 1);
+        assert_eq!(h.state().chosen, 0, "it was not sent");
+
+        h.hover_at(on_first);
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: on_first,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(1);
+        }
+        h.run_steps(30);
+        assert!(h.state().list.menu.is_open());
+        let rows = h.query_all_by_label(&delete);
+        let row = rows.max_by(|a, b| a.rect().width().total_cmp(&b.rect().width()));
+        row.expect("the row").click();
+        h.run_steps(5);
+        assert_eq!(saved(&h), before - 2);
+        assert_eq!(h.state().chosen, 0);
     }
 }

@@ -26,6 +26,7 @@ tg-emoji = { path = "../tg-emoji" }
 tg-history = { path = "../tg-history" }
 tg-iv = { path = "../tg-iv" }
 tg-lang = { path = "../tg-lang" }
+tg-lottie = { path = "../tg-lottie" }
 tg-media = { path = "../tg-media" }
 tg-passport = { path = "../tg-passport" }
 tg-payments = { path = "../tg-payments" }

@@ -5,15 +5,15 @@
 
 use std::time::Instant;
 
-use egui::{
-    Align, Color32, CornerRadius, Key, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Key, Pos2, Rect, Ui, Vec2};
 use tg_lang::tr;
 
 use crate::intro::style::{
-    INTRO_NEXT_BUTTON_WIDTH, ShakeAnimation, primary_intro_button, underline_input,
+    LabelSide, ShakeAnimation, StepField, StepPlace, next_button, step_label,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_ui::style::px;
+use tg_ui::tg_style::st;
 
 /// Actions emitted by [`EmailStepState::show`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,114 +67,84 @@ impl EmailStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         error_text: &str,
         now: Instant,
         palette: &Palette,
     ) -> Option<EmailStepAction> {
         let mut action = None;
-        let width = card_width.min(INTRO_NEXT_BUTTON_WIDTH);
         let shake_dx = self.shake.offset(now);
         if self.shake.is_animating(now) {
             ui.ctx().request_repaint();
         }
 
-        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            ui.label(
-                RichText::new(tr::lng_intro_email_setup_title())
-                    .size(18.0)
-                    .strong()
-                    .color(palette.window_bold_fg),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(tr::lng_settings_cloud_login_email_about())
-                    .size(13.5)
-                    .color(palette.window_sub_text_fg),
-            );
-            ui.add_space(16.0);
+        // One column from the top of the step (`EmailWidget`).
+        let width = px(st::intro_next_button.width);
+        let title = step_label(
+            ui,
+            place.field(tg_ui::tg_style::types::Pixels::new(0)),
+            LabelSide::Left,
+            width,
+            &tr::lng_intro_email_setup_title(),
+            &st::intro_title,
+            palette,
+        );
+        let below = title.left_bottom() + Vec2::new(0.0, px(st::line_width) * 2.0);
+        let about = step_label(
+            ui,
+            below,
+            LabelSide::Left,
+            width,
+            &tr::lng_settings_cloud_login_email_about(),
+            &st::intro_description,
+            palette,
+        );
+        let size = (px(st::settings_cloud_password_icon_size) / 3.0).floor() * 2.0;
+        let center_x = title.left() + width / 2.0;
+        let icon = Rect::from_center_size(
+            Pos2::new(center_x, about.bottom() + size / 2.0),
+            Vec2::splat(size),
+        );
+        let letter = crate::settings::animation::EMAIL;
+        crate::settings::animation::show(ui, icon, "intro_email", letter);
 
-            // Stylized envelope emblem (replaces cloud_password/email lottie in intro_email.cpp:59)
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 56.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
-                    let painter = ui.painter();
-                    let circle_bg = Color32::from_rgba_unmultiplied(
-                        palette.window_bg_active.r(),
-                        palette.window_bg_active.g(),
-                        palette.window_bg_active.b(),
-                        32,
-                    );
-                    painter.circle_filled(rect.center(), 26.0, circle_bg);
-                    let env = Rect::from_center_size(rect.center(), Vec2::new(26.0, 18.0));
-                    painter.rect_stroke(
-                        env,
-                        CornerRadius::same(3),
-                        Stroke::new(1.8, palette.window_bg_active),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.line_segment(
-                        [
-                            Pos2::new(env.left() + 2.0, env.top() + 2.0),
-                            Pos2::new(env.center().x, env.center().y + 1.0),
-                        ],
-                        Stroke::new(1.6, palette.window_bg_active),
-                    );
-                    painter.line_segment(
-                        [
-                            Pos2::new(env.right() - 2.0, env.top() + 2.0),
-                            Pos2::new(env.center().x, env.center().y + 1.0),
-                        ],
-                        Stroke::new(1.6, palette.window_bg_active),
-                    );
-                },
-            );
+        let field_style = &st::setting_local_passcode_input_field;
+        let field_left = (center_x - px(field_style.width) / 2.0).round();
+        let resp = StepField {
+            id: "intro_email_setup_field",
+            value: &mut self.email_input,
+            placeholder: &tr::lng_settings_cloud_login_email_placeholder(),
+            style: field_style,
+            is_password: false,
+            has_error: !error_text.is_empty(),
+        }
+        .show(ui, Pos2::new(field_left, icon.bottom()), shake_dx, palette);
+        if self.request_focus {
+            resp.request_focus();
+            self.request_focus = false;
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-            ui.add_space(12.0);
-            let resp = underline_input(
-                ui,
-                "intro_email_setup_field",
-                &mut self.email_input,
-                &tr::lng_settings_cloud_login_email_placeholder(),
-                width,
-                false,
-                !error_text.is_empty(),
-                shake_dx,
-                palette,
-            );
-            if self.request_focus {
-                resp.request_focus();
-                self.request_focus = false;
+        let error_top =
+            icon.bottom() + px(field_style.height_min) + px(st::default_vertical_list_skip);
+        step_label(
+            ui,
+            Pos2::new(center_x, error_top),
+            LabelSide::Center,
+            width,
+            error_text,
+            &st::setting_local_passcode_error,
+            palette,
+        );
+
+        if next_button(ui, place, &tr::lng_intro_next(), palette).clicked() || enter {
+            let trimmed = self.email_input.trim().to_owned();
+            if trimmed.is_empty() {
+                self.trigger_error(now);
+            } else {
+                action = Some(EmailStepAction::Submit(trimmed));
             }
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 20.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    if !error_text.is_empty() {
-                        ui.label(
-                            RichText::new(error_text)
-                                .size(12.5)
-                                .color(palette.attention_fg),
-                        );
-                    }
-                },
-            );
-            ui.add_space(10.0);
-
-            if primary_intro_button(ui, width, &tr::lng_intro_next(), palette).clicked() || enter {
-                let trimmed = self.email_input.trim().to_owned();
-                if trimmed.is_empty() {
-                    self.trigger_error(now);
-                } else {
-                    action = Some(EmailStepAction::Submit(trimmed));
-                }
-            }
-        });
+        }
 
         action
     }

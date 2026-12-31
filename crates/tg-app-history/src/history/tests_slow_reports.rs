@@ -163,6 +163,7 @@ fn the_statistics_of_a_poll_are_asked_for_once_and_a_failure_is_shown() {
             total_voters: 0,
             explanation: None,
             sending: Vec::new(),
+            ..Default::default()
         },
         Default::default(),
     );

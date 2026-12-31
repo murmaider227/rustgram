@@ -5,23 +5,24 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{
-    Align, Color32, CornerRadius, Event, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
-};
+use egui::{CornerRadius, Event, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use tg_api::login::{CallStatus, CodeInputState};
 use tg_lang::tr;
 use tg_tl::enums::auth::SentCodeType;
 
 use crate::intro::style::{
-    ACTIVE_LINE_FG, ACTIVE_LINE_FG_ERROR, CODE_DIGIT_BORDER_DAY, INTRO_CODE_DIGIT_HEIGHT,
-    INTRO_CODE_DIGIT_SKIP, INTRO_CODE_DIGIT_WIDTH, INTRO_NEXT_BUTTON_WIDTH, ShakeAnimation,
-    link_button, primary_intro_button, rich_markdown_label,
+    LabelSide, ShakeAnimation, StepPlace, rich_step_text, show_step_head, step_button, step_error,
+    step_label, step_link,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_ui::style::{FontSpec, px};
+use tg_ui::tg_style::st;
+use tg_ui::theme::Colors as _;
 
 /// Maximum digit slots supported (`kMaxDigitsCount` in `intro_code_input.cpp`).
 const MAX_DIGITS_COUNT: usize = 32;
+/// The width of a digit is this part of its height (`kWidthRatio`).
+const DIGIT_WIDTH_RATIO: f32 = 0.8;
 
 /// Visual classification of how the verification code was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +107,7 @@ impl CodeDeliveryKind {
     #[must_use]
     pub fn description_text(&self, formatted_phone: &str) -> String {
         match self {
-            Self::App => tr::lng_code_from_telegram(),
+            Self::App => rich_step_text(&tr::lng_code_from_telegram()),
             Self::Sms => tr::lng_code_desc(),
             Self::Call => tr::lng_code_called(),
             Self::FlashCall { pattern } => {
@@ -415,7 +416,7 @@ impl CodeStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         formatted_phone: &str,
         delivery: &CodeDeliveryKind,
         code_length: i32,
@@ -447,7 +448,6 @@ impl CodeStepState {
 
         let effective_delivery = self.delivery_override.as_ref().unwrap_or(delivery);
         let is_fragment = matches!(effective_delivery, CodeDeliveryKind::Fragment { .. });
-        let width = card_width.min(INTRO_NEXT_BUTTON_WIDTH);
         let shake_dx = self.input.shake.offset(now);
         if self.input.shake.is_animating(now) {
             ui.ctx().request_repaint();
@@ -504,169 +504,99 @@ impl CodeStepState {
             action = Some(CodeStepAction::SubmitCode(code));
         }
 
-        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            // Title: formatted phone number or `lng_intro_fragment_title`
-            let title = if is_fragment {
-                tr::lng_intro_fragment_title()
-            } else {
-                formatted_phone.to_owned()
-            };
-            ui.label(
-                RichText::new(title)
-                    .size(18.0)
-                    .strong()
-                    .color(palette.window_bold_fg),
+        let title = if is_fragment {
+            tr::lng_intro_fragment_title()
+        } else {
+            formatted_phone.to_owned()
+        };
+        let description = effective_delivery.description_text(formatted_phone);
+        show_step_head(ui, place, &title, &description, palette);
+
+        // The digits (`CodeInput::setDigitsCountMax`, `CodeWidget::updateControlsGeometry`).
+        let height = px(st::intro_code_digit_height);
+        let width = height * DIGIT_WIDTH_RATIO;
+        let skip = px(st::intro_code_digit_skip);
+        let row = place.field(st::intro_step_field_top)
+            + Vec2::new(
+                skip - px(st::shake_shift) - px(st::line_width) + shake_dx,
+                px(st::intro_phone_top) * 3.0,
             );
-            ui.add_space(8.0);
-
-            // Description text (supports `**via Telegram**` bold span)
-            let desc = effective_delivery.description_text(formatted_phone);
-            rich_markdown_label(
-                ui,
-                &desc,
-                13.5,
-                palette.window_sub_text_fg,
-                palette.window_bold_fg,
-                false,
-            );
-            ui.add_space(24.0);
-
-            // Segmented digit boxes (`CodeDigit` in `intro_code_input.cpp`)
-            let count = self.input.len();
-            let skip = if count > 5 {
-                6.0
-            } else {
-                INTRO_CODE_DIGIT_SKIP
-            };
-            let box_w = ((width - skip * (count.saturating_sub(1)) as f32) / count as f32)
-                .clamp(28.0, INTRO_CODE_DIGIT_WIDTH);
-            let box_h = INTRO_CODE_DIGIT_HEIGHT;
-            let total_w = box_w * count as f32 + skip * (count.saturating_sub(1)) as f32;
-            let row_origin = ui.cursor().min;
-            let start_x = row_origin.x + ((width - total_w) * 0.5).max(0.0) + shake_dx;
-            ui.allocate_space(Vec2::new(width, box_h));
-
-            let neutral_border = if palette.window_bg.r() > 128 {
-                CODE_DIGIT_BORDER_DAY
-            } else {
-                palette.divider
-            };
-
-            for i in 0..count {
-                let bx = start_x + (box_w + skip) * i as f32;
-                let rect =
-                    Rect::from_min_size(Pos2::new(bx, row_origin.y), Vec2::new(box_w, box_h));
-                let resp = ui.interact(
-                    rect,
-                    ui.scope_id().with(("intro_code_digit", i)),
-                    Sense::click(),
-                );
-                if resp.clicked() {
-                    self.input.focused_index = i;
-                }
-                let is_focused = i == self.input.focused_index;
-                let border_color = if self.input.error_border {
-                    ACTIVE_LINE_FG_ERROR
-                } else if is_focused {
-                    ACTIVE_LINE_FG
-                } else {
-                    neutral_border
-                };
-                let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(8), palette.window_bg_over);
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(8),
-                    Stroke::new(2.0, border_color),
-                    StrokeKind::Inside,
-                );
-                if let Some(d) = self.input.digits()[i] {
-                    painter.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        d.to_string(),
-                        FontId::proportional(21.0),
-                        palette.window_fg,
-                    );
-                } else if is_focused {
-                    // Subtle cursor bar in active empty box
-                    let bar_top = Pos2::new(rect.center().x, rect.center().y - 10.0);
-                    let bar_bot = Pos2::new(rect.center().x, rect.center().y + 10.0);
-                    painter.line_segment(
-                        [bar_top, bar_bot],
-                        Stroke::new(
-                            1.5,
-                            Color32::from_rgba_unmultiplied(
-                                ACTIVE_LINE_FG.r(),
-                                ACTIVE_LINE_FG.g(),
-                                ACTIVE_LINE_FG.b(),
-                                180,
-                            ),
-                        ),
-                    );
-                }
+        for i in 0..self.input.len() {
+            let corner = row + Vec2::new((width + skip) * i as f32, 0.0);
+            let rect = Rect::from_min_size(corner, Vec2::new(width, height));
+            let id = ui.scope_id().with(("intro_code_digit", i));
+            let response = ui.interact(rect, id, Sense::click());
+            if response.clicked() {
+                self.input.focused_index = i;
             }
-
-            ui.add_space(18.0);
-
-            // "Send code via SMS" link OR call countdown status label
-            if code_by_telegram {
-                if link_button(ui, &tr::lng_code_no_telegram(), palette).clicked() {
-                    action = Some(CodeStepAction::ResendViaSms);
-                }
-            } else if let Some(call_text) =
-                format_call_status_text(code_by_telegram, call_status, call_timeout_secs)
-            {
-                ui.label(
-                    RichText::new(call_text)
-                        .size(13.0)
-                        .color(palette.window_sub_text_fg),
-                );
+            let border = if self.input.error_border {
+                palette.color("activeLineFgError")
+            } else if i == self.input.focused_index {
+                palette.window_active_text_fg
             } else {
-                ui.add_space(18.0);
-            }
-
-            // Error slot (`errorTop() = introErrorBelowLinkTop`)
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 20.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    if !error_text.is_empty() {
-                        ui.label(
-                            RichText::new(error_text)
-                                .size(12.5)
-                                .color(palette.attention_fg),
-                        );
-                    } else if let Some(note) = &self.info_note {
-                        ui.label(
-                            RichText::new(note)
-                                .size(12.5)
-                                .color(palette.window_active_text_fg),
-                        );
-                    }
-                },
-            );
-            ui.add_space(10.0);
-
-            // Primary action button: "Open Fragment" for Fragment, otherwise "Next"
-            let btn_label = if is_fragment {
-                tr::lng_intro_fragment_button()
-            } else {
-                tr::lng_intro_next()
+                palette.color("windowBgRipple")
             };
-            if primary_intro_button(ui, width, &btn_label, palette).clicked() {
-                if let CodeDeliveryKind::Fragment { url } = effective_delivery {
-                    action = Some(CodeStepAction::OpenFragment(url.clone()));
-                } else if self.input.is_complete() {
-                    let code = self.input.collect_code();
-                    self.last_submitted_code = code.clone();
-                    action = Some(CodeStepAction::SubmitCode(code));
-                } else {
-                    self.input.shake.trigger(now);
-                }
+            let radius = CornerRadius::same(px(st::box_radius) as u8);
+            // The line is cut by the shape it goes around: its inner half is left.
+            let line = Stroke::new(px(st::intro_code_digit_border_width) / 2.0, border);
+            let painter = ui.painter();
+            painter.rect_filled(rect, radius, palette.window_bg_over);
+            painter.rect_stroke(rect, radius, line, StrokeKind::Inside);
+            if let Some(digit) = self.input.digits()[i] {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    digit.to_string(),
+                    FontSpec::from_tg(st::intro_code_digit_font).font_id(),
+                    palette.window_fg,
+                );
             }
-        });
+        }
+
+        // "Send code via SMS" or how long until the call.
+        let below = Pos2::new(
+            place.label(st::intro_step_field_top).x,
+            row.y + height + px(st::intro_link_top),
+        );
+        if code_by_telegram {
+            let label = tr::lng_code_no_telegram();
+            if step_link(ui, below, LabelSide::Left, &label, palette).clicked() {
+                action = Some(CodeStepAction::ResendViaSms);
+            }
+        } else if let Some(text) =
+            format_call_status_text(code_by_telegram, call_status, call_timeout_secs)
+        {
+            let width = px(st::intro_next_button.width);
+            let style = &st::intro_description;
+            step_label(ui, below, LabelSide::Left, width, &text, style, palette);
+        }
+
+        let error_place = place.label(st::intro_error_below_link_top);
+        let note = self.info_note.as_deref().unwrap_or_default();
+        let shown = if error_text.is_empty() {
+            note
+        } else {
+            error_text
+        };
+        step_error(ui, error_place, LabelSide::Left, shown, palette);
+
+        let (label, style) = if is_fragment {
+            (tr::lng_intro_fragment_button(), &st::intro_fragment_button)
+        } else {
+            (tr::lng_intro_next(), &st::intro_next_button)
+        };
+        let corner = place.field(st::intro_next_top);
+        if step_button(ui, corner, &label, style, false, palette).clicked() {
+            if let CodeDeliveryKind::Fragment { url } = effective_delivery {
+                action = Some(CodeStepAction::OpenFragment(url.clone()));
+            } else if self.input.is_complete() {
+                let code = self.input.collect_code();
+                self.last_submitted_code = code.clone();
+                action = Some(CodeStepAction::SubmitCode(code));
+            } else {
+                self.input.shake.trigger(now);
+            }
+        }
 
         action
     }

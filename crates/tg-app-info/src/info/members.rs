@@ -175,7 +175,10 @@ impl MembersSection {
             return action;
         }
 
-        for member in members {
+        // `ParticipantsOnlineSorter`: who is online comes first, bots last.
+        let mut sorted: Vec<&MemberEntry> = members.iter().collect();
+        sorted.sort_by_key(|member| (!member.is_online, member.is_bot));
+        for member in sorted {
             let custom_rank = rank_for(member.peer_id);
             if let Some(ev) = member_row(
                 ui,
@@ -187,6 +190,8 @@ impl MembersSection {
                 action = Some(ev);
             }
         }
+        // `Members::setupList`.
+        ui.add_space(st::members_margin_bottom.0 as f32);
 
         action
     }
@@ -294,7 +299,7 @@ fn member_row(
     );
     let p = ui.painter().with_clip_rect(clip);
     // `PeerListRow::paintNameIcon` / `Text::drawLeftElided`: the name ends in "…".
-    let name_fg = colors.color("windowBoldFg");
+    let name_fg = colors.color("contactsNameFg");
     let mut name_job = egui::text::LayoutJob::simple_singleline(
         member.name.clone(),
         font_id_from_style(st::semibold_font),
@@ -409,6 +414,11 @@ fn member_icon_btn<H: std::hash::Hash + std::fmt::Debug>(
     resp.clicked()
 }
 
+/// A point of a style as an offset.
+fn offset(point: tg_ui::tg_style::Point) -> Vec2 {
+    Vec2::new(point.x.0 as f32, point.y.0 as f32)
+}
+
 /// Renders the Groups in Common list (`Info::CommonGroups::Widget`).
 pub struct CommonGroupsSection;
 
@@ -431,34 +441,32 @@ impl CommonGroupsSection {
         }
 
         for group in groups {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+            let row = &st::info_common_groups_list_item;
+            let size = Vec2::new(width, row.height.0 as f32);
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, group.title.clone())
+            });
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
                     .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBgOver"));
             }
             let av_rect = Rect::from_min_size(
-                Pos2::new(rect.min.x + 18.0, rect.center().y - 19.0),
-                Vec2::splat(38.0),
+                rect.min + offset(row.photo_position),
+                Vec2::splat(row.photo_size.0 as f32),
             );
             EmptyUserpic::for_color_index(group.color_index, &group.title, colors)
                 .paint_circle_or_photo(ui.painter(), av_rect, group.peer_id.0);
 
-            let text_x = av_rect.max.x + 12.0;
-            ui.painter().text(
-                Pos2::new(text_x, rect.min.y + 9.0),
+            let at = rect.min + offset(row.name_position);
+            let clip = rect.with_max_x(rect.max.x - 16.0);
+            ui.painter().with_clip_rect(clip).text(
+                at,
                 Align2::LEFT_TOP,
                 &group.title,
-                font_id_from_style(st::semibold_font),
-                colors.color("windowBoldFg"),
-            );
-            let sub = tr::lng_chat_status_members(i64::from(group.members_count));
-            ui.painter().text(
-                Pos2::new(text_x, rect.min.y + 28.0),
-                Align2::LEFT_TOP,
-                sub,
-                FontId::new(12.0, family_regular()),
-                colors.color("windowSubTextFg"),
+                font_id_from_style(row.name_style.font),
+                colors.color("contactsNameFg"),
             );
             if resp.clicked() {
                 clicked = Some(group.peer_id);

@@ -160,7 +160,7 @@ fn rich_compose_mention_autocomplete_inserts_mention_name_entity() {
     ];
 
     let mut ac = MentionAutocompleteState::default();
-    ac.update(&rich, &candidates);
+    ac.update(&rich, || candidates.clone());
     assert!(ac.is_visible());
     assert_eq!(ac.matches.len(), 1);
     assert_eq!(ac.matches[0].display_name, "Morgan Kim");

@@ -31,7 +31,8 @@ use tg_api::contacts_extras::{
 };
 use tg_api::convert::{apply_tl_user, input_peer_for, input_user_for, text_with_entities_to_tl};
 use tg_data::{
-    Peer, PeerId as DataPeerId, PeerUpdateFlags, Session, TextWithEntities as DataText, UserFlags,
+    Peer, PeerBarSettings, PeerId as DataPeerId, PeerUpdateFlags, Session,
+    TextWithEntities as DataText, UserFlags,
 };
 use tg_text::TextWithEntities as UiText;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
@@ -49,7 +50,8 @@ use tg_app_core::core_types::dto::contacts_extras::{
     ContactProfilePhotoUpload, ContactStatusInfo, ExportedContactTokenInfo,
     ExportedNoPaidMessagesTokenInfo, NoPaidMessagesTokenImportResult, SponsoredPeerInfo,
 };
-use tg_app_core::info::backend::ProfilePhotoRef;
+use tg_app_core::history::sections_model::ContactAttachment;
+use tg_app_core::info::backend::{ContactEdit, ContactToEdit, ProfilePhotoRef};
 use tg_app_core::info::values::Birthday as UiBirthday;
 use tg_app_core::settings::backend::SettingsQueue;
 use tg_app_core::stand_in::types::PeerId;
@@ -397,6 +399,111 @@ pub(crate) fn contact_note(live: &LiveSession, peer_id: PeerId) -> Option<UiText
         let user = s.user(uid)?;
         (!user.note.text.is_empty()).then(|| data_text_to_ui_text(&user.note))
     })
+}
+
+/// What the box «Edit contact» starts with.
+pub(crate) fn contact_to_edit(live: &LiveSession, peer_id: PeerId) -> Option<ContactToEdit> {
+    let uid = to_data_peer(peer_id).to_user()?;
+    read_session(live, |s| {
+        let user = s.user(uid)?;
+        let bar = user.common.bar_settings;
+        Some(ContactToEdit {
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            phone: user.phone.clone(),
+            note: data_text_to_ui_text(&user.note),
+            is_contact: user.is_contact(),
+            asks_to_share_phone: bar.contains(PeerBarSettings::NEED_CONTACTS_EXCEPTION),
+            charges_for_messages: user.stars_per_message > 0,
+            has_personal_photo: user.flags.contains(UserFlags::PERSONAL_PHOTO),
+            has_birthday: user.birthday.is_some(),
+        })
+    })
+}
+
+/// Saves the name and the note of a person with `contacts.addContact` (`SendRequest` in
+/// `boxes/peers/edit_contact_box.cpp`).
+pub(crate) fn save_contact(
+    live: &mut LiveSession,
+    peer_id: PeerId,
+    edit: &ContactEdit,
+) -> Result<(), String> {
+    let id = resolve_input_user(live, peer_id)?;
+    let data_peer = to_data_peer(peer_id);
+    let uid = data_peer.to_user_or_zero();
+    let note = edit.note.as_ref().map(ui_text_to_data_text);
+    let (phone, tl_note) = read_session(live, |s| {
+        let phone = s.user(uid).map(|user| user.phone.clone());
+        let note = note.as_ref().map(|note| text_with_entities_to_tl(note, s));
+        (phone.unwrap_or_default(), note)
+    });
+    let request = tl_fns::contacts::AddContact {
+        add_phone_privacy_exception: edit.share_phone,
+        id,
+        first_name: edit.first_name.clone(),
+        last_name: edit.last_name.clone(),
+        phone,
+        note: tl_note,
+    };
+    let updates = invoke_rpc(live, request)?;
+    write_session(live, |s| {
+        let Some(user) = s.user_mut(uid) else {
+            return;
+        };
+        let (shown, username) = (
+            user.name_or_phone.clone(),
+            user.usernames.editable_username().to_owned(),
+        );
+        user.set_name(
+            edit.first_name.as_str(),
+            edit.last_name.as_str(),
+            shown,
+            username,
+        );
+        if let Some(note) = note {
+            user.note = note;
+        }
+        user.common.bar_settings.remove(
+            PeerBarSettings::ADD_CONTACT
+                | PeerBarSettings::BLOCK_CONTACT
+                | PeerBarSettings::REPORT_SPAM,
+        );
+        let changed =
+            PeerUpdateFlags::NAME | PeerUpdateFlags::CONTACT_NOTE | PeerUpdateFlags::FULL_INFO;
+        s.changes().peer_updated(data_peer, changed);
+    });
+    apply_updates_via_actor(live, updates);
+    if let Ok(mut cache) = live.cache.lock() {
+        cache.dismissed_contact_banners.insert(peer_id);
+    }
+    live.bridge_state().notify_ui();
+    Ok(())
+}
+
+/// Sends the contact of `person` to every chat of `targets` (`ApiWrap::shareContact`).
+pub(crate) fn share_contact(
+    live: &mut LiveSession,
+    person: PeerId,
+    targets: &[PeerId],
+    comment: &str,
+) -> Result<(), String> {
+    let contact = contact_to_edit(live, person)
+        .filter(|contact| !contact.phone.is_empty())
+        .ok_or_else(|| "The phone number of this person is hidden.".to_owned())?;
+    let contact = ContactAttachment {
+        user_id: Some(person),
+        first_name: contact.first_name,
+        last_name: contact.last_name,
+        phone_number: tg_lang::countries::format_phone(&contact.phone),
+    };
+    for &target in targets {
+        let options = crate::upload::SendMediaOptions {
+            caption: UiText::simple(comment.trim()),
+            ..Default::default()
+        };
+        live.send_contact(target, contact.clone(), options)?;
+    }
+    Ok(())
 }
 
 /// Updates or clears (when `note.text.is_empty()`) a private contact note via

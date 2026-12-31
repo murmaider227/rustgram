@@ -24,7 +24,7 @@ pub use tg_app_live::{
 
 pub use crate::live_host::host;
 pub use crate::live_host::host::{
-    LiveActiveWorkspace, LiveAppHost, LiveBootstrapPrefetch, LiveHostState,
+    LiveActiveWorkspace, LiveAppHost, LiveBootstrapPrefetch, LiveHostState, LiveProfile,
 };
 pub use crate::live_host::multi_account;
 pub use crate::live_host::multi_account::{

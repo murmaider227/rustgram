@@ -160,7 +160,7 @@ impl LiveSession {
 
     /// Asks for the numbers when they are not there, are old, or a message came.
     pub(crate) fn want_media_counts_live(&self, peer_id: PeerId) {
-        const FILTERS: [SharedMediaFilter; 7] = [
+        const FILTERS: [SharedMediaFilter; 8] = [
             SharedMediaFilter::PhotoVideo,
             SharedMediaFilter::Video,
             SharedMediaFilter::File,
@@ -168,6 +168,7 @@ impl LiveSession {
             SharedMediaFilter::Link,
             SharedMediaFilter::RoundVoiceFile,
             SharedMediaFilter::Gif,
+            SharedMediaFilter::Poll,
         ];
         let read = Read::Counts(peer_id);
         let peer = to_data_peer(peer_id);
@@ -202,6 +203,7 @@ impl LiveSession {
                         links: of(SharedMediaFilter::Link),
                         voice: of(SharedMediaFilter::RoundVoiceFile),
                         gifs: of(SharedMediaFilter::Gif),
+                        polls: of(SharedMediaFilter::Poll),
                         common_groups: 0,
                     };
                     live.profile_reads.lock().counts.insert(peer_id, counts);

@@ -21,7 +21,7 @@ use super::boxes::{self, BoxButton, Pressed, SettingsBox};
 use super::privacy::{days_box, format_ttl_days};
 use super::strings;
 use super::widgets::{
-    SETTINGS_LIST_SKIP, SettingsIconKind, paint_settings_icon, paint_tinted_icon, settings_divider,
+    SETTINGS_LIST_SKIP, SettingsIconKind, paint_settings_icon, paint_tinted_icon,
     settings_divider_text, settings_row, settings_row_pad_x, settings_section_divider,
     settings_toggle_row, subsection_title,
 };
@@ -89,23 +89,24 @@ pub fn render_sessions_section(
     }
 
     // 1. This device.
+    ui.add_space(st::settings_privacy_skip.scaled() as f32);
+    let title_top = ui.cursor().top();
     subsection_title(ui, &tr::lng_sessions_header(), colors);
-    if let Some(current) = &current {
-        match render_session_row(ui, current, may_rename, colors) {
-            Some(RowClick::Row) => state.selected_hash = Some(current.hash),
-            Some(RowClick::Link) => {
-                state.rename_open = true;
-                state.rename_draft = core.custom_device_model.clone();
-            }
-            None => {}
-        }
+    if may_rename && current.is_some() && rename_link(ui, title_top, colors) {
+        state.rename_open = true;
+        state.rename_draft = core.custom_device_model.clone();
+    }
+    ui.add_space(LIST_TOP);
+    if let Some(current) = &current
+        && render_session_row(ui, current, colors) == Some(RowClick::Row)
+    {
+        state.selected_hash = Some(current.hash);
     }
     if others.is_empty() {
-        settings_divider(ui, None, colors);
+        ui.add_space(st::session_current_skip.scaled() as f32);
     } else {
-        let end_all = tr::lng_sessions_terminate_all();
-        let icon = Some(SettingsIconKind::Blocked);
-        if settings_row(ui, &end_all, None, None, icon, true, false, colors).clicked() {
+        ui.add_space(st::session_current_skip.scaled() as f32);
+        if terminate_all_row(ui, &tr::lng_sessions_terminate_all(), colors) {
             state.confirm_terminate_all = true;
         }
         ui.add_space(SETTINGS_LIST_SKIP);
@@ -115,9 +116,11 @@ pub fn render_sessions_section(
     // 1b. Whoever knows the code and not the password: a sign that the password has to change.
     let (incomplete, others): (Vec<_>, Vec<_>) = others.into_iter().partition(|s| s.incomplete);
     if !incomplete.is_empty() {
+        ui.add_space(st::session_subtitle_skip.scaled() as f32);
         subsection_title(ui, &tr::lng_sessions_incomplete(), colors);
+        ui.add_space(LIST_TOP);
         for session in &incomplete {
-            match render_session_row(ui, session, false, colors) {
+            match render_session_row(ui, session, colors) {
                 Some(RowClick::Row) => state.selected_hash = Some(session.hash),
                 Some(RowClick::Link) => state.confirm_terminate = Some(session.hash),
                 None => {}
@@ -128,7 +131,11 @@ pub fn render_sessions_section(
     }
 
     // 2. The others.
-    subsection_title(ui, &tr::lng_sessions_other_header(), colors);
+    if !others.is_empty() || !loaded(backend) {
+        ui.add_space(st::session_subtitle_skip.scaled() as f32);
+        subsection_title(ui, &tr::lng_sessions_other_header(), colors);
+        ui.add_space(LIST_TOP);
+    }
     // `SessionsContent::paintEvent`: "Loading..." until `account.getAuthorizations` answers.
     let failed = backend.settings_read_failed(SettingsRead::ActiveSessions);
     let loading = failed || backend.settings_read_pending(SettingsRead::ActiveSessions);
@@ -148,35 +155,37 @@ pub fn render_sessions_section(
         });
     } else {
         for session in &others {
-            match render_session_row(ui, session, false, colors) {
+            match render_session_row(ui, session, colors) {
                 Some(RowClick::Row) => state.selected_hash = Some(session.hash),
                 Some(RowClick::Link) => state.confirm_terminate = Some(session.hash),
                 None => {}
             }
         }
     }
-    ui.add_space(SETTINGS_LIST_SKIP);
+    let ttl_days = backend.session_ttl_days();
     if others.is_empty() && !loading {
+        // `placeholder`: nothing to end, and nothing about old sessions.
         settings_divider_text(ui, &tr::lng_sessions_other_desc(), colors);
     } else {
-        settings_section_divider(ui, colors);
-    }
+        ui.add_space(SETTINGS_LIST_SKIP);
+        settings_divider_text(ui, &tr::lng_sessions_about_apps(), colors);
 
-    // 3. The end of old sessions.
-    subsection_title(ui, &tr::lng_settings_terminate_title(), colors);
-    let ttl_days = backend.session_ttl_days();
-    let value = if loading {
-        String::new()
-    } else {
-        format_ttl_days(ttl_days)
-    };
-    let title = tr::lng_settings_terminate_if();
-    if settings_row(ui, &title, None, Some(&value), None, false, false, colors).clicked()
-        && !loading
-    {
-        state.editing_ttl = Some(ttl_days);
+        // 3. The end of old sessions.
+        ui.add_space(st::session_subtitle_skip.scaled() as f32);
+        subsection_title(ui, &tr::lng_settings_terminate_title(), colors);
+        let value = if loading {
+            String::new()
+        } else {
+            format_ttl_days(ttl_days)
+        };
+        let title = tr::lng_settings_terminate_if();
+        if settings_row(ui, &title, None, Some(&value), None, false, false, colors).clicked()
+            && !loading
+        {
+            state.editing_ttl = Some(ttl_days);
+        }
+        ui.add_space(SETTINGS_LIST_SKIP);
     }
-    ui.add_space(16.0);
     if !loading {
         state.open_link(!others.is_empty() || !incomplete.is_empty(), ttl_days);
     }
@@ -436,40 +445,34 @@ pub(super) fn info_rows(
     ui.add_space(st::session_value_skip.scaled() as f32);
 }
 
+/// `GenerateUserpic`: a disk in the colors of the device with its picture in the middle.
 fn paint_badge(ui: &Ui, rect: Rect, kind: DeviceKind, colors: &dyn Colors) {
-    let round = CornerRadius::same((rect.width() * 0.28).clamp(4.0, 32.0) as u8);
-    ui.painter()
-        .rect_filled(rect, round, device_badge_color(kind, colors));
-    let icon = rect.shrink(rect.width() * 0.14);
+    let peer = device_color_slot(kind);
+    let top = colors.color(&format!("historyPeer{peer}UserpicBg"));
+    let bottom = colors.color(&format!("historyPeer{peer}UserpicBg2"));
+    tg_ui::userpic::paint_vertical_gradient_circle(ui.painter(), rect, top, bottom);
     paint_tinted_icon(
         ui.painter(),
-        icon,
+        rect,
         device_style_icon(kind),
         colors,
-        Some(Color32::WHITE),
+        Some(colors.color("historyPeerUserpicFg")),
     );
 }
 
-fn device_badge_color(kind: DeviceKind, colors: &dyn Colors) -> Color32 {
-    let key = match kind {
-        DeviceKind::Windows | DeviceKind::Mac | DeviceKind::IPhone | DeviceKind::IPad => {
-            "settingsIconBg4"
-        }
-        DeviceKind::Ubuntu => "settingsIconBg8",
-        DeviceKind::Linux => "settingsIconBg5",
-        DeviceKind::Android => "settingsIconBg2",
+/// `GradientForType`.
+const fn device_color_slot(kind: DeviceKind) -> u8 {
+    match kind {
+        DeviceKind::Windows | DeviceKind::Mac | DeviceKind::Other => 4,
+        DeviceKind::Ubuntu => 8,
+        DeviceKind::Linux => 5,
+        DeviceKind::IPhone | DeviceKind::IPad => 7,
+        DeviceKind::Android => 2,
         DeviceKind::Web
         | DeviceKind::Chrome
         | DeviceKind::Edge
         | DeviceKind::Firefox
-        | DeviceKind::Safari => "settingsIconBg1",
-        DeviceKind::Other => "settingsIconBg6",
-    };
-    let c = colors.color(key);
-    if c.a() == 0 {
-        colors.color("windowBgActive")
-    } else {
-        c
+        | DeviceKind::Safari => 6,
     }
 }
 
@@ -479,7 +482,8 @@ fn device_style_icon(kind: DeviceKind) -> Icon {
         DeviceKind::Mac => st::session_icon_mac,
         DeviceKind::Ubuntu => st::session_icon_ubuntu,
         DeviceKind::Linux => st::session_icon_linux,
-        DeviceKind::IPhone | DeviceKind::IPad => st::menu_icon_devices,
+        DeviceKind::IPhone => st::session_iconi_phone,
+        DeviceKind::IPad => st::session_iconi_pad,
         DeviceKind::Android => st::session_icon_android,
         DeviceKind::Web => st::session_icon_web,
         DeviceKind::Chrome => st::session_icon_chrome,
@@ -490,50 +494,115 @@ fn device_style_icon(kind: DeviceKind) -> Icon {
     }
 }
 
+/// `st::sessionList.padding.top`: above the first device of a list.
+const LIST_TOP: f32 = st::session_list.padding.top.raw() as f32;
+
+fn loaded(backend: &dyn SettingsBackend) -> bool {
+    !backend.settings_read_failed(SettingsRead::ActiveSessions)
+        && !backend.settings_read_pending(SettingsRead::ActiveSessions)
+}
+
+/// "Terminate all other sessions" (`st::infoBlockButton` with `st::infoIconBlock`).
+fn terminate_all_row(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
+    let style = &st::info_block_button;
+    let padding = style.padding;
+    let height = (padding.top.scaled() + style.height.scaled() + padding.bottom.scaled()) as f32;
+    let size = Vec2::new(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let over = colors.color("windowBgOver");
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, over);
+    }
+    let color = colors.color("attentionButtonFg");
+    let icon = st::info_icon_block;
+    if let Ok(icon_size) = icon.scaled_size() {
+        let icon_size = Vec2::new(icon_size.width as f32, icon_size.height as f32);
+        let corner = Pos2::new(
+            rect.left() + style.icon_left.scaled() as f32,
+            rect.top() + ((height - icon_size.y) / 2.0).floor(),
+        );
+        let place = Rect::from_min_size(corner, icon_size);
+        paint_tinted_icon(ui.painter(), place, icon, colors, Some(color));
+    }
+    ui.painter().text(
+        Pos2::new(
+            rect.left() + padding.left.scaled() as f32,
+            rect.top() + padding.top.scaled() as f32,
+        ),
+        Align2::LEFT_TOP,
+        label,
+        font_id_from_style(style.style.font),
+        color,
+    );
+    response.clicked()
+}
+
+/// "Rename" on the line of the title "This device"; `true` when it was clicked.
+pub(super) fn rename_link(ui: &mut Ui, title_top: f32, colors: &dyn Colors) -> bool {
+    let label = tr::lng_settings_rename_device();
+    let font = font_id_from_style(st::default_link_button.font);
+    let color = colors.color("windowActiveTextFg");
+    let text = ui.painter().layout_no_wrap(label.clone(), font, color);
+    let page = ui.max_rect();
+    let skip = st::session_terminate_skip.scaled() + st::session_terminate.icon_position.x.scaled();
+    // Both texts stand on one line: the title is larger.
+    let title_font = font_id_from_style(st::default_subsection_title.style.font);
+    let title_height = ui.fonts_mut(|f| f.row_height(&title_font));
+    let top = title_top + st::default_subsection_title_padding.top.scaled() as f32;
+    let corner = Pos2::new(
+        page.right() - skip as f32 - text.size().x,
+        top + ((title_height - text.size().y) * 0.8).round(),
+    );
+    let place = Rect::from_min_size(corner, text.size());
+    let id = ui.scope_id().with("sessions_rename_link");
+    let response = ui
+        .interact(place, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+    if response.hovered() {
+        let y = place.bottom() - 1.0;
+        let line = egui::Stroke::new(1.0, color);
+        ui.painter().hline(place.x_range(), y, line);
+    }
+    ui.painter().galley(corner, text, color);
+    response.clicked()
+}
+
 /// What was clicked in the row of a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowClick {
     Row,
-    /// "Rename", or the cross that ends the session.
+    /// The cross that ends the session.
     Link,
 }
 
 fn render_session_row(
     ui: &mut Ui,
     session: &ActiveSession,
-    may_rename: bool,
     colors: &dyn Colors,
 ) -> Option<RowClick> {
-    let pad_x = settings_row_pad_x();
-    let size = Vec2::new(ui.available_width().max(220.0), 68.0);
+    let item = &st::session_list_item;
+    let height = item.height.scaled() as f32;
+    let size = Vec2::new(ui.available_width().max(220.0), height);
     let (rect, row) = ui.allocate_exact_size(size, Sense::click());
     let name = &session.device_model;
     row.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
 
-    // The right side: "Rename" of this device, the cross of another one.
-    let blue = colors.color("windowActiveTextFg");
-    let font = font_id_from_style(st::normal_font);
-    let label = tr::lng_settings_rename_device();
-    let text = may_rename.then(|| {
-        ui.painter()
-            .layout_no_wrap(label.clone(), font.clone(), blue)
-    });
-    let link_size = match &text {
-        Some(text) => text.size(),
-        None if session.is_current() => Vec2::ZERO,
-        None => Vec2::splat(20.0),
-    };
-    let link_at = Rect::from_min_size(
-        Pos2::new(rect.right() - pad_x - link_size.x, rect.top() + 12.0),
-        link_size,
+    // The cross that ends the session (`Row::rightActionSize`), not for this device.
+    let button = &st::session_terminate;
+    let side = Vec2::new(button.width.scaled() as f32, button.height.scaled() as f32);
+    let cross = Rect::from_min_size(
+        Pos2::new(
+            rect.right() - st::session_terminate_skip.scaled() as f32 - side.x,
+            rect.top() + st::session_terminate_top.scaled() as f32,
+        ),
+        side,
     );
-    let link = (link_size.x > 0.0).then(|| {
-        let link = ui.interact(link_at.expand(6.0), row.id.with("link"), Sense::click());
-        let label = if may_rename {
-            label
-        } else {
-            tr::lng_sessions_terminate()
-        };
+    let link = (!session.is_current()).then(|| {
+        let link = ui.interact(cross, row.id.with("link"), Sense::click());
+        let label = tr::lng_sessions_terminate();
         link.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
         link
     });
@@ -545,63 +614,61 @@ fn render_session_row(
         let over = colors.color("windowBgOver");
         ui.painter().rect_filled(rect, CornerRadius::ZERO, over);
     }
-    if let Some(text) = text {
-        ui.painter().galley(link_at.min, text, blue);
-    } else if link.is_some() {
-        let key = if over_link {
-            "attentionButtonFg"
+    if link.is_some() {
+        let icon = if over_link {
+            button.icon_over
         } else {
-            "windowSubTextFg"
+            button.icon
         };
-        let stroke = egui::Stroke::new(1.5, colors.color(key));
-        let cross = Rect::from_center_size(link_at.center(), Vec2::splat(10.0));
-        ui.painter()
-            .line_segment([cross.left_top(), cross.right_bottom()], stroke);
-        ui.painter()
-            .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+        if let Ok(icon_size) = icon.scaled_size() {
+            let place = Rect::from_min_size(
+                cross.min
+                    + Vec2::new(
+                        button.icon_position.x.scaled() as f32,
+                        button.icon_position.y.scaled() as f32,
+                    ),
+                Vec2::new(icon_size.width as f32, icon_size.height as f32),
+            );
+            paint_tinted_icon(ui.painter(), place, icon, colors, None);
+        }
     }
 
-    let badge = Rect::from_center_size(
-        Pos2::new(rect.left() + pad_x + 18.0, rect.center().y),
-        Vec2::splat(36.0),
+    let at = |point: tg_ui::tg_style::types::Point| {
+        rect.min + Vec2::new(point.x.scaled() as f32, point.y.scaled() as f32)
+    };
+    let photo = Rect::from_min_size(
+        at(item.photo_position),
+        Vec2::splat(item.photo_size.scaled() as f32),
     );
-    paint_badge(ui, badge, session.device_kind(), colors);
-    let text_x = badge.right() + 14.0;
-    let line = |text: String, font, color: Color32, y: f32, end: f32| {
+    paint_badge(ui, photo, session.device_kind(), colors);
+
+    let right = rect.right() - st::contacts_padding.right.scaled() as f32;
+    let line = |text: String, font, color: Color32, place: Pos2, end: f32| {
         let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
-        job.wrap = egui::text::TextWrapping::truncate_at_width((end - text_x).max(20.0));
+        job.wrap = egui::text::TextWrapping::truncate_at_width((end - place.x).max(20.0));
         let galley = ui.painter().layout_job(job);
-        ui.painter()
-            .galley(Pos2::new(text_x, rect.top() + y), galley, color);
+        ui.painter().galley(place, galley, color);
     };
-    let right = rect.right() - pad_x;
-    let name_end = if link.is_some() {
-        link_at.left() - 10.0
-    } else {
-        right
-    };
-    let bold = font_id_from_style(st::semibold_font);
+    let name_end = if link.is_some() { cross.left() } else { right };
+    let normal = font_id_from_style(st::normal_font);
+    let name_place = at(item.name_position);
+    let bold = font_id_from_style(item.name_style.font);
+    let name_fg = colors.color("windowFg");
+    line(name.clone(), bold, name_fg, name_place, name_end);
+    let app = session.app_name_version.clone();
+    let app_place = at(item.status_position);
     line(
-        name.clone(),
-        bold,
-        colors.color("windowBoldFg"),
-        10.0,
-        name_end,
-    );
-    line(
-        session.app_name_version.clone(),
-        font.clone(),
+        app,
+        normal.clone(),
         colors.color("windowFg"),
-        28.0,
+        app_place,
         right,
     );
-    line(
-        session.location_and_date(),
-        font,
-        colors.color("windowSubTextFg"),
-        46.0,
-        right,
-    );
+    let location_top = rect.top() + st::session_location_top.scaled() as f32;
+    let location_place = Pos2::new(name_place.x, location_top);
+    let location = session.location_and_date();
+    let sub_fg = colors.color("windowSubTextFg");
+    line(location, normal, sub_fg, location_place, right);
 
     if link.is_some_and(|link| link.clicked()) {
         Some(RowClick::Link)

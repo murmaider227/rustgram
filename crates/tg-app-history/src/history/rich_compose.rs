@@ -55,7 +55,12 @@ impl MentionAutocompleteState {
 
     /// Recomputes active `@mention` autocomplete matches at `rich.cursor_char` using
     /// `tg_chat::autocomplete::parse_mention_hashtag_bot_command_query`.
-    pub fn update(&mut self, rich: &RichEditState, candidates: &[MentionCandidate]) {
+    /// `candidates` are read only while a mention is being written.
+    pub fn update(
+        &mut self,
+        rich: &RichEditState,
+        candidates: impl FnOnce() -> Vec<MentionCandidate>,
+    ) {
         let (sel_a, sel_b) = rich.normalized_selection();
         let has_selection = sel_a != sel_b;
         let cursor_byte = rich
@@ -90,8 +95,8 @@ impl MentionAutocompleteState {
 
         self.query = q.query;
         self.replace_char_range = (start_char, end_char);
-        self.matches = candidates
-            .iter()
+        self.matches = candidates()
+            .into_iter()
             .filter(|c| {
                 needle.is_empty()
                     || c.display_name.to_lowercase().contains(&needle)
@@ -100,7 +105,6 @@ impl MentionAutocompleteState {
                         .is_some_and(|u| u.to_lowercase().contains(&needle))
             })
             .take(6)
-            .cloned()
             .collect();
         if self.selected_index >= self.matches.len() {
             self.selected_index = 0;

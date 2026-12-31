@@ -98,7 +98,7 @@ pub struct PrivacyState {
     /// The place of a link that is not opened yet.
     link: Option<String>,
     /// Switches as they were clicked, until the server answered, each with a number.
-    clicked: Vec<(i64, GlobalSwitch)>,
+    pub(super) clicked: Vec<(i64, GlobalSwitch)>,
     last_click: i64,
     pub(super) work: PageWork<Self>,
 }
@@ -127,15 +127,24 @@ impl Default for PrivacyState {
 /// One of the global privacy settings and its new value. Only this one is changed: the others can
 /// be changed by another device meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GlobalSwitch {
+pub(super) enum GlobalSwitch {
     ArchiveAndMuteNew(bool),
+    /// `Api::UnarchiveOnNewMessage`: what stays in the archive when a message comes.
+    KeepArchived {
+        unmuted: bool,
+        folders: bool,
+    },
     Sensitive(bool),
 }
 
 impl GlobalSwitch {
-    const fn apply(self, settings: &mut GlobalPrivacySettings) {
+    pub(super) const fn apply(self, settings: &mut GlobalPrivacySettings) {
         match self {
             Self::ArchiveAndMuteNew(on) => settings.archive_and_mute_new = on,
+            Self::KeepArchived { unmuted, folders } => {
+                settings.keep_archived_unmuted = unmuted;
+                settings.keep_archived_folders = folders;
+            }
             Self::Sensitive(on) => settings.disable_sensitive_content_filtering = on,
         }
     }
@@ -431,7 +440,7 @@ impl PrivacyState {
 
     /// Shows the new state of a switch at once; it goes back with a note when the server does not
     /// agree.
-    fn switch(&mut self, switch: GlobalSwitch, backend: &mut dyn SettingsBackend) {
+    pub(super) fn switch(&mut self, switch: GlobalSwitch, backend: &mut dyn SettingsBackend) {
         self.last_click += 1;
         let click = self.last_click;
         self.clicked.push((click, switch));
@@ -827,7 +836,7 @@ pub fn render_privacy_section(
     if settings_toggle_row(
         ui,
         &tr::lng_settings_auto_archive(),
-        Some(&tr::lng_settings_auto_archive_about()),
+        None,
         None,
         &mut global_priv.archive_and_mute_new,
         global_known,
@@ -837,32 +846,36 @@ pub fn render_privacy_section(
             global_priv.archive_and_mute_new,
         ));
     }
-    settings_divider(ui, None, colors);
-
-    subsection_title(ui, &tr::lng_settings_sensitive_title(), colors);
-    let sensitive_lbl = tr::lng_settings_sensitive_disable_filtering();
-    let sensitive_sub = tr::lng_settings_sensitive_about();
-    if settings_toggle_row(
-        ui,
-        &sensitive_lbl,
-        Some(&sensitive_sub),
-        None,
-        &mut global_priv.disable_sensitive_content_filtering,
-        global_known && global_priv.sensitive_can_change,
-        colors,
-    ) {
-        switched = Some(GlobalSwitch::Sensitive(
-            global_priv.disable_sensitive_content_filtering,
-        ));
-    }
-
     if let Some(switch) = switched {
         state.switch(switch, backend);
     }
 
-    settings_divider(ui, None, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_divider_text(ui, &tr::lng_settings_auto_archive_about(), colors);
 
-    // 3b. Frequent contacts (`BuildTopPeersSection` in `settings_privacy_security.cpp:1029-1064`).
+    // 4. Bots and websites (`BuildBotsAndWebsitesSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
+    subsection_title(ui, &tr::lng_settings_security_bots(), colors);
+    let clear_payment_lbl = tr::lng_settings_clear_payment_info();
+    if settings_row(
+        ui,
+        &clear_payment_lbl,
+        None,
+        None,
+        None,
+        false,
+        false,
+        colors,
+    )
+    .clicked()
+    {
+        state.open_payment_info();
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_section_divider(ui, colors);
+
+    // 5. Frequent contacts (`BuildTopPeersSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
     subsection_title(ui, &tr::lng_settings_top_peers_title(), colors);
     let top_peers_lbl = tr::lng_settings_top_peers_suggest();
     let top_peers_about = tr::lng_settings_top_peers_about();
@@ -882,10 +895,12 @@ pub fn render_privacy_section(
         out.toggled_top_peers = Some(state.top_peers_enabled);
     }
 
-    settings_divider(ui, Some(&top_peers_about), colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_divider_text(ui, &top_peers_about, colors);
 
-    // 4. Delete my account (Self-Destruction TTL) & Payments.
-    subsection_title(ui, &tr::lng_self_destruct_title(), colors);
+    // 6. Delete my account (`BuildSelfDestructionSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
+    subsection_title(ui, &tr::lng_settings_destroy_title(), colors);
     let account_ttl = backend.account_ttl_days();
     // No label, and no box, until `account.getAccountTTL` answers (`daysAccountTTL`).
     let account_ttl_failed = backend.settings_read_failed(SettingsRead::AccountTtl);
@@ -898,11 +913,10 @@ pub fn render_privacy_section(
     } else {
         format_ttl_days(account_ttl)
     };
-    let self_destruct_desc = tr::lng_self_destruct_description();
     if settings_row(
         ui,
         &tr::lng_settings_destroy_if(),
-        Some(&self_destruct_desc),
+        None,
         Some(&account_ttl_str),
         None,
         false,
@@ -915,30 +929,46 @@ pub fn render_privacy_section(
         state.open_account_ttl(backend);
     }
 
-    let clear_payment_lbl = tr::lng_settings_clear_payment_info();
-    if settings_row(
-        ui,
-        &clear_payment_lbl,
-        None,
-        None,
-        None,
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        state.open_payment_info();
-    }
+    ui.add_space(SETTINGS_LIST_SKIP);
 
     let ctx = ui.ctx().clone();
     state.open_link(&ctx, backend, &mut out);
     privacy_box::show(&ctx, state, backend, colors, &mut out);
     show_other_box(&ctx, state, backend, colors, &mut out);
 
-    ui.add_space(16.0);
     out.toast = out.toast.or_else(|| work::take_note(state, backend));
     out
+}
+
+/// "Sensitive content" of Chat Settings (`SetupSensitiveContent`), when the account may change it.
+pub fn render_sensitive_content(
+    ui: &mut Ui,
+    state: &mut PrivacyState,
+    backend: &mut dyn SettingsBackend,
+    colors: &dyn Colors,
+) {
+    work::settle(state, backend);
+    let is_known = work::missing(backend, SettingsRead::GlobalPrivacy).is_none();
+    let mut settings = state.shown_switches(backend);
+    if !is_known || !settings.sensitive_can_change {
+        return;
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    subsection_title(ui, &tr::lng_settings_sensitive_title(), colors);
+    if settings_toggle_row(
+        ui,
+        &tr::lng_settings_sensitive_disable_filtering(),
+        None,
+        None,
+        &mut settings.disable_sensitive_content_filtering,
+        true,
+        colors,
+    ) {
+        let is_shown = settings.disable_sensitive_content_filtering;
+        state.switch(GlobalSwitch::Sensitive(is_shown), backend);
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_divider_text(ui, &tr::lng_settings_sensitive_about(), colors);
 }
 
 /// The boxes that are about no rule.

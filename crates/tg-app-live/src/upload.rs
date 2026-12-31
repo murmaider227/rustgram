@@ -2290,6 +2290,17 @@ impl LiveSession {
         })
     }
 
+    /// Sends a contact with the caption of `options` (`ApiWrap::sendSharedContact`).
+    pub(crate) fn send_contact(
+        &self,
+        peer_id: PeerId,
+        contact: ContactAttachment,
+        options: SendMediaOptions,
+    ) -> Result<HistoryMessage, String> {
+        let shown = HistoryMedia::Contact(contact.clone());
+        self.queue_ready_media(peer_id, contact_input_media(contact), shown, false, options)
+    }
+
     /// Uploads and sends a single typed media attachment via `messages.sendMedia`, reporting
     /// progress via [`HistoryBackend::pending_media_uploads`].
     pub fn send_uploaded_media(

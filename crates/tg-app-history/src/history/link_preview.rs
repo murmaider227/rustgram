@@ -9,6 +9,7 @@ use std::sync::Arc;
 use egui::epaint::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, FontId, Galley, Painter, Pos2, Rect, Vec2};
 use tg_app_core::history::sections_model::LinkPreviewData;
+use tg_ui::tg_style::st;
 
 /// `UnitedLineHeight()`: the larger of `webPageTitleFont` and `webPageDescriptionFont`.
 pub(super) const LINE: f32 = 18.0;
@@ -33,8 +34,10 @@ const MIN_MEDIA: f32 = 100.0;
 /// Colours of a preview block.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreviewColors {
-    /// The bar, the site name and the button.
+    /// The bar and the button.
     pub accent: Color32,
+    /// The site name.
+    pub name: Color32,
     pub text: Color32,
 }
 
@@ -47,10 +50,18 @@ pub(super) struct PreviewLayout {
     pub photo: Option<Rect>,
     /// The picture is the small one at the right.
     pub small_photo: bool,
-    button: Option<(f32, Arc<Galley>)>,
+    /// Its top, its words, and whether the lightning of an Instant View goes before them.
+    button: Option<(f32, Arc<Galley>, bool)>,
     pub size: Vec2,
     /// The width the block would like to have (`countOptimalSize`).
     pub optimal_width: f32,
+}
+
+/// Room of `st::historyIvIcon` before the words of the button (`Ui::Text::IconEmoji`).
+fn iv_icon_width() -> f32 {
+    let icon = &st::history_iv_icon;
+    crate::history::look::icon_size(icon.icon).x
+        + (icon.padding.left.raw() + icon.padding.right.raw()) as f32
 }
 
 fn semibold() -> FontId {
@@ -104,20 +115,12 @@ pub(super) fn layout(
     let small = photo_size.filter(|_| !page.large_media);
     // The site name is a link; without one the title is (`tr::link(title, url)`).
     let title_color = if page.site_name.is_empty() {
-        colors.accent
+        colors.name
     } else {
         colors.text
     };
-    let site = (!page.site_name.is_empty()).then(|| {
-        text_block(
-            painter,
-            &page.site_name,
-            semibold(),
-            colors.accent,
-            inner,
-            1,
-        )
-    });
+    let site = (!page.site_name.is_empty())
+        .then(|| text_block(painter, &page.site_name, semibold(), colors.name, inner, 1));
     let texts = |wrap: f32| {
         let title = (!page.title.is_empty())
             .then(|| text_block(painter, &page.title, semibold(), title_color, wrap, 2));
@@ -182,7 +185,7 @@ pub(super) fn layout(
     let mut top = PAD_TOP;
     let mut lines = Vec::new();
     for (galley, color) in [
-        (site.clone(), colors.accent),
+        (site.clone(), colors.name),
         (title, title_color),
         (description, colors.text),
     ] {
@@ -201,18 +204,20 @@ pub(super) fn layout(
         let shown_h = (shown_w * h / w).clamp(MIN_MEDIA.min(shown_w), MAX_MEDIA);
         photo = Some(Rect::from_min_size(
             Pos2::new(PAD_LEFT, top),
-            Vec2::new(shown_w, shown_h.round()),
+            Vec2::new(shown_w, shown_h.floor()),
         ));
         optimal_width = optimal_width.max(w.clamp(MIN_MEDIA, MAX_MEDIA));
-        top += shown_h.round();
+        top += shown_h.floor();
     } else if let Some(rect) = photo {
         top = top.max(rect.bottom());
     }
     top += PAD_BOTTOM;
     let button = page.button.as_ref().map(|text| {
         let galley = text_block(painter, text, semibold(), colors.accent, inner, 1);
-        optimal_width = optimal_width.max(galley.size().x);
-        (top, galley)
+        let instant_view = *text == tg_lang::tr::lng_view_button_iv().to_uppercase();
+        let icon = if instant_view { iv_icon_width() } else { 0.0 };
+        optimal_width = optimal_width.max(icon + galley.size().x);
+        (top, galley, instant_view)
     });
     if button.is_some() {
         top += BUTTON_HEIGHT;
@@ -232,13 +237,32 @@ pub(super) fn paint_texts(painter: &Painter, layout: PreviewLayout, block: Rect,
     for (top, galley, color) in layout.lines {
         painter.galley(block.min + Vec2::new(PAD_LEFT, top), galley, color);
     }
-    if let Some((top, galley)) = layout.button {
+    if let Some((top, galley, instant_view)) = layout.button {
         let line = Rect::from_min_max(
             Pos2::new(block.left() + PAD_LEFT, block.top() + top),
             Pos2::new(block.right() - PAD_RIGHT, block.top() + top + 1.0),
         );
         painter.rect_filled(line, 0.0, accent.gamma_multiply(0.3));
-        let at = Pos2::new(line.center().x - galley.size().x / 2.0, line.top() + 9.0);
-        painter.galley(at, galley, accent);
+        let icon_width = if instant_view { iv_icon_width() } else { 0.0 };
+        let width = icon_width + galley.size().x.ceil();
+        let at = Pos2::new(
+            line.left() + ((line.width() - width) / 2.0).trunc(),
+            line.top() + st::history_page_button_padding.top.raw() as f32,
+        );
+        if instant_view {
+            let icon = &st::history_iv_icon;
+            let size = crate::history::look::icon_size(icon.icon);
+            let pad = Vec2::new(
+                icon.padding.left.raw() as f32,
+                icon.padding.top.raw() as f32,
+            );
+            tg_app_core::ui_icons::paint_style_tinted(
+                painter,
+                Rect::from_min_size(at + pad, size),
+                icon.icon,
+                accent,
+            );
+        }
+        painter.galley(at + Vec2::new(icon_width, 0.0), galley, accent);
     }
 }

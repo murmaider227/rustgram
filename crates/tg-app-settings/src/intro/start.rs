@@ -4,11 +4,12 @@
 //! `Telegram/SourceFiles/intro/intro_start.cpp`, and
 //! `Telegram/SourceFiles/intro/intro_widget.cpp` (`createLanguageLink`).
 
-use egui::{Align, Key, Layout, RichText, Ui};
+use egui::{Key, Ui, Vec2};
 use tg_lang::{tr, with_current};
+use tg_ui::tg_style::st;
 
 use crate::intro::language_link::LanguageSuggestion;
-use crate::intro::style::{INTRO_NEXT_BUTTON_WIDTH, link_button, primary_intro_button};
+use crate::intro::style::{LabelSide, StepPlace, next_button, step_label, step_link};
 use tg_app_core::stand_in::theme::Palette;
 
 /// Actions emitted by the Start step UI.
@@ -83,43 +84,42 @@ impl StartStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         palette: &Palette,
     ) -> Option<StartStepAction> {
         let mut action = None;
-        let btn_width = card_width.min(INTRO_NEXT_BUTTON_WIDTH);
-
-        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            ui.label(
-                RichText::new("Rustgram Desktop")
-                    .size(22.0)
-                    .strong()
-                    .color(palette.window_bold_fg),
-            );
-            ui.add_space(10.0);
-
-            let about = tr::lng_intro_about();
-            ui.label(
-                RichText::new(about)
-                    .size(14.5)
-                    .color(palette.window_sub_text_fg),
-            );
-            ui.add_space(34.0);
-
-            let start_label = tr::lng_start_msgs();
-            let start_btn = primary_intro_button(ui, btn_width, &start_label, palette);
-            if start_btn.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                action = Some(StartStepAction::StartMessaging);
+        let width = place.page.width();
+        step_label(
+            ui,
+            place.center(st::intro_cover_title_top),
+            LabelSide::Center,
+            width,
+            "Rustgram Desktop",
+            &st::intro_cover_title,
+            palette,
+        );
+        step_label(
+            ui,
+            place.center(st::intro_cover_description_top),
+            LabelSide::Center,
+            width,
+            &tr::lng_intro_about(),
+            &st::intro_cover_description,
+            palette,
+        );
+        let start = next_button(ui, place, &tr::lng_start_msgs(), palette);
+        if start.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+            action = Some(StartStepAction::StartMessaging);
+        }
+        if let Some(label) = self.language_link_label() {
+            // One height of the link below the button (`Widget::updateControlsGeometry`).
+            let skip = tg_ui::style::FontSpec::from_tg(st::intro_link.font).line_height();
+            let corner = place.center(st::intro_next_top);
+            let corner = corner + Vec2::new(0.0, start.rect.height() + skip);
+            if step_link(ui, corner, LabelSide::Center, &label, palette).clicked() {
+                action = Some(StartStepAction::ToggleLanguage);
             }
-
-            if let Some(lang_label) = self.language_link_label() {
-                ui.add_space(18.0);
-                if link_button(ui, &lang_label, palette).clicked() {
-                    action = Some(StartStepAction::ToggleLanguage);
-                }
-            }
-        });
-
+        }
         action
     }
 }

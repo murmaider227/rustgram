@@ -7,8 +7,10 @@
 use std::borrow::Cow;
 
 use tg_app_core::core_types::dto::monoforum::SuggestApprovalDecision;
+use tg_app_core::history::peer_menu::ChannelMove;
 use tg_app_core::info::later::{Later, PageLoad, Progress, read_or_wait};
 use tg_app_core::user_error;
+use tg_lang::tr;
 
 use super::*;
 
@@ -74,6 +76,36 @@ impl HistoryWidget {
         self.chat_work.running.push((about, later));
         self.settle_chat_work(backend, now_secs);
         true
+    }
+
+    /// Moves a channel between Chats and News; what is done is told by the server's answer
+    /// (`MoveDone` in `history_view_channel_bar.cpp`).
+    pub fn move_channel(
+        &mut self,
+        backend: &mut dyn HistoryBackend,
+        peer_id: PeerId,
+        to: ChannelMove,
+        now_secs: f64,
+    ) {
+        self.ask_later(
+            backend,
+            about("move channel", peer_id, MsgId(0)),
+            Some(peer_id),
+            now_secs,
+            move |backend| backend.move_channel(peer_id, to),
+            move |view, _, answer, now_secs| {
+                let text = match answer {
+                    Ok(()) => match to {
+                        ChannelMove::OutOfChats => tr::lng_channel_removed_from_chats_toast(),
+                        ChannelMove::IntoChats => tr::lng_channel_added_to_chats_toast(),
+                        ChannelMove::OutOfNews => tr::lng_channel_removed_from_news_toast(),
+                    }
+                    .replace("**", ""),
+                    Err(raw) => user_error::toast_error("move channel", &raw),
+                };
+                view.show_toast(text, now_secs);
+            },
+        );
     }
 
     /// Handles the answers that came in.

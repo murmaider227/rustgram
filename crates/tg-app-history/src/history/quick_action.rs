@@ -4,11 +4,16 @@
 //! - `Telegram/SourceFiles/history/view/history_view_quick_action.h`
 //! - `Telegram/SourceFiles/history/view/history_view_quick_action.cpp`
 
-use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
 use tg_core::settings::DoubleClickQuickAction;
-use tg_ui::anim::{SimpleAnimation, Transition, with_alpha};
+use tg_ui::anim::{SimpleAnimation, Transition};
+use tg_ui::painter::BoxShadow;
+use tg_ui::stand_in::{BoxShadowStyle, Point};
+use tg_ui::tg_style::st;
 
 use crate::history::backend::HistoryMessage;
+use crate::history::bubble_info::date_font;
+use crate::history::look;
 use crate::history::theme::HistoryColors;
 use tg_app_core::stand_in::types::MsgId;
 
@@ -16,8 +21,10 @@ use tg_app_core::stand_in::types::MsgId;
 /// [`DoubleClickQuickAction::React`].
 pub const DEFAULT_QUICK_REACTION_EMOJI: &str = "❤️";
 
-/// Duration of the hover corner quick-action fade-in (`ms`).
+/// Duration of the hover corner quick-action fade-in (`kToggleDuration`, ms).
 pub const BUBBLE_QUICK_ACTION_FADE_MS: u32 = 120;
+/// The pointer stays on a bubble this long before the buttons show (`kButtonShowDelay`, seconds).
+pub const BUBBLE_QUICK_ACTION_DELAY_SECS: f64 = 0.3;
 
 /// Action resolved from a double-click or corner quick-action button on a message bubble.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +74,8 @@ pub fn resolve_double_click_action(
 #[derive(Debug, Default)]
 pub struct BubbleHoverQuickActions {
     hovered_msg: Option<MsgId>,
+    /// Since when, until the buttons show.
+    waiting_since: Option<f64>,
     fade_anim: SimpleAnimation,
 }
 
@@ -81,6 +90,17 @@ impl BubbleHoverQuickActions {
     ) -> f32 {
         if is_hovered && self.hovered_msg != Some(msg_id) {
             self.hovered_msg = Some(msg_id);
+            self.waiting_since = Some(now_secs);
+            self.fade_anim.stop();
+        }
+        if self.hovered_msg == Some(msg_id)
+            && is_hovered
+            && let Some(since) = self.waiting_since
+        {
+            if now_secs - since < BUBBLE_QUICK_ACTION_DELAY_SECS {
+                return 0.0;
+            }
+            self.waiting_since = None;
             let dur = if reduced_motion {
                 0
             } else {
@@ -95,6 +115,7 @@ impl BubbleHoverQuickActions {
             } else {
                 // Hover lost: hide at once and stop the fade so nothing keeps repainting.
                 self.hovered_msg = None;
+                self.waiting_since = None;
                 self.fade_anim.stop();
                 0.0
             }
@@ -103,60 +124,28 @@ impl BubbleHoverQuickActions {
         }
     }
 
+    /// A button did what it is for: the buttons go, and come back like for a new bubble.
+    pub fn hide(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether the buttons of `msg_id` show.
+    #[must_use]
+    pub fn shown_for(&self, msg_id: MsgId) -> bool {
+        self.hovered_msg == Some(msg_id) && self.waiting_since.is_none()
+    }
+
+    /// Seconds until the buttons of the bubble under the pointer show, while it waits.
+    #[must_use]
+    pub fn shows_in(&self, now_secs: f64) -> Option<f64> {
+        self.waiting_since
+            .map(|since| (since + BUBBLE_QUICK_ACTION_DELAY_SECS - now_secs).max(0.0))
+    }
+
     /// Returns `true` while the fade animation is running.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.fade_anim.animating()
-    }
-}
-
-#[cfg(test)]
-mod tests_strip_side {
-    use super::*;
-
-    fn rect(l: f32, r: f32) -> Rect {
-        Rect::from_min_max(Pos2::new(l, 100.0), Pos2::new(r, 140.0))
-    }
-
-    const STRIP_W: f32 = 56.0; // two 26px buttons + 4px gap
-
-    fn overlaps(bubble: Rect, strip_left: f32) -> bool {
-        strip_left < bubble.right() && strip_left + STRIP_W > bubble.left()
-    }
-
-    #[test]
-    fn short_left_aligned_outgoing_bubble_gets_buttons_outside_on_the_right() {
-        // Wide chat mode: an outgoing bubble sits at the left edge (owner's screenshot).
-        let row = rect(0.0, 700.0);
-        let bubble = rect(12.0, 120.0);
-        let x = quick_action_strip_left(bubble, row, STRIP_W, false);
-        assert!(
-            x >= bubble.right(),
-            "strip starts at {x}, bubble ends at {}",
-            bubble.right()
-        );
-        assert!(!overlaps(bubble, x));
-    }
-
-    #[test]
-    fn right_aligned_bubble_gets_buttons_on_the_left() {
-        let row = rect(0.0, 700.0);
-        let bubble = rect(600.0, 688.0);
-        let x = quick_action_strip_left(bubble, row, STRIP_W, true);
-        assert!(x + STRIP_W <= bubble.left());
-    }
-
-    #[test]
-    fn no_room_on_preferred_side_switches_side_instead_of_overlapping() {
-        let row = rect(0.0, 700.0);
-        // Right-aligned flag but the bubble hugs the left edge: no room on the left.
-        let bubble = rect(6.0, 90.0);
-        let x = quick_action_strip_left(bubble, row, STRIP_W, true);
-        assert!(!overlaps(bubble, x), "strip at {x} overlaps bubble");
-        // Left-aligned bubble that reaches the right edge: buttons go to its left.
-        let wide = rect(300.0, 696.0);
-        let x = quick_action_strip_left(wide, row, STRIP_W, false);
-        assert!(!overlaps(wide, x), "strip at {x} overlaps bubble");
     }
 }
 
@@ -168,6 +157,8 @@ mod tests_wp75 {
     fn hover_loss_stops_the_fade_animation_immediately() {
         let mut quick = BubbleHoverQuickActions::default();
         let msg = MsgId(7);
+        assert_eq!(quick.opacity_for(msg, true, 9.0, false), 0.0);
+        assert!(!quick.is_animating() && quick.shows_in(9.0).is_some());
         let shown = quick.opacity_for(msg, true, 10.0, false);
         assert!(shown < 1.0, "fade-in starts from transparent");
         assert!(quick.is_animating());
@@ -179,108 +170,106 @@ mod tests_wp75 {
     }
 }
 
-/// Left x of the hover quick-action strip (`total_w` wide) beside `bubble_rect`.
-///
-/// tdesktop (`Message::reactionButtonParameters`) puts the corner buttons on the left of a
-/// right-aligned bubble (`hasRightLayout()`) and on the right of every other bubble, outside
-/// the bubble geometry. The side is chosen by the bubble's alignment, not by "outgoing": in a
-/// wide chat an outgoing bubble is left-aligned. If the preferred side has no room inside the
-/// row the strip goes to the other side; it never overlaps the bubble when either side fits.
+/// Where the two corner buttons of a bubble are, at their full size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerButtonPlaces {
+    /// The quick reaction, at the bottom corner.
+    pub reaction: Rect,
+    /// "Reply", at the top right corner.
+    pub reply: Rect,
+}
+
+/// `Message::reactionButtonParameters` and `Message::replyButtonParameters`: the reaction is on
+/// the side the chat has room on, `reply_text` wide "Reply" above the right end.
 #[must_use]
-pub fn quick_action_strip_left(
-    bubble_rect: Rect,
-    row_rect: Rect,
-    total_w: f32,
+pub fn corner_button_places(
+    bubble: Rect,
+    row: Rect,
     has_right_layout: bool,
-) -> f32 {
-    const MARGIN_X: f32 = 8.0;
-    const EDGE: f32 = 6.0;
-    let left_x = bubble_rect.left() - MARGIN_X - total_w;
-    let right_x = bubble_rect.right() + MARGIN_X;
-    let fits_left = left_x >= row_rect.left() + EDGE;
-    let fits_right = right_x + total_w <= row_rect.right() - EDGE;
-    match (has_right_layout, fits_left, fits_right) {
-        (true, true, _) | (false, true, false) => left_x,
-        (false, _, true) | (true, false, true) => right_x,
-        // Neither side fits (a bubble as wide as the row): keep tdesktop's clamp to the row.
-        (true, false, false) => row_rect.left() + EDGE,
-        (false, false, false) => row_rect.right() - EDGE - total_w,
+    has_share_button: bool,
+    reply_text: f32,
+) -> CornerButtonPlaces {
+    let px = |value: tg_ui::tg_style::Pixels| value.raw() as f32;
+    let size = Vec2::new(
+        px(st::reaction_corner_size.width),
+        px(st::reaction_corner_size.height),
+    );
+    let shift = st::reaction_corner_center;
+    let x = if has_right_layout {
+        bubble.left() - px(shift.x)
+    } else if has_share_button {
+        bubble.right()
+    } else {
+        bubble.right() + px(shift.x)
+    };
+    let shadow = st::reaction_corner_shadow;
+    let min_skip = (px(shadow.left) + size.x + px(shadow.right)) / 2.0;
+    let x = x.max(row.left() + min_skip).min(row.right() - min_skip);
+    let reaction = Rect::from_center_size(Pos2::new(x, bubble.bottom() + px(shift.y)), size);
+
+    let padding = st::reply_corner_text_padding;
+    let width = px(padding.left) + reply_text + px(padding.right);
+    let inner_right = px(shift.x) + size.x / 2.0;
+    let center = Pos2::new(
+        bubble.right() + inner_right - width,
+        bubble.top() + px(st::reply_corner_center.y),
+    );
+    CornerButtonPlaces {
+        reaction,
+        reply: Rect::from_center_size(center, Vec2::new(width, px(st::reply_corner_height))),
     }
 }
 
-/// Paints compact hover corner quick-action buttons beside `bubble_rect` (Quick Reply, Quick
-/// React) and returns any triggered [`HistoryQuickActionOutcome`].
-///
-/// `has_right_layout` is the bubble's `MessageLayout::has_right_layout`.
-#[allow(clippy::too_many_arguments)]
+/// What [`show_bubble_hover_quick_actions`] offers beside a bubble.
+#[derive(Debug, Clone, Copy)]
+pub struct CornerButtons {
+    /// `Message::displayFastReply` with `CoreSettings::corner_reply`.
+    pub reply: bool,
+    /// The quick reaction, with `CoreSettings::corner_reaction`.
+    pub reaction: bool,
+    /// A share button stands beside the bubble.
+    pub has_share_button: bool,
+    /// The bubble's `MessageLayout::has_right_layout`.
+    pub has_right_layout: bool,
+    /// The bubble and the row it is in.
+    pub place: (Rect, Rect),
+}
+
+/// Paints "Reply" beside the bubble (`ReplyButton::Manager`) and returns it when it was pressed;
+/// `painted` gets where it is, and `reaction` where the quick reaction goes, which
+/// [`crate::history::corner_strip`] shows over all messages.
 pub fn show_bubble_hover_quick_actions(
     ui: &mut Ui,
-    bubble_rect: Rect,
-    row_rect: Rect,
-    has_right_layout: bool,
     msg: &HistoryMessage,
-    corner_reply: bool,
-    corner_reaction: bool,
-    default_reaction: &str,
+    buttons: CornerButtons,
     opacity: f32,
     colors: &HistoryColors,
+    painted: &mut Vec<Rect>,
+    reaction: &mut Option<Rect>,
 ) -> Option<HistoryQuickActionOutcome> {
     if msg.is_service() || !msg.id.is_regular() || opacity <= 0.02 {
         return None;
     }
-    let btn_size = 26.0;
-    let gap = 4.0;
-
-    let mut buttons: Vec<(
-        tg_ui::tg_style::Icon,
-        &'static str,
-        HistoryQuickActionOutcome,
-    )> = Vec::new();
-    if corner_reply {
-        buttons.push((
-            tg_ui::tg_style::st::menu_icon_reply,
-            "Quick Reply",
-            HistoryQuickActionOutcome::Reply(msg.id),
-        ));
-    }
-    if corner_reaction {
-        let emoji = if default_reaction.trim().is_empty() {
-            DEFAULT_QUICK_REACTION_EMOJI.to_owned()
-        } else {
-            default_reaction.trim().to_owned()
-        };
-        buttons.push((
-            tg_ui::tg_style::st::menu_icon_fave,
-            "Quick React",
-            HistoryQuickActionOutcome::React {
-                msg_id: msg.id,
-                emoji,
-            },
-        ));
-    }
-    // tdesktop has only the corner Reply and Reaction buttons (`cornerReply`,
-    // `cornerReaction`); there is no hover Forward button next to bubbles.
-    if buttons.is_empty() {
-        return None;
-    }
-
-    let total_w = buttons.len() as f32 * btn_size + buttons.len().saturating_sub(1) as f32 * gap;
-    let start_x = quick_action_strip_left(bubble_rect, row_rect, total_w, has_right_layout);
-    let center_y = (bubble_rect.bottom() - 16.0).clamp(
-        bubble_rect.top() + btn_size * 0.5,
-        bubble_rect.bottom() - btn_size * 0.5,
+    let reply_text = ui.painter().layout_no_wrap(
+        tg_lang::tr::lng_fast_reply(),
+        date_font(),
+        colors.msg_in_date_fg,
     );
-
-    let mut triggered = None;
-    for (idx, (icon, label, outcome)) in buttons.into_iter().enumerate() {
-        let cx = start_x + idx as f32 * (btn_size + gap) + btn_size * 0.5;
-        let btn_rect = Rect::from_center_size(Pos2::new(cx, center_y), Vec2::splat(btn_size));
-        let resp = ui.interact(
-            btn_rect,
-            ui.scope_id()
-                .with(("tg_bubble_quick_action", msg.id.0, idx)),
-            Sense::click(),
-        );
+    let (bubble_rect, row_rect) = buttons.place;
+    let places = corner_button_places(
+        bubble_rect,
+        row_rect,
+        buttons.has_right_layout,
+        buttons.has_share_button,
+        reply_text.size().x.ceil(),
+    );
+    let mut painter = ui.painter().clone();
+    painter.multiply_opacity(opacity);
+    let button = |ui: &mut Ui, index: usize, rect: Rect, label: &str| {
+        let id = ui
+            .scope_id()
+            .with(("tg_bubble_quick_action", msg.id.0, index));
+        let resp = ui.interact(rect, id, Sense::click());
         let accessible = format!("{label} (message {})", msg.id.0);
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone())
@@ -288,47 +277,45 @@ pub fn show_bubble_hover_quick_actions(
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-
-        let alpha = f64::from(opacity);
-        let fill = if resp.hovered() {
-            with_alpha(colors.accent, 0.92 * alpha)
-        } else {
-            with_alpha(colors.bar_bg, 0.92 * alpha)
-        };
-        let fg = if resp.hovered() {
-            with_alpha(Color32::WHITE, alpha)
-        } else {
-            with_alpha(colors.sub_text_fg, alpha)
-        };
-        ui.painter()
-            .circle_filled(btn_rect.center(), btn_size * 0.5, fill);
-        ui.painter().circle_stroke(
-            btn_rect.center(),
-            btn_size * 0.5,
-            Stroke::new(1.0, with_alpha(colors.divider, 0.55 * alpha)),
+        resp
+    };
+    let mut triggered = None;
+    if buttons.reply {
+        let rect = places.reply;
+        let resp = button(ui, 0, rect, "Quick Reply");
+        painted.push(rect);
+        paint_pill(&painter, rect, colors);
+        let left = rect.left() + st::reply_corner_text_padding.left.raw() as f32;
+        let top = rect.center().y - reply_text.size().y / 2.0;
+        painter.galley(
+            Pos2::new(left.round(), top.round()),
+            reply_text,
+            colors.msg_in_date_fg,
         );
-        // Subtle crisp outline on hover.
-        if resp.hovered() {
-            ui.painter().rect_stroke(
-                btn_rect,
-                egui::CornerRadius::same((btn_size * 0.5) as u8),
-                Stroke::new(1.0, with_alpha(Color32::WHITE, 0.25 * alpha)),
-                StrokeKind::Inside,
-            );
-        }
-        tg_app_core::ui_icons::paint_style_tinted(
-            ui.painter(),
-            Rect::from_center_size(btn_rect.center(), Vec2::splat(14.0)),
-            icon,
-            fg,
-        );
-
-        if resp.on_hover_text(label).clicked() {
-            triggered = Some(outcome);
+        if resp.clicked() {
+            triggered = Some(HistoryQuickActionOutcome::Reply(msg.id));
         }
     }
-
+    if buttons.reaction {
+        *reaction = Some(places.reaction);
+    }
     triggered
+}
+
+/// The white pill with its shadow (`Ui::RoundAreaWithShadow`).
+fn paint_pill(painter: &egui::Painter, rect: Rect, colors: &HistoryColors) {
+    let radius = rect.height() / 2.0;
+    BoxShadow::new(BoxShadowStyle {
+        blur_radius: st::reaction_corner_shadow.left.raw() as f32,
+        offset: Point::new(0.0, 0.0),
+        opacity: f32::from(look::named(colors, "shadowFg").a()) / 255.0,
+    })
+    .paint(painter.ctx(), painter, rect, radius);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(radius.round() as u8),
+        look::named(colors, "windowBg"),
+    );
 }
 
 #[cfg(test)]
@@ -337,6 +324,21 @@ mod tests {
     use crate::history::mock::MockHistoryStore;
     use tg_app_core::history::backend::HistoryBackend;
     use tg_app_core::stand_in::types::PeerId;
+
+    #[test]
+    fn the_reaction_is_on_the_side_with_room() {
+        let row = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 100.0));
+        let incoming = Rect::from_min_max(Pos2::new(16.0, 10.0), Pos2::new(200.0, 60.0));
+        let places = corner_button_places(incoming, row, false, false, 33.0);
+        assert_eq!(places.reaction.center(), Pos2::new(207.0, 51.0));
+        assert_eq!(places.reply.center(), Pos2::new(180.0, 8.0));
+        let outgoing = Rect::from_min_max(Pos2::new(400.0, 10.0), Pos2::new(584.0, 60.0));
+        let places = corner_button_places(outgoing, row, true, false, 33.0);
+        assert_eq!(places.reaction.center(), Pos2::new(393.0, 51.0));
+        // A post leaves the room to its share button.
+        let places = corner_button_places(incoming, row, false, true, 33.0);
+        assert_eq!(places.reaction.center().x, 200.0);
+    }
 
     #[test]
     fn resolve_double_click_respects_configured_action() {

@@ -8,7 +8,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// File under `crates/`, how often it names the key, and why it may.
-const ALLOWED: [(&str, usize, &str); 5] = [
+const ALLOWED: [(&str, usize, &str); 6] = [
+    (
+        "tg-ui/src/typed_letters.rs",
+        1,
+        "drops an Escape that was a letter, and reads none",
+    ),
     ("tg-ui/src/over.rs", 3, "the one that hands it out"),
     ("tg-ui/src/key_order.rs", 2, "one frame gets one press"),
     (

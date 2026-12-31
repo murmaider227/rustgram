@@ -851,13 +851,14 @@ fn folders_that_are_not_known_are_not_called_none() {
     }
     backend.set_read_pending(SettingsRead::Folders, true);
     let mut h = folders(backend);
-    assert!(h.query_by_label(strings::FOLDERS_EMPTY).is_none());
     assert!(h.query_by_label(&tr::lng_profile_loading()).is_some());
     h.state_mut()
         .backend
         .set_read_pending(SettingsRead::Folders, false);
     h.run_steps(2);
-    assert!(h.query_by_label(strings::FOLDERS_EMPTY).is_some());
+    assert!(h.query_by_label(&tr::lng_profile_loading()).is_none());
+    let new_folder = tr::lng_filters_create();
+    assert!(h.query_by_label(&new_folder).is_some());
 }
 
 #[test]

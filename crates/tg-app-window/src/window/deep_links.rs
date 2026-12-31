@@ -1017,6 +1017,7 @@ pub fn parse_shared_media_type(value: &str) -> Option<SharedMediaTab> {
         "music" => Some(SharedMediaTab::Music),
         "links" => Some(SharedMediaTab::Links),
         "voice" => Some(SharedMediaTab::Voice),
+        "polls" => Some(SharedMediaTab::Polls),
         _ => None,
     }
 }

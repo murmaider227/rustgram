@@ -3121,6 +3121,7 @@ impl LiveSession {
                 total_voters: 0,
                 explanation: solution,
                 sending: Vec::new(),
+                ..Default::default()
             }),
             options: SendMediaOptions::of(action),
             update_stickersets_order: false,

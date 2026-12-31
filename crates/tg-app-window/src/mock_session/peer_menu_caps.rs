@@ -65,6 +65,11 @@ where
         muted: mute_until.is_some() || profile.muted,
         mute_until,
         silent: DialogsBackend::dialog_notify_sound(backend, peer_id).none,
+        uses_news: kind == PeerMenuKind::Broadcast,
+        can_archive: kind != PeerMenuKind::SavedMessages,
+        archived: DialogsBackend::dialog_by_peer(backend, peer_id)
+            .is_some_and(|dialog| dialog.archived),
+        gifts_available: kind == PeerMenuKind::Broadcast,
         ..PeerMenuCaps::default()
     })
 }

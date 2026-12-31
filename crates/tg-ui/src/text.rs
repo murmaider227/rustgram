@@ -21,10 +21,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Shape,
-    Stroke, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, CursorIcon, Galley, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use tg_style::{FontFlags, font::SUB_SUPER_MULTIPLIER, st};
 use tg_text::{
     EntityInText, EntityType, OffsetMapper, SyntaxTokenKind, TextSelection, TextWithEntities,
@@ -406,11 +403,8 @@ fn layout_job_for_segments(
                 flags = flags.union(FontFlags::ITALIC);
             }
         }
-        let font_size = if flags.is_monospace() {
-            (base_size - 0.5).max(10.0)
-        } else {
-            base_size
-        };
+        // `font->monospace()` keeps the size.
+        let font_size = base_size;
         let mut color = if seg.link.is_some() {
             palette.link_fg
         } else if seg.mono {
@@ -497,6 +491,73 @@ pub fn render_rich_text(
 // ---------------------------------------------------------------------------
 // Full tg-text TextWithEntities layout, rendering, elision, selection & hit-test
 // ---------------------------------------------------------------------------
+
+/// `kDefaultBgOpacity`, `kDefaultOutline1Opacity`, `kDefaultOutline2Opacity` and
+/// `kDefaultOutline3Opacity` of `ui/chat/chat_style.h`.
+const QUOTE_BG_OPACITY: f64 = 0.12;
+const QUOTE_OUTLINE_OPACITY: f64 = 0.9;
+const QUOTE_HEADER_OPACITY: f64 = 0.3;
+const QUOTE_ICON_OPACITY: f64 = 0.6;
+
+static CODE_HEADER: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Gives the word over a code block without a language (`Integration::phraseQuoteHeaderCopy`,
+/// `lng_code_block_header_copy`) in the language of the app. Without it the word is English.
+pub fn set_code_header(label: fn() -> String) {
+    let _ = CODE_HEADER.set(label);
+}
+
+fn code_header_label() -> String {
+    CODE_HEADER
+        .get()
+        .map_or_else(|| "copy".to_owned(), |label| label())
+}
+
+fn style_icon_size(icon: tg_style::Icon) -> Vec2 {
+    icon.scaled_size().map_or(Vec2::splat(12.0), |size| {
+        Vec2::new(size.width as f32, size.height as f32)
+    })
+}
+
+/// The icon in the upper right corner of a quote or a code block.
+fn quote_icon_rect(outer: Rect, style: &QuoteStyle) -> Rect {
+    let size = style_icon_size(style.icon);
+    let left = outer.max.x - style.icon_position.x - size.x;
+    let top = outer.min.y + style.icon_position.y;
+    Rect::from_min_size(Pos2::new(left, top), size)
+}
+
+/// `String::quoteMinWidth`, for a header as wide as `header`.
+fn quote_min_width(style: &QuoteStyle, header: f32) -> f32 {
+    let icon = style_icon_size(style.icon);
+    let at = style.icon_position;
+    let corner = [
+        style.header,
+        style.radius,
+        style.outline,
+        icon.x + at.x,
+        icon.y + at.y,
+    ];
+    let corner = corner.into_iter().fold(0.0, f32::max);
+    let top = style.padding.left + header + style.padding.right.max(at.x + icon.x);
+    top.max(2.0 * corner)
+}
+
+/// The bar at the left with the rounded corners of the whole, and what `fill` paints beside it.
+fn paint_quote(
+    painter: &egui::Painter,
+    outer: Rect,
+    style: &QuoteStyle,
+    bar: Color32,
+    fill: impl FnOnce(&egui::Painter, Rect, CornerRadius),
+) {
+    let radius = CornerRadius::same(style.radius.round().clamp(0.0, 255.0) as u8);
+    let edge = outer.min.x + style.outline;
+    painter
+        .with_clip_rect(outer.with_max_x(edge).intersect(painter.clip_rect()))
+        .rect_filled(outer, radius, bar);
+    fill(painter, outer.with_min_x(edge), radius);
+}
 
 /// Default collapsed blockquote line limit matching tdesktop's `kQuoteCollapsedLines`.
 pub const QUOTE_COLLAPSED_LINES: usize = 3;
@@ -893,7 +954,7 @@ impl LaidOutRichText {
             {
                 result.pre_copy_block = Some(idx);
             }
-            if let Some(toggle_r) = block.toggle_rect
+            if let Some(toggle_r) = block.toggle_rect.map(|rect| rect.expand(4.0))
                 && toggle_r.contains(local_pos)
             {
                 result.blockquote_toggle_block = Some(idx);
@@ -1507,11 +1568,7 @@ pub fn layout_text_with_entities_expanded(
                 }
             }
 
-            let mut font_size = if run.code {
-                (base_size - 0.5).max(10.0)
-            } else {
-                base_size
-            };
+            let mut font_size = base_size;
             if run.sub_or_super && !run.code {
                 font_size = (font_size * SUB_SUPER_MULTIPLIER as f32).round().max(8.0);
             }
@@ -1592,8 +1649,22 @@ pub fn layout_text_with_entities_expanded(
         }
 
         let block_w = if is_pre || is_quote {
+            let header = match &sb.kind {
+                RichBlockKind::Pre { language } if language.is_empty() => code_header_label(),
+                RichBlockKind::Pre { language } => language.clone(),
+                _ => String::new(),
+            };
+            let header_width = if header.is_empty() {
+                0.0
+            } else {
+                let font = font_id_for_flags(base_size, FontFlags::MONOSPACE);
+                let format = TextFormat::simple(font, palette.mono_fg);
+                let job = LayoutJob::single_section(header, format);
+                let header = ctx.fonts_mut(|f| f.layout_job(job));
+                header.size().x + quote_st.header_position.x
+            };
             (galley.size().x + inner_pad.horizontal())
-                .max(options.max_width.min(180.0))
+                .max(quote_min_width(quote_st, header_width))
                 .min(options.max_width)
         } else {
             galley.size().x.min(options.max_width)
@@ -1617,10 +1688,13 @@ pub fn layout_text_with_entities_expanded(
             None
         };
         let toggle_rect = match sb.kind {
-            RichBlockKind::Blockquote { collapsed: true } => Some(Rect::from_min_size(
-                Pos2::new(outer_rect.max.x - 22.0, outer_rect.max.y - 20.0),
-                Vec2::new(20.0, 18.0),
-            )),
+            // `FillQuotePaint`: the arrow in the lower right corner.
+            RichBlockKind::Blockquote { collapsed: true } => {
+                let size = style_icon_size(quote_st.expand);
+                let corner = quote_st.expand_position;
+                let at = outer_rect.max - Vec2::new(corner.x, corner.y) - size;
+                Some(Rect::from_min_size(at, size))
+            }
             _ => None,
         };
 
@@ -1984,152 +2058,67 @@ fn render_entity_text_cached(
             match &block.kind {
                 RichBlockKind::Normal => {}
                 RichBlockKind::Pre { language } => {
+                    // `EnsurePreCache`, `ValidateQuotePaintCache` and `FillQuotePaint`.
                     let q = &options.pre_style;
-                    let radius = q.radius.max(4.0).round().clamp(0.0, 255.0) as u8;
-                    let outline_w = q.outline.max(3.0);
+                    let mono = palette.mono_fg;
                     let bg = options
                         .pre_bg
-                        .unwrap_or_else(|| with_alpha(palette.mono_fg, 0.10));
-                    let bar_col = options.pre_outline.unwrap_or(palette.mono_fg);
-
-                    painter.rect_filled(outer, CornerRadius::same(radius), bg);
-                    // Left accent bar clipped cleanly with left rounded corners.
-                    let bar_rect =
-                        Rect::from_min_size(outer.min, Vec2::new(outline_w, outer.height()));
-                    painter.rect_filled(
-                        bar_rect,
-                        CornerRadius {
-                            nw: radius,
-                            sw: radius,
-                            ne: 0,
-                            se: 0,
-                        },
-                        bar_col,
-                    );
-
-                    // Optional header strip with language label and copy icon.
-                    if let Some(hdr) = block.header_rect {
-                        let hdr_s = hdr.translate(offset);
-                        painter.rect_filled(
-                            hdr_s,
-                            CornerRadius {
-                                nw: radius,
-                                ne: radius,
-                                sw: 0,
-                                se: 0,
-                            },
-                            with_alpha(bar_col, 0.08),
-                        );
+                        .unwrap_or_else(|| with_alpha(mono, QUOTE_BG_OPACITY));
+                    let bar = options.pre_outline.unwrap_or(mono);
+                    let bar = with_alpha(bar, QUOTE_OUTLINE_OPACITY);
+                    let header = block.header_rect.map(|rect| rect.translate(offset));
+                    let body_top = header.map_or(outer.min.y, |rect| rect.max.y);
+                    paint_quote(painter, outer, q, bar, |painter, body, radius| {
+                        let top = body.with_max_y(body_top);
+                        painter
+                            .with_clip_rect(top.intersect(painter.clip_rect()))
+                            .rect_filled(outer, radius, with_alpha(mono, QUOTE_HEADER_OPACITY));
+                        let rest = body.with_min_y(body_top);
+                        painter
+                            .with_clip_rect(rest.intersect(painter.clip_rect()))
+                            .rect_filled(outer, radius, bg);
+                    });
+                    let icon = quote_icon_rect(outer, q);
+                    if let Some(header) = header {
                         let label = if language.is_empty() {
-                            "code"
+                            code_header_label()
                         } else {
-                            language.as_str()
+                            language.clone()
                         };
-                        painter.text(
-                            Pos2::new(
-                                hdr_s.min.x + q.header_position.x.max(10.0),
-                                hdr_s.center().y,
-                            ),
-                            Align2::LEFT_CENTER,
-                            label,
-                            font_id_for_flags(
-                                (style.font.size - 1.5).max(10.0),
-                                FontFlags::MONOSPACE,
-                            ),
-                            with_alpha(palette.mono_fg, 0.85),
-                        );
+                        let at = header.min + Vec2::new(q.header_position.x, q.header_position.y);
+                        let font = font_id_for_flags(style.font.size, FontFlags::MONOSPACE);
+                        let mut job =
+                            LayoutJob::single_section(label, TextFormat::simple(font, mono));
+                        job.wrap = TextWrapping::truncate_at_width((icon.min.x - at.x).max(1.0));
+                        let label = painter.layout_job(job);
+                        painter.galley(at, label, mono);
                     }
-
-                    if let Some(copy_r) = block.copy_rect {
-                        let cr = copy_r.translate(offset);
-                        let icon_rect = Rect::from_center_size(cr.center(), Vec2::splat(13.0));
-                        let painted = paint_style_icon(
-                            painter,
-                            icon_rect,
-                            q.icon,
-                            &tg_style::DefaultPaletteResolver,
-                            Some(with_alpha(palette.mono_fg, 0.75)),
-                        );
-                        if !painted {
-                            let s = Stroke::new(1.1, with_alpha(palette.mono_fg, 0.75));
-                            painter.rect_stroke(
-                                Rect::from_center_size(cr.center(), Vec2::splat(9.0)),
-                                CornerRadius::same(1),
-                                s,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
+                    if block.copy_rect.is_some() {
+                        let color = with_alpha(mono, QUOTE_ICON_OPACITY);
+                        let colors = &tg_style::DefaultPaletteResolver;
+                        paint_style_icon(painter, icon, q.icon, colors, Some(color));
                     }
                 }
                 RichBlockKind::Blockquote { collapsed } => {
                     let q = &options.blockquote_style;
-                    let radius = q.radius.max(4.0).round().clamp(0.0, 255.0) as u8;
-                    let outline_w = q.outline.max(3.0);
-                    let bar_col = options.quote_outline.unwrap_or(palette.link_fg);
+                    let color = options.quote_outline.unwrap_or(palette.link_fg);
                     let bg = options
                         .quote_bg
-                        .unwrap_or_else(|| with_alpha(bar_col, 0.10));
-
-                    painter.rect_filled(outer, CornerRadius::same(radius), bg);
-                    let bar_rect =
-                        Rect::from_min_size(outer.min, Vec2::new(outline_w, outer.height()));
-                    painter.rect_filled(
-                        bar_rect,
-                        CornerRadius {
-                            nw: radius,
-                            sw: radius,
-                            ne: 0,
-                            se: 0,
-                        },
-                        bar_col,
-                    );
-
-                    // Top-right mini quote icon (`st::history_text_style.blockquote.icon`).
-                    let quote_icon_rect = Rect::from_min_size(
-                        Pos2::new(outer.max.x - 16.0, outer.min.y + q.icon_position.y.max(4.0)),
-                        Vec2::splat(12.0),
-                    );
-                    let painted = paint_style_icon(
-                        painter,
-                        quote_icon_rect,
-                        q.icon,
-                        &tg_style::DefaultPaletteResolver,
-                        Some(with_alpha(bar_col, 0.7)),
-                    );
-                    if !painted {
-                        painter.text(
-                            quote_icon_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "”",
-                            FontId::proportional(14.0),
-                            with_alpha(bar_col, 0.75),
-                        );
-                    }
-
-                    // Expand/collapse chevron for collapsible blockquotes.
-                    if *collapsed && let Some(tr) = block.toggle_rect {
-                        let tr_s = tr.translate(offset);
+                        .unwrap_or_else(|| with_alpha(color, QUOTE_BG_OPACITY));
+                    let bar = with_alpha(color, QUOTE_OUTLINE_OPACITY);
+                    paint_quote(painter, outer, q, bar, |painter, body, radius| {
+                        painter
+                            .with_clip_rect(body.intersect(painter.clip_rect()))
+                            .rect_filled(outer, radius, bg);
+                    });
+                    let colors = &tg_style::DefaultPaletteResolver;
+                    let icon = quote_icon_rect(outer, q);
+                    paint_style_icon(painter, icon, q.icon, colors, Some(color));
+                    if *collapsed && let Some(toggle) = block.toggle_rect {
                         let expanded = expanded_quotes.contains(&idx);
-                        let chevron = if expanded { q.collapse } else { q.expand };
-                        let painted = paint_style_icon(
-                            painter,
-                            Rect::from_center_size(tr_s.center(), Vec2::splat(11.0)),
-                            chevron,
-                            &tg_style::DefaultPaletteResolver,
-                            Some(bar_col),
-                        );
-                        if !painted {
-                            let c = tr_s.center();
-                            let dy = if expanded { -2.0 } else { 2.0 };
-                            painter.add(Shape::line(
-                                vec![
-                                    Pos2::new(c.x - 4.0, c.y - dy),
-                                    Pos2::new(c.x, c.y + dy),
-                                    Pos2::new(c.x + 4.0, c.y - dy),
-                                ],
-                                Stroke::new(1.5, bar_col),
-                            ));
-                        }
+                        let arrow = if expanded { q.collapse } else { q.expand };
+                        let place = toggle.translate(offset);
+                        paint_style_icon(painter, place, arrow, colors, Some(color));
                     }
                 }
             }

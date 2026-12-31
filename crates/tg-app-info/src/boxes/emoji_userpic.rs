@@ -15,6 +15,9 @@ use egui::{
     Vec2, WidgetInfo,
 };
 use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, DefaultEmojiCatalogKind};
+use tg_app_core::core_types::dto::contacts_extras::{
+    ContactProfilePhotoMode, ContactProfilePhotoUpload,
+};
 use tg_app_core::history::backend::ListState;
 use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
@@ -167,6 +170,8 @@ pub struct EmojiUserpicBoxState {
     pub custom_emoji_id_input: String,
     /// Submission error message, if any.
     pub error: Option<String>,
+    /// The picture is for a contact, not of the peer itself.
+    contact: Option<ContactProfilePhotoMode>,
 }
 
 impl EmojiUserpicBoxState {
@@ -199,7 +204,21 @@ impl EmojiUserpicBoxState {
             selected_stop: 0,
             custom_emoji_id_input: String::new(),
             error: None,
+            contact: None,
         }
+    }
+
+    /// The picture is for a contact: suggested to them, or seen only by the own account.
+    #[must_use]
+    pub fn for_contact(mut self, mode: ContactProfilePhotoMode) -> Self {
+        self.contact = Some(mode);
+        self
+    }
+
+    /// What the picture is for when it is not of the peer itself.
+    #[must_use]
+    pub const fn contact_mode(&self) -> Option<ContactProfilePhotoMode> {
+        self.contact
     }
 
     /// Creates an Emoji Userpic Builder and immediately loads the server default emoji catalog
@@ -352,7 +371,20 @@ impl EmojiUserpicBoxState {
                 return Err(err);
             }
         };
-        match backend.upload_emoji_userpic(self.peer_id, req) {
+        let sent = match self.contact {
+            Some(mode) => {
+                let photo = ContactProfilePhotoUpload {
+                    mode,
+                    emoji_markup: Some(req),
+                    ..ContactProfilePhotoUpload::clear_personal()
+                };
+                backend
+                    .start_contact_photo(self.peer_id, photo, "")
+                    .map(drop)
+            }
+            None => backend.upload_emoji_userpic(self.peer_id, req),
+        };
+        match sent {
             Ok(()) => {
                 self.error = None;
                 Ok(())

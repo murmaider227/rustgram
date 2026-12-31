@@ -38,7 +38,7 @@ mod screenshots;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{Align, Frame, Layout, Margin, Pos2, RichText, Ui, Vec2};
+use egui::{Pos2, Ui, Vec2};
 use tg_api::error::{ApiError, LoginErrorKind};
 use tg_api::invoker::{InvokeResult, Invoker};
 use tg_api::login::{
@@ -49,6 +49,7 @@ use tg_api::types::ApiCredentials;
 use tg_data::TimeId;
 use tg_lang::{hardcoded, tr};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
+use tg_ui::style::{FlatLabelStyle, px};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::IconButton;
 use tokio::sync::broadcast;
@@ -65,8 +66,8 @@ use crate::intro::qr::{QrStepAction, QrStepState};
 use crate::intro::signup::{SignupStepAction, SignupStepState};
 use crate::intro::start::{StartStepAction, StartStepState};
 use crate::intro::style::{
-    CoverTransition, INTRO_COVER_HEIGHT, INTRO_NEXT_TOP, INTRO_STEP_WIDTH, TgforkIconCache,
-    link_button, paint_intro_cover,
+    CoverTransition, LabelSide, StepPlace, TgforkIconCache, colored_step_label, paint_intro_cover,
+    step_button, step_button_width, step_error, step_link,
 };
 use tg_app_core::core_types::window_types::{SlideAnimation, SlideDirection};
 use tg_app_core::stand_in::backend::Backend;
@@ -535,6 +536,8 @@ pub struct IntroWidget {
     is_second_login: bool,
     /// When its QR code was asked for the last time.
     first_qr_asked: Option<Instant>,
+    /// See [`Self::set_test_mode`].
+    is_test_mode: bool,
     /// Phone step view state (country picker + phone formatting).
     pub phone: PhoneStepState,
     /// Code step view state (segmented digit input + call timer).
@@ -663,6 +666,7 @@ impl IntroWidget {
             start: StartStepState::new(),
             is_second_login: false,
             first_qr_asked: None,
+            is_test_mode: false,
             phone: PhoneStepState::new("US"),
             code: CodeStepState::new(),
             password: PasswordStepState::new(),
@@ -678,6 +682,11 @@ impl IntroWidget {
             password_news: None,
             work: login_work::LoginQueue::default(),
         }
+    }
+
+    /// The login goes to the test servers: the pages say so (`Intro::Widget::_testModeLabel`).
+    pub fn set_test_mode(&mut self, is_test_mode: bool) {
+        self.is_test_mode = is_test_mode;
     }
 
     /// Returns a reference to the underlying `tg_api::LoginStateMachine`.
@@ -1503,7 +1512,7 @@ impl IntroWidget {
 
         // Paint top welcome cover when visible (`Step::paintCover`).
         if cover_vis > 0.001 {
-            paint_intro_cover(ui, rect, cover_vis, &mut self.icon_cache);
+            paint_intro_cover(ui, rect, cover_vis, &mut self.icon_cache, palette);
         }
 
         // Escape navigates back when no modal is open (`Intro::Widget::keyPressEvent`).
@@ -1525,45 +1534,31 @@ impl IntroWidget {
             return None;
         }
 
-        // Top controls bar: Back on the left, Settings on the right (`introSettingsSkip = 10px`).
-        let controls_top = INTRO_COVER_HEIGHT * cover_vis;
-        let top_bar_rect = egui::Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + controls_top),
-            Vec2::new(rect.width(), 44.0),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(top_bar_rect), |ui| {
-            Frame::NONE
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    if self.is_waiting() {
-                        let size = Vec2::splat(18.0);
-                        let place = egui::Rect::from_center_size(top_bar_rect.center(), size);
-                        let color = palette.window_active_text_fg;
-                        ui.place(place, egui::Spinner::new().size(18.0).color(color));
-                    }
-                    ui.horizontal(|ui| {
-                        if !has_cover {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let settings_btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(tr::lng_menu_settings().to_uppercase())
-                                            .size(12.5)
-                                            .strong()
-                                            .color(palette.window_active_text_fg),
-                                    )
-                                    .frame(false),
-                                );
-                                if settings_btn.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if settings_btn.clicked() {
-                                    emitted = Some(IntroAction::OpenSettings);
-                                }
-                            });
-                        }
-                    });
-                });
-        });
+        // Settings on the right, "Test Mode" beside it (`Widget::updateControlsGeometry`).
+        let controls_top = (px(st::intro_cover_height) * cover_vis).round();
+        if self.is_waiting() {
+            let size = Vec2::splat(18.0);
+            let center = Pos2::new(rect.center().x, rect.top() + controls_top + 28.0);
+            let color = palette.window_active_text_fg;
+            let spinner = egui::Spinner::new().size(18.0).color(color);
+            ui.place(egui::Rect::from_center_size(center, size), spinner);
+        }
+        if !has_cover {
+            let skip = px(st::intro_settings_skip);
+            let style = &st::default_box_button;
+            let label = tr::lng_menu_settings();
+            let width = step_button_width(ui, &label, style, true, palette);
+            let corner = Pos2::new(
+                (rect.right() - skip - width).round(),
+                rect.top() + controls_top + skip,
+            );
+            if step_button(ui, corner, &label, style, true, palette).clicked() {
+                emitted = Some(IntroAction::OpenSettings);
+            }
+            if self.is_test_mode {
+                self.show_test_mode_label(ui, corner, palette);
+            }
+        }
 
         if can_back {
             let style = &st::intro_back_button;
@@ -1584,34 +1579,16 @@ impl IntroWidget {
             }
         }
 
-        // Centered step card (`st::introStepWidth = 380px`).
-        let card_width = INTRO_STEP_WIDTH.min(rect.width() - 40.0).max(260.0);
-        let top_margin = if has_cover {
-            (INTRO_COVER_HEIGHT * cover_vis + 26.0).max(40.0)
-        } else if step == IntroStep::Qr {
-            ((rect.height() - 420.0) * 0.45).max(54.0)
+        let place = StepPlace::new(rect, has_cover, slide_offset);
+        let step_rect = if has_cover {
+            rect
         } else {
-            ((rect.height() - 360.0) * 0.38).max(76.0)
+            // What is left below the cover while it moves away.
+            rect.with_min_y(rect.top() + controls_top)
         };
-        let center_x = rect.center().x + slide_offset;
-        let card_rect = egui::Rect::from_min_size(
-            Pos2::new(center_x - card_width * 0.5, rect.top() + top_margin),
-            Vec2::new(card_width, (rect.height() - top_margin - 20.0).max(260.0)),
-        );
-
-        let inner_width = if has_cover {
-            card_width
-        } else {
-            card_width.min(300.0)
-        };
-        let inner_rect = egui::Rect::from_min_size(
-            Pos2::new(card_rect.center().x - inner_width * 0.5, card_rect.top()),
-            Vec2::new(inner_width, card_rect.height()),
-        );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-            ui.set_width(inner_width);
-            self.render_active_step(ui, inner_width, now, palette);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.shrink_clip_rect(step_rect);
+            self.render_active_step(ui, &place, now, palette);
         });
 
         // Unconfirmed auth denied security modal (`UnconfirmedAuthDeniedBox`)
@@ -1635,25 +1612,53 @@ impl IntroWidget {
         emitted
     }
 
-    fn render_active_step(&mut self, ui: &mut Ui, width: f32, now: Instant, palette: &Palette) {
+    fn show_test_mode_label(&self, ui: &mut Ui, settings: Pos2, palette: &Palette) {
+        const TEST_MODE: &str = "Test Mode";
+        let label = FlatLabelStyle::from_tg(&st::default_flat_label, palette);
+        let font = label.style.font.font_id();
+        let color = palette.window_sub_text_fg;
+        let size = ui
+            .painter()
+            .layout_no_wrap(TEST_MODE.to_owned(), font, color)
+            .size();
+        let height = px(st::default_box_button.height);
+        let corner = Pos2::new(
+            (settings.x - px(st::intro_settings_skip) - size.x).round(),
+            settings.y + ((height - size.y) / 2.0).floor(),
+        );
+        colored_step_label(
+            ui,
+            corner,
+            LabelSide::Left,
+            f32::INFINITY,
+            TEST_MODE,
+            &st::default_flat_label,
+            color,
+            palette,
+        );
+    }
+
+    fn render_active_step(
+        &mut self,
+        ui: &mut Ui,
+        place: &StepPlace,
+        now: Instant,
+        palette: &Palette,
+    ) {
         let ctx = ui.ctx().clone();
         match self.login.step().clone() {
             // The QR code of a second login is on its way: the phone number can be typed already.
             LoginStep::Start { .. } if self.is_second_login => {
-                ui.add_space(INTRO_NEXT_TOP);
-                ui.vertical_centered(|ui| {
-                    if !self.error.is_empty() {
-                        let error = RichText::new(&self.error).color(palette.attention_fg);
-                        ui.label(error);
-                        ui.add_space(12.0);
-                    }
-                    if link_button(ui, &tr::lng_intro_qr_phone(), palette).clicked() {
-                        self.switch_to_phone();
-                    }
-                });
+                let error = place.center(st::intro_qr_error_top);
+                step_error(ui, error, LabelSide::Center, &self.error, palette);
+                let link = place.center(st::intro_qr_skip_top);
+                let label = tr::lng_intro_qr_phone();
+                if step_link(ui, link, LabelSide::Center, &label, palette).clicked() {
+                    self.switch_to_phone();
+                }
             }
             LoginStep::Start { .. } => {
-                if let Some(act) = self.start.show(ui, width, palette) {
+                if let Some(act) = self.start.show(ui, place, palette) {
                     match act {
                         StartStepAction::StartMessaging => {
                             self.send(LoginRequest::StartQr, now, &ctx);
@@ -1674,7 +1679,7 @@ impl IntroWidget {
                 let err = self.error.clone();
                 if let Some(act) = self.qr.show(
                     ui,
-                    width,
+                    place,
                     &qr_state,
                     &err,
                     now,
@@ -1706,7 +1711,7 @@ impl IntroWidget {
             }
             LoginStep::PhoneInput => {
                 let err = self.error.clone();
-                if let Some(act) = self.phone.show(ui, width, &err, now, palette) {
+                if let Some(act) = self.phone.show(ui, place, &err, now, palette) {
                     match act {
                         PhoneStepAction::Submit(phone) => {
                             self.send(LoginRequest::Phone(phone), now, &ctx);
@@ -1720,7 +1725,7 @@ impl IntroWidget {
             LoginStep::EmailSetup { .. } => {
                 let err = self.error.clone();
                 if let Some(EmailStepAction::Submit(email)) =
-                    self.email.show(ui, width, &err, now, palette)
+                    self.email.show(ui, place, &err, now, palette)
                 {
                     self.send(LoginRequest::Email(email), now, &ctx);
                 }
@@ -1736,7 +1741,7 @@ impl IntroWidget {
                 let err = self.error.clone();
                 if let Some(CodeStepAction::SubmitCode(code)) = self.code.show(
                     ui,
-                    width,
+                    place,
                     &formatted,
                     &delivery,
                     code_length,
@@ -1756,7 +1761,7 @@ impl IntroWidget {
                 let err = self.error.clone();
                 if let Some(act) = self.code.show(
                     ui,
-                    width,
+                    place,
                     &formatted,
                     &delivery,
                     code_state.code_length,
@@ -1791,7 +1796,7 @@ impl IntroWidget {
                 let err = self.error.clone();
                 if let Some(act) =
                     self.password
-                        .show(ui, width, &password_state, &mode, &err, now, palette)
+                        .show(ui, place, &password_state, &mode, &err, now, palette)
                 {
                     match act {
                         PasswordStepAction::SubmitPassword(pwd) => {
@@ -1828,7 +1833,7 @@ impl IntroWidget {
                 let err = self.error.clone();
                 if let Some(act) = self.signup.show(
                     ui,
-                    width,
+                    place,
                     terms_of_service.as_ref(),
                     terms_accepted,
                     &err,

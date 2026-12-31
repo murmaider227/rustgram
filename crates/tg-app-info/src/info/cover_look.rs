@@ -104,14 +104,19 @@ impl CoverInk {
 }
 
 /// `TopBar::paintEvent`: one colour, or `CreateTopBgGradient` (the inner colour behind the photo).
-pub(super) fn paint_background(painter: &Painter, rect: Rect, look: &CoverLook, night: bool) {
+pub(super) fn paint_background(
+    painter: &Painter,
+    (rect, corners): (Rect, CornerRadius),
+    look: &CoverLook,
+    night: bool,
+) {
     let (edge, inner) = match (look.worn, look.colors(night)) {
         (Some(worn), _) => (worn.edge, Some(worn.center)),
         (None, Some(set)) => (set.bg[0], set.bg.get(1).copied()),
         (None, None) => return,
     };
     let edge = rgb(edge);
-    painter.rect_filled(rect, CornerRadius::ZERO, edge);
+    painter.rect_filled(rect, corners, edge);
     let Some(inner) = inner else {
         return;
     };

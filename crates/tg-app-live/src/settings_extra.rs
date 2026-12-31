@@ -18,7 +18,7 @@ use tg_data::{PeerId as DataPeerId, Session, UserId};
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::bridge::LiveBridgeState;
-use crate::convert::{format_date_time, peer_display_title};
+use crate::convert::{format_dialogs_date_at, now_unix_i32, peer_display_title};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use crate::settings_reads::ReadTicket;
@@ -135,7 +135,7 @@ fn web_authorization_from_tl(
         region: entry.region,
         date_created: entry.date_created,
         date_active: entry.active_time,
-        active_time: format_date_time(entry.active_time),
+        active_time: format_dialogs_date_at(entry.active_time, now_unix_i32()),
     }
 }
 

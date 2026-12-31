@@ -9,13 +9,33 @@ use egui::{Align2, Area, CornerRadius, Id, Order, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::anim::{SimpleAnimation, Transition, interpolate_f32, with_alpha};
 use crate::effects::InfiniteRadialAnimation;
-use crate::painter::{BoxShadow, RoundRect};
+use crate::painter::BoxShadow;
 use crate::style::{
     BoxStyle, IconButtonStyle, InfiniteRadialAnimationStyle, ScrollAreaStyle, constants,
 };
 use crate::theme::Colors;
 use crate::widgets::buttons::{IconButton, IconKind, RoundButton};
 use crate::widgets::scroll_area::TgScrollArea;
+
+fn window_body_key() -> Id {
+    Id::unique("tg_window_body")
+}
+
+/// Tells the boxes where the window is without its title bar: layers are children of that part
+/// (`Window::MainWindow::bodyWidget`).
+pub fn set_window_body(ctx: &egui::Context, body: Rect) {
+    ctx.data_mut(|d| d.insert_temp(window_body_key(), body));
+}
+
+/// The part of the window that boxes cover and stand in the middle of.
+#[must_use]
+pub fn window_body(ctx: &egui::Context) -> Rect {
+    let window = ctx.content_rect();
+    let body = ctx.data(|d| d.get_temp::<Rect>(window_body_key()));
+    // One that was told for another size of the window is no use.
+    body.filter(|body| window.expand(1.0).contains_rect(*body))
+        .unwrap_or(window)
+}
 
 /// Visual variant of a box footer button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,7 +182,9 @@ impl LayerStack {
     pub fn push(&mut self, ctx: &egui::Context, modal: BoxModal, style: &BoxStyle) {
         let now = ctx.input(|i| i.time);
         let mut enter_anim = SimpleAnimation::new();
-        enter_anim.start(now, 0.0, 1.0, style.duration_ms, Transition::EaseOutCirc);
+        // A box over another one stands in its place at once (`LayerStackWidget::pushLayer`).
+        let from = if self.entries.is_empty() { 0.0 } else { 1.0 };
+        enter_anim.start(now, from, 1.0, style.duration_ms, Transition::EaseOutCirc);
         if self.entries.is_empty() {
             self.backdrop_anim
                 .change(now, 1.0, style.duration_ms, Transition::EaseOutCirc);
@@ -247,11 +269,7 @@ impl LayerStack {
             .fixed_pos(bounds.min)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(bounds.size(), Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::ZERO,
-                    with_alpha(style.layer_bg, backdrop_opacity),
-                );
+                crate::dim::dim(ui.painter(), rect, backdrop_opacity as f32);
                 if resp.clicked() {
                     outside_clicked = true;
                 }
@@ -266,13 +284,18 @@ impl LayerStack {
         let current_frame = ctx.cumulative_frame_nr();
         let mut box_rect = Rect::NOTHING;
 
-        // Render stacked boxes from bottom to top; only top is interactive.
+        // Only the top box is drawn, those under it are hidden (`LayerStackWidget::pushLayer`), but
+        // not on the frame that only measures a new one.
+        let top_id = Id::unique(("tg_layer_box", top_idx, &self.entries[top_idx].modal.id));
+        let top_is_measured = ctx.memory(|m| m.area_rect(top_id).is_some());
         for (idx, entry) in self.entries.iter_mut().enumerate() {
             let is_top = idx == top_idx;
             let over = crate::over::Over::page(ctx, ("tg_layer_stack", idx, &entry.modal.id));
             if is_top {
                 step_back = over.back();
                 outside_clicked = over.beside(outside_clicked);
+            } else if top_is_measured {
+                continue;
             }
             let progress = entry.enter_anim.sample(now, 1.0);
             if entry.enter_anim.animating() {
@@ -473,9 +496,7 @@ impl LayerStack {
                         frame_start,
                         Vec2::new(box_w, inner_resp.rect.height()),
                     );
-                    if is_top {
-                        box_rect = final_rect;
-                    }
+                    box_rect = final_rect;
 
                     // Draw rounded white card & blurred shadow behind the widgets.
                     let bg_shape = egui::Shape::rect_filled(
@@ -485,7 +506,6 @@ impl LayerStack {
                     );
                     ui.painter().set(bg_idx, bg_shape);
 
-                    // Paint subtle border + shadow on lower stacked card dim if not top.
                     BoxShadow::new(style.shadow).paint_with_opacity(
                         ctx,
                         &shadow_painter,
@@ -493,10 +513,6 @@ impl LayerStack {
                         style.radius,
                         style.shadow.opacity * opacity * 0.45,
                     );
-                    if !is_top {
-                        RoundRect::new(style.radius, with_alpha(style.layer_bg, 0.35))
-                            .paint(ui.painter(), final_rect);
-                    }
                 });
         }
 

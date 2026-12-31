@@ -22,7 +22,6 @@ use tg_app::calls::theme::CallPalette;
 use tg_app::chat_helpers::mock::MockChatHelpersBackend;
 use tg_app::chat_helpers::stickers_list_widget::{StickersListEvent, StickersListWidget};
 use tg_app::history::HISTORY_TOP_BAR_HEIGHT;
-use tg_app::history::HistoryWidget;
 use tg_app::history::backend::{
     ContactStatusBanner, HistoryBackend, HistoryPeerInfo, MessageReactionsPage, ReactionCounter,
     ReactionPeerEntry,
@@ -32,10 +31,12 @@ use tg_app::history::bars::{
     paint_contact_status_bar, paint_top_bar,
 };
 use tg_app::history::mock::MockHistoryStore;
+use tg_app::history::peer_menu::PeerMenuCommand;
 use tg_app::history::sponsored::{
     SPONSORED_BANNER_HEIGHT, compute_sponsored_header_layout, paint_sponsored_banner,
 };
 use tg_app::history::theme::HistoryColors;
+use tg_app::history::{HistoryAction, HistoryWidget};
 use tg_app::info::reactions_list::{ReactionsListAction, ReactionsListWidget};
 use tg_app::live::ErasedRpcClient;
 use tg_app::stand_in::theme::Palette;
@@ -607,6 +608,7 @@ fn contact_status_bar_add_contact_report_spam_and_dismiss_flows() {
     struct State {
         backend: MockHistoryStore,
         widget: HistoryWidget,
+        actions: Vec<HistoryAction>,
     }
     let widget = HistoryWidget::new();
     let backend = MockHistoryStore::new();
@@ -623,7 +625,7 @@ fn contact_status_bar_add_contact_report_spam_and_dismiss_flows() {
             move |ui, st: &mut State| {
                 let palette = Palette::day();
                 let strings = tg_app::stand_in::strings::EnglishStrings;
-                let _ = st.widget.show_with_backend(
+                let action = st.widget.show_with_backend(
                     ui,
                     peer_id,
                     &mut st.backend,
@@ -633,24 +635,27 @@ fn contact_status_bar_add_contact_report_spam_and_dismiss_flows() {
                     &palette,
                     &strings,
                 );
+                st.actions.extend(action);
             },
-            State { backend, widget },
+            State {
+                backend,
+                widget,
+                actions: Vec::new(),
+            },
         );
     harness.step();
 
-    // Flow A: Add contact -> calls HistoryBackend::accept_contact (WP-66) and clears banner.
+    // Flow A: Add contact -> asks the window for the box with the name; nothing is sent before it.
     harness.get_by_label("Add contact").click();
     harness.step();
-    assert_eq!(harness.state().backend.accepted_contacts(), &[peer_id]);
-    assert!(
-        harness
-            .state()
-            .backend
-            .peer_info(peer_id)
-            .expect("peer")
-            .contact_status
-            .is_none()
-    );
+    assert!(harness.state().actions.iter().any(|action| matches!(
+        action,
+        HistoryAction::PeerMenu {
+            command: PeerMenuCommand::AddContact,
+            ..
+        }
+    )));
+    assert!(harness.state().backend.accepted_contacts().is_empty());
 
     // Flow B: Report Spam -> inline destructive confirmation -> Cancel does NOT report -> Report calls report_spam.
     harness.state_mut().backend.set_contact_status(

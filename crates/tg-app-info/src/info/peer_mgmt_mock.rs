@@ -61,6 +61,8 @@ pub struct PeerManagementMockStore {
     pub contact_notes: HashMap<PeerId, tg_text::TextWithEntities>,
     /// WP-66 audit log of deleted contacts (`contacts.deleteContacts`).
     pub deleted_contacts: Vec<PeerId>,
+    /// Contacts that were shared: whose, where to, and the comment.
+    pub shared_contacts: Vec<(PeerId, Vec<PeerId>, String)>,
     /// WP-66 audit log of deleted own profile photo IDs (`photos.deletePhotos`).
     pub deleted_profile_photos: Vec<i64>,
     /// WP-66 audit log of uploaded/suggested/cleared contact profile photos.
@@ -514,6 +516,7 @@ impl PeerManagementMockStore {
             gigagroup_conversions: Vec::new(),
             contact_notes,
             deleted_contacts: Vec::new(),
+            shared_contacts: Vec::new(),
             deleted_profile_photos: Vec::new(),
             uploaded_contact_photos: Vec::new(),
             contact_token_seq: Arc::new(AtomicU32::new(0)),

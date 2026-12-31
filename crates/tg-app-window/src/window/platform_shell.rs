@@ -14,6 +14,7 @@ use tg_platform::taskbar_buttons::{
 };
 
 use crate::window::chat_preview::FramelessTitleBarState;
+use crate::window::round_corners::{RoundCorners, window_has_round_corners};
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_media::media::player_bar::AudioPlayerBar;
 
@@ -34,7 +35,13 @@ pub fn apply_initial_viewport_frame(
     has_crash_recovery: bool,
 ) -> ViewportBuilder {
     let use_frameless = should_use_frameless(native_window_frame, has_crash_recovery);
-    viewport.with_decorations(!use_frameless)
+    let viewport = viewport.with_decorations(!use_frameless);
+    if use_frameless && window_has_round_corners() {
+        // `Qt::WA_TranslucentBackground`: something is seen behind the rounded corners.
+        viewport.with_transparent(true)
+    } else {
+        viewport
+    }
 }
 
 /// Extracts the Win32 `HWND` (`isize`) from an `eframe::Frame` using `raw-window-handle`.
@@ -94,6 +101,7 @@ pub struct PlatformWindowShell<
 > {
     frame_backend: F,
     title_bar: FramelessTitleBarState,
+    round_corners: RoundCorners,
     taskbar_buttons: Option<TaskbarButtonsController<T>>,
     last_dark_mode: Option<bool>,
     last_frameless: Option<bool>,
@@ -123,6 +131,7 @@ impl PlatformWindowShell<Win32WindowFrameBackend, Win32TaskbarButtonsBackend> {
         Self {
             frame_backend: Win32WindowFrameBackend,
             title_bar: FramelessTitleBarState::default(),
+            round_corners: RoundCorners::default(),
             taskbar_buttons,
             last_dark_mode: None,
             last_frameless: None,
@@ -138,6 +147,7 @@ impl<F: WindowFrameBackend, T: TaskbarButtonsBackend> PlatformWindowShell<F, T> 
         Self {
             frame_backend,
             title_bar: FramelessTitleBarState::default(),
+            round_corners: RoundCorners::default(),
             taskbar_buttons: taskbar_backend.map(TaskbarButtonsController::new),
             last_dark_mode: None,
             last_frameless: None,
@@ -227,6 +237,7 @@ impl<F: WindowFrameBackend, T: TaskbarButtonsBackend> PlatformWindowShell<F, T> 
             .show(ui, |ui| {
                 self.title_bar.show_title_bar(ui, title, palette);
             });
+        self.round_corners.paint(ui.ctx());
         true
     }
 

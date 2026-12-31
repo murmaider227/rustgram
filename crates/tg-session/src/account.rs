@@ -2267,6 +2267,12 @@ impl AccountManager {
         Ok(destroy_result)
     }
 
+    /// Servers a new account starts on: the test servers when the app runs with `-testmode`.
+    #[must_use]
+    pub const fn default_environment(&self) -> Environment {
+        self.options.default_environment
+    }
+
     /// Adds and activates a new account slot (`Main::Domain::addActivated`), returning its index.
     pub fn add_account(&mut self, environment: Environment) -> Result<i32> {
         let index = self.domain.add_activated(environment)?;

@@ -323,7 +323,6 @@ impl CallPanelState {
                     photo_radius,
                     call.peer.avatar_color,
                     &call.peer.initials,
-                    photo_radius * 0.70,
                 );
             }
 
@@ -1171,7 +1170,6 @@ fn paint_incoming_video_backdrop(
         Pos2::new(rect.center().x, rect.center().y - 18.0),
         62.0,
         &call.peer,
-        40.0,
     );
     painter.text(
         Pos2::new(rect.center().x, rect.center().y + 68.0),
@@ -1249,7 +1247,7 @@ mod tests_photo {
         let person = backend.active_call().expect("a call").peer.clone();
         let written = || {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_peer_avatar(ui.painter(), Pos2::new(40.0, 40.0), 19.0, &person, 13.0);
+                paint_peer_avatar(ui.painter(), Pos2::new(40.0, 40.0), 19.0, &person);
             });
             out.textures_delta.clear();
             let is_text = |c: &egui::epaint::ClippedShape| matches!(c.shape, egui::Shape::Text(_));

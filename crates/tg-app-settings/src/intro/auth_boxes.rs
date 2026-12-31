@@ -127,8 +127,7 @@ impl PhoneBannedBoxState {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, 0.0, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(bg_resp.clicked()) {
                     action = Some(PhoneBannedAction::Dismiss);
                 }
@@ -308,8 +307,7 @@ impl UnconfirmedAuthDeniedBoxState {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, 0.0, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(bg_resp.clicked()) && self.can_dismiss() {
                     dismissed = true;
                 }

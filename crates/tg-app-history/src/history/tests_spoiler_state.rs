@@ -150,9 +150,10 @@ fn long_quote(lines: usize) -> tg_text::TextWithEntities {
 fn painted_height(harness: &Harness<'static, SnapState>, id: i32, expanded: &[usize]) -> f32 {
     let inner = &harness.state().inner;
     let layout = inner.cached_message_layout(MsgId(id)).expect("laid out");
-    let width = layout.text_rect.width as f32;
+    let width = layout.text_rect.width;
     let colors = HistoryColors::from_palette(&Palette::for_mode(ThemeMode::Day));
     let msg_text = long_quote(10);
+    let width = crate::history::text_bridge::painted_wrap(&msg_text, width) as f32;
     let laid = layout_text_with_entities_expanded(
         &harness.ctx,
         &msg_text,
@@ -171,7 +172,8 @@ fn a_collapsed_quote_is_measured_with_the_lines_it_shows_and_grows_when_expanded
     assert!(ends_with_quote(&text));
     let msgs = vec![message(peer, 7, 611, "Тестовый Бот", text)];
     let mut harness = build_with(ThemeMode::Day, Vec2::new(620.0, 900.0), peer, msgs);
-    let date_line = 18.0;
+    // `Element::skipBlockHeight`.
+    let date_line = 13.0;
 
     let collapsed = text_rect(&harness, 7);
     let shown = painted_height(&harness, 7, &[]);

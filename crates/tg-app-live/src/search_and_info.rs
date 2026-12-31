@@ -143,6 +143,7 @@ impl SharedMediaFilter {
             SharedMediaTab::Voice => Self::RoundVoice,
             SharedMediaTab::Music => Self::Music,
             SharedMediaTab::Gifs => Self::Gifs,
+            SharedMediaTab::Polls => Self::Poll,
         }
     }
 
@@ -3860,7 +3861,10 @@ pub(crate) fn media_changed(
             is_new
                 && key.query.is_empty()
                 && key.selected_tag.is_none()
-                && SharedMediaTab::ALL.iter().any(fits)
+                && SharedMediaTab::ALL
+                    .iter()
+                    .chain(&[SharedMediaTab::Polls])
+                    .any(fits)
                 && list.message_ids.insert(number, id).is_none()
         } else {
             list.message_ids.remove(&number).is_some()
@@ -4468,11 +4472,11 @@ fn build_top_peer_items(live: &LiveSession, pairs: &[(PeerId, f64)]) -> Vec<TopP
                     return None;
                 }
                 let data_pid = to_data_peer(app_pid);
-                if data_pid == session.self_peer_id() {
-                    return None;
-                }
                 let peer = session.peer(data_pid)?;
+                // The account itself is here as its Saved Messages (`TopPeersContent`).
+                let is_self = data_pid == session.self_peer_id();
                 let short_name = match peer {
+                    _ if is_self => tg_lang::tr::lng_saved_messages(),
                     Peer::User(u) if !u.first_name.is_empty() => u.first_name.clone(),
                     _ => peer.name().to_owned(),
                 };
@@ -4482,9 +4486,13 @@ fn build_top_peer_items(live: &LiveSession, pairs: &[(PeerId, f64)]) -> Vec<TopP
                 Some(TopPeerItem {
                     peer_id: app_pid,
                     short_name,
-                    full_title: peer.name().to_owned(),
+                    full_title: if is_self {
+                        tg_lang::tr::lng_saved_messages()
+                    } else {
+                        peer.name().to_owned()
+                    },
                     color_index: peer.common().color_index % 7,
-                    online,
+                    online: online && !is_self,
                     unread_count,
                     muted: peer.common().notify.is_muted(now),
                 })

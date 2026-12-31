@@ -20,6 +20,7 @@ use tg_ui::widgets::input_field::InputField;
 
 use super::backend::{SettingsBackend, SettingsQueue};
 use super::boxes::panel_box;
+use super::font_box::{FontBox, FontBoxEvent, font_label};
 use super::refused;
 use super::strings;
 use super::theme_bridge::{
@@ -48,21 +49,22 @@ pub struct ChatSettingsState {
     pub custom_accent_hex: String,
     /// Whether the installed/archived sticker sets manager is expanded.
     pub sticker_sets_open: bool,
-    /// Bring the list of the sets into view on the next frame.
-    pub scroll_to_sticker_sets: bool,
     /// Show archived sets tab inside sticker sets manager.
     pub sticker_sets_show_archived: bool,
     /// Whether the desktop Emoji Sets manager (`chat_helpers/emoji_sets_manager`) is open.
     pub emoji_sets_open: bool,
     /// Stateful desktop Emoji Sets manager (`Mac` / `Android` / `Twemoji` / `JoyPixels`).
     pub emoji_sets_manager: crate::chat_helpers::EmojiSetsManager,
-    /// Whether custom font family editor is expanded.
-    pub font_editor_open: bool,
+    /// "Choose font family" while it is open.
+    pub font_box: Option<FontBox>,
     /// Whether "Choose from gallery" opened the Chat Background gallery box.
     pub gallery_open: bool,
     /// The system dark-mode value (`Core::Settings::systemDarkMode`), set by the window.
     /// `None`: the system reports none, and the "Auto-night mode" row is not shown.
     pub system_dark_mode: Option<bool>,
+    /// `Window::Theme::SystemAccentColor`, set by the window. `None`: the desktop has none, and the
+    /// "System accent color" row is not shown.
+    pub system_accent: Option<Color>,
     /// What the page asked the server.
     pub work: PageWork<Self>,
 }
@@ -129,13 +131,13 @@ impl Default for ChatSettingsState {
             custom_accent_open: false,
             custom_accent_hex: "#40a7e3".to_owned(),
             sticker_sets_open: false,
-            scroll_to_sticker_sets: false,
             sticker_sets_show_archived: false,
             emoji_sets_open: false,
             emoji_sets_manager: crate::chat_helpers::EmojiSetsManager::default(),
-            font_editor_open: false,
+            font_box: None,
             gallery_open: false,
             system_dark_mode: None,
+            system_accent: None,
             work: PageWork::default(),
         }
     }
@@ -146,15 +148,15 @@ impl Default for ChatSettingsState {
 pub struct ChatSettingsOutput {
     /// Theme switched between light and dark (sync with shell `ThemeMode`).
     pub toggled_dark_mode: Option<bool>,
-    /// Vertical folders sidebar toggled (sync with shell `folders_sidebar_enabled`).
-    pub toggled_folders_sidebar: bool,
     /// User clicked "Choose from gallery": the Chat Background gallery box
     /// (`AppThemesHost` on [`crate::themes::ThemesTab::Backgrounds`]) was opened.
     pub open_theme_studio: bool,
     /// User clicked "Your name color".
     pub open_name_color: bool,
-    /// User clicked the "Keyboard Shortcuts" navigation row.
-    pub open_shortcuts: bool,
+    /// User clicked the "Stickers and emoji" row.
+    pub open_stickers: bool,
+    /// "Restart" after another font was chosen: save it and start the app again.
+    pub restart_with_font: Option<String>,
     /// Toast message to display.
     pub toast: Option<String>,
 }
@@ -181,15 +183,15 @@ pub fn render_chat_settings_section(
     ui.add_space(st::settings_privacy_skip.scaled() as f32);
     subsection_title(ui, &tr::lng_settings_themes(), colors);
     ui.add_space(st::settings_themes_top_skip.scaled() as f32);
-    render_embedded_theme_cards(ui, core, live_theme, colors, &mut out);
+    render_embedded_theme_cards(ui, state.system_accent, core, live_theme, colors, &mut out);
 
     // 2. Accent colors (`Window::Theme::DefaultAccentColors`) + "System accent color".
     render_accent_palette(ui, state, core, live_theme, colors, &mut out);
     if live_theme.is_dark() != was_dark {
         out.toggled_dark_mode = Some(live_theme.is_dark());
     }
-    // Read by nobody yet: not shown to a signed-in account.
-    if !backend.is_signed_in_account() {
+    // `refreshSystemAccentVisibility`: only for a built-in theme. The window applies the color.
+    if state.system_accent.is_some() && !live_theme.is_file_theme {
         settings_checkbox_row(
             ui,
             &mut core.system_accent_color_enabled,
@@ -222,6 +224,7 @@ pub fn render_chat_settings_section(
         &name_resp,
         &profile.first_name,
         profile.photo_color_index,
+        live_theme.is_dark(),
         colors,
     );
     if name_resp.clicked() {
@@ -251,61 +254,29 @@ pub fn render_chat_settings_section(
         }
     }
 
-    let default_lbl = tr::lng_settings_call_device_default();
-    let font_label = if core.custom_font_family.is_empty() {
-        default_lbl.clone()
-    } else {
-        core.custom_font_family.clone()
-    };
-    let font_row_lbl = tr::lng_settings_font_family();
-    // Font family, emoji set and animated suggestions are read by nobody yet: a signed-in account
-    // does not see them.
-    let unread_by_the_app = !backend.is_signed_in_account();
-    if unread_by_the_app
-        && settings_row(
-            ui,
-            &font_row_lbl,
-            None,
-            Some(&font_label),
-            Some(SettingsIconKind::Brush),
-            false,
-            false,
-            colors,
-        )
-        .clicked()
-    {
-        state.font_editor_open = !state.font_editor_open;
+    let font_clicked = settings_row(
+        ui,
+        &tr::lng_settings_font_family(),
+        None,
+        Some(&font_label(&core.custom_font_family)),
+        Some(SettingsIconKind::Brush),
+        false,
+        false,
+        colors,
+    )
+    .clicked();
+    if font_clicked {
+        state.font_box = Some(FontBox::open(ui.ctx(), &core.custom_font_family));
     }
-    if state.font_editor_open {
-        let closed = panel_box(ui.ctx(), "chat_font", &font_row_lbl, colors, |ui| {
-            settings_card(ui, colors, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for preset in ["", "Segoe UI", "Inter", "Consolas", "Arial"] {
-                        let label = if preset.is_empty() {
-                            default_lbl.as_str()
-                        } else {
-                            preset
-                        };
-                        if ui
-                            .selectable_label(core.custom_font_family == preset, label)
-                            .clicked()
-                        {
-                            core.custom_font_family = preset.to_owned();
-                            out.toast = Some(format!("{font_row_lbl}: {label}"));
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                InputField::single_line(
-                    "settings_custom_font",
-                    &mut core.custom_font_family,
-                    strings::CUSTOM_FONT_PH,
-                    InputFieldStyle::default_input(colors),
-                )
-                .show(ui);
-            });
-        });
-        state.font_editor_open = !closed;
+    if let Some(font_box) = &mut state.font_box {
+        match font_box.show(ui.ctx(), colors) {
+            FontBoxEvent::Open => {}
+            FontBoxEvent::Closed => state.font_box = None,
+            FontBoxEvent::Restart(family) => {
+                state.font_box = None;
+                out.restart_with_font = Some(family);
+            }
+        }
     }
     ui.add_space(st::settings_checkboxes_skip.scaled() as f32);
     settings_section_divider(ui, colors);
@@ -315,6 +286,19 @@ pub fn render_chat_settings_section(
     // with "Choose from gallery" / "Choose from file" links.
     subsection_title(ui, &tr::lng_settings_section_background(), colors);
     render_background_row(ui, state, colors, &mut out);
+    if is_chat_wide(ui.ctx(), core) {
+        // `st::settingsCheckbox.margin` around, `settingsSendTypePadding` inside.
+        let margin = st::settings_checkbox.margin;
+        ui.add_space(margin.top.scaled() as f32);
+        settings_checkbox_row(
+            ui,
+            &mut core.adaptive_for_wide,
+            &tr::lng_settings_adaptive_wide(),
+            true,
+            colors,
+        );
+        ui.add_space(margin.bottom.scaled() as f32);
+    }
     ui.add_space(st::settings_tile_skip.scaled() as f32);
     settings_section_divider(ui, colors);
     ui.add_space(SETTINGS_LIST_SKIP);
@@ -356,122 +340,120 @@ pub fn render_chat_settings_section(
     settings_divider_text(ui, &dialog_quick_about, colors);
     ui.add_space(SETTINGS_LIST_SKIP);
 
-    // 5. Messages & Layout options.
-    subsection_title(ui, strings::MESSAGES_SECTION, colors);
-    settings_radio_row(
-        ui,
-        &mut core.send_submit_way,
-        InputSubmitSettings::Enter,
-        &tr::lng_settings_send_enter(),
-        true,
-        colors,
-    );
-    settings_radio_row(
-        ui,
-        &mut core.send_submit_way,
-        InputSubmitSettings::CtrlEnter,
-        &tr::lng_settings_send_ctrlenter(),
-        true,
-        colors,
-    );
+    // 6. Messages (`SetupMessages`).
+    subsection_title(ui, &tr::lng_settings_messages(), colors);
+    let skip = st::settings_send_type_skip.scaled() as f32;
+    ui.add_space(skip);
+    let ways = [
+        (InputSubmitSettings::Enter, tr::lng_settings_send_enter()),
+        (
+            InputSubmitSettings::CtrlEnter,
+            tr::lng_settings_send_ctrlenter(),
+        ),
+    ];
+    for (way, label) in ways {
+        settings_radio_row(ui, &mut core.send_submit_way, way, &label, true, colors);
+    }
+    ui.add_space(st::settings_checkboxes_skip.scaled() as f32);
+    let quick_actions = [
+        (
+            DoubleClickQuickAction::Reply,
+            tr::lng_settings_chat_quick_action_reply(),
+        ),
+        (
+            DoubleClickQuickAction::React,
+            tr::lng_settings_chat_quick_action_react(),
+        ),
+    ];
+    for (action, label) in quick_actions {
+        settings_radio_row(
+            ui,
+            &mut core.chat_quick_action,
+            action,
+            &label,
+            true,
+            colors,
+        );
+    }
+    ui.add_space(skip);
+    let buttons = [
+        (&mut core.corner_reply, tr::lng_settings_chat_corner_reply()),
+        (
+            &mut core.corner_reaction,
+            tr::lng_settings_chat_corner_reaction(),
+        ),
+        (
+            &mut core.pull_to_next_channel,
+            tr::lng_settings_pull_to_next_channel(),
+        ),
+    ];
+    for (value, label) in buttons {
+        settings_checkbox_row(ui, value, &label, true, colors);
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
 
-    ui.add_space(6.0);
-    let quick_action_label = match core.chat_quick_action {
-        DoubleClickQuickAction::Reply => strings::QUICK_ACTION_REPLY,
-        DoubleClickQuickAction::React => strings::QUICK_ACTION_REACT,
-        DoubleClickQuickAction::None => strings::QUICK_ACTION_DISABLED,
+    let stickers = settings_row(
+        ui,
+        &tr::lng_settings_stickers_emoji(),
+        None,
+        None,
+        Some(SettingsIconKind::Sticker),
+        false,
+        false,
+        colors,
+    );
+    out.open_stickers = stickers.clicked();
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_section_divider(ui, colors);
+
+    show_sticker_boxes(ui, state, live_theme, backend, colors, &mut out);
+    out
+}
+
+/// "Archive" at the end of the page (`BuildArchiveSection`); `true` for "Keyboard shortcuts".
+pub fn render_chat_shortcuts_row(ui: &mut Ui, colors: &dyn Colors) -> bool {
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_row(
+        ui,
+        &tr::lng_settings_shortcuts(),
+        None,
+        None,
+        Some(SettingsIconKind::Shortcuts),
+        false,
+        false,
+        colors,
+    )
+    .clicked()
+}
+
+/// Whether the chat column is wide enough for the messages of both sides to stand at the left
+/// (`Adaptive::ChatLayout::Wide`).
+fn is_chat_wide(ctx: &egui::Context, core: &CoreSettings) -> bool {
+    let mut window = f64::from(ctx.content_rect().width());
+    if !core.chat_filters_horizontal {
+        window -= f64::from(st::window_filters_width.scaled());
+    }
+    let chat = window * (1.0 - core.dialogs_with_chat_width_ratio.clamp(0.0, 1.0));
+    chat >= f64::from(st::adaptive_chat_wide_width.scaled())
+}
+
+/// "Stickers and emoji" of Chat Settings.
+pub fn render_stickers_section(
+    ui: &mut Ui,
+    state: &mut ChatSettingsState,
+    core: &mut CoreSettings,
+    live_theme: &LiveThemeColors,
+    backend: &mut dyn SettingsBackend,
+    colors: &dyn Colors,
+) -> Option<String> {
+    let mut out = ChatSettingsOutput {
+        toast: work::take_note(state, backend),
+        ..ChatSettingsOutput::default()
     };
-    if settings_row(
-        ui,
-        strings::DOUBLE_CLICK_MESSAGE,
-        None,
-        Some(quick_action_label),
-        None,
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        core.chat_quick_action = match core.chat_quick_action {
-            DoubleClickQuickAction::Reply => DoubleClickQuickAction::React,
-            DoubleClickQuickAction::React => DoubleClickQuickAction::None,
-            DoubleClickQuickAction::None => DoubleClickQuickAction::Reply,
-        };
-    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.add_space(SETTINGS_LIST_SKIP);
+    let unread_by_the_app = !backend.is_signed_in_account();
 
-    let adaptive_lbl = tr::lng_settings_adaptive_wide();
-    settings_toggle_row(
-        ui,
-        &adaptive_lbl,
-        None,
-        None,
-        &mut core.adaptive_for_wide,
-        true,
-        colors,
-    );
-
-    let mut vertical_sidebar = !core.chat_filters_horizontal;
-    if settings_toggle_row(
-        ui,
-        strings::VERTICAL_FOLDERS_SIDEBAR,
-        Some(strings::VERTICAL_FOLDERS_SUBTITLE),
-        None,
-        &mut vertical_sidebar,
-        true,
-        colors,
-    ) {
-        core.chat_filters_horizontal = !vertical_sidebar;
-        out.toggled_folders_sidebar = true;
-    }
-
-    let corner_reply_lbl = tr::lng_settings_chat_corner_reply();
-    settings_toggle_row(
-        ui,
-        &corner_reply_lbl,
-        None,
-        None,
-        &mut core.corner_reply,
-        true,
-        colors,
-    );
-    let corner_react_lbl = tr::lng_settings_chat_corner_reaction();
-    settings_toggle_row(
-        ui,
-        &corner_react_lbl,
-        None,
-        None,
-        &mut core.corner_reaction,
-        true,
-        colors,
-    );
-    settings_toggle_row(
-        ui,
-        strings::PULL_NEXT_CHANNEL,
-        None,
-        None,
-        &mut core.pull_to_next_channel,
-        true,
-        colors,
-    );
-    if settings_row(
-        ui,
-        "Keyboard Shortcuts",
-        None,
-        None,
-        None,
-        false,
-        true,
-        colors,
-    )
-    .clicked()
-    {
-        out.open_shortcuts = true;
-    }
-
-    settings_divider(ui, None, colors);
-
-    // 6. Stickers & Emoji options (`CoreSettings::large_emoji`, etc. + sticker sets manager).
     subsection_title(ui, &tr::lng_settings_stickers_emoji(), colors);
     let large_emoji_lbl = tr::lng_settings_large_emoji();
     settings_toggle_row(
@@ -548,20 +530,8 @@ pub fn render_chat_settings_section(
         true,
         colors,
     );
-    if std::mem::take(&mut state.scroll_to_sticker_sets) {
-        sets_row.scroll_to_me(Some(egui::Align::TOP));
-    }
     if sets_row.clicked() {
         state.sticker_sets_open = !state.sticker_sets_open;
-    }
-
-    if state.sticker_sets_open {
-        let ctx = ui.ctx().clone();
-        let title = tr::lng_stickers_you_have();
-        let closed = panel_box(&ctx, "chat_sticker_sets", &title, colors, |ui| {
-            render_sticker_sets_manager(ui, state, backend, colors, &mut out);
-        });
-        state.sticker_sets_open = !closed;
     }
 
     let active_emoji_set_name = crate::chat_helpers::EmojiSetsManager::descriptor(
@@ -584,39 +554,11 @@ pub fn render_chat_settings_section(
         state.emoji_sets_open = !state.emoji_sets_open;
     }
 
-    if state.emoji_sets_open {
-        let palette = tg_app_core::stand_in::theme::Palette::for_mode(
-            if matches!(
-                live_theme.kind,
-                EmbeddedType::Night | EmbeddedType::NightGreen
-            ) {
-                tg_app_core::stand_in::theme::ThemeMode::Night
-            } else {
-                tg_app_core::stand_in::theme::ThemeMode::Day
-            },
-        );
-        let ctx = ui.ctx().clone();
-        let mut action = None;
-        let closed = panel_box(&ctx, "chat_emoji_sets", "Emoji Sets", colors, |ui| {
-            action = state.emoji_sets_manager.show_sets(ui, &palette);
-        });
-        state.emoji_sets_open = !closed;
-        match action {
-            Some(crate::chat_helpers::ManageEmojiSetsAction::Switched(id)) => {
-                let name = crate::chat_helpers::EmojiSetsManager::descriptor(id)
-                    .map_or("Custom", |d| d.name);
-                out.toast = Some(format!("Emoji set switched to {name}"));
-            }
-            Some(crate::chat_helpers::ManageEmojiSetsAction::DownloadAndSwitch(id)) => {
-                state.download_emoji_set(backend, id);
-            }
-            Some(crate::chat_helpers::ManageEmojiSetsAction::Close) | None => {}
-        }
-    }
+    show_sticker_boxes(ui, state, live_theme, backend, colors, &mut out);
 
     settings_divider(ui, None, colors);
 
-    // 7. Media Autoplay (`CoreSettings::autoplay`, mirrored to `AutoDownloadSettings::autoplay_*`).
+    // Media autoplay (`CoreSettings::autoplay`, mirrored to `AutoDownloadSettings::autoplay_*`).
     subsection_title(ui, &tr::lng_media_auto_play(), colors);
     let mut mirror_to_backend = false;
     if settings_toggle_row(
@@ -665,31 +607,57 @@ pub fn render_chat_settings_section(
         sync_autoplay_to_backend(core, backend);
     }
 
-    settings_divider(ui, None, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
+    out.toast
+}
 
-    // 8. Message Translation toggles.
-    subsection_title(ui, strings::TRANSLATION_SECTION, colors);
-    settings_toggle_row(
-        ui,
-        &tr::lng_translate_settings_show(),
-        Some(strings::SHOW_TRANSLATE_SUBTITLE),
-        None,
-        &mut core.translate_button_enabled,
-        true,
-        colors,
-    );
-    settings_toggle_row(
-        ui,
-        &tr::lng_translate_settings_chat(),
-        None,
-        None,
-        &mut core.translate_chat_enabled,
-        true,
-        colors,
-    );
+/// The boxes of the sticker sets and of the emoji sets, when they are open.
+fn show_sticker_boxes(
+    ui: &mut Ui,
+    state: &mut ChatSettingsState,
+    live_theme: &LiveThemeColors,
+    backend: &mut dyn SettingsBackend,
+    colors: &dyn Colors,
+    out: &mut ChatSettingsOutput,
+) {
+    if state.sticker_sets_open {
+        let ctx = ui.ctx().clone();
+        let title = tr::lng_stickers_you_have();
+        let closed = panel_box(&ctx, "chat_sticker_sets", &title, colors, |ui| {
+            render_sticker_sets_manager(ui, state, backend, colors, out);
+        });
+        state.sticker_sets_open = !closed;
+    }
 
-    ui.add_space(16.0);
-    out
+    if state.emoji_sets_open {
+        let palette = tg_app_core::stand_in::theme::Palette::for_mode(
+            if matches!(
+                live_theme.kind,
+                EmbeddedType::Night | EmbeddedType::NightGreen
+            ) {
+                tg_app_core::stand_in::theme::ThemeMode::Night
+            } else {
+                tg_app_core::stand_in::theme::ThemeMode::Day
+            },
+        );
+        let ctx = ui.ctx().clone();
+        let mut action = None;
+        let closed = panel_box(&ctx, "chat_emoji_sets", "Emoji Sets", colors, |ui| {
+            action = state.emoji_sets_manager.show_sets(ui, &palette);
+        });
+        state.emoji_sets_open = !closed;
+        match action {
+            Some(crate::chat_helpers::ManageEmojiSetsAction::Switched(id)) => {
+                let name = crate::chat_helpers::EmojiSetsManager::descriptor(id)
+                    .map_or("Custom", |d| d.name);
+                out.toast = Some(format!("Emoji set switched to {name}"));
+            }
+            Some(crate::chat_helpers::ManageEmojiSetsAction::DownloadAndSwitch(id)) => {
+                state.download_emoji_set(backend, id);
+            }
+            Some(crate::chat_helpers::ManageEmojiSetsAction::Close) | None => {}
+        }
+    }
 }
 
 /// Mirrors the typed [`tg_core::settings::AutoplaySettings`] on `core` into the settings backend's
@@ -713,6 +681,7 @@ fn localized_theme_name(kind: EmbeddedType) -> String {
 
 fn render_embedded_theme_cards(
     ui: &mut Ui,
+    system_accent: Option<Color>,
     core: &CoreSettings,
     live_theme: &mut LiveThemeColors,
     colors: &dyn Colors,
@@ -736,10 +705,10 @@ fn render_embedded_theme_cards(
 
     for (i, mut scheme) in themes.into_iter().enumerate() {
         let core_kind = theme_to_core_embedded(scheme.kind);
-        let custom_accent = core
-            .themes_accent_colors
-            .get(core_kind)
-            .map(core_color_to_theme);
+        let own_accent = || core.themes_accent_colors.get(core_kind);
+        let custom_accent = system_accent
+            .filter(|_| core.system_accent_color_enabled)
+            .or_else(|| own_accent().map(core_color_to_theme));
         if let Some(acc) = custom_accent {
             let colorizer = colorizer_from(&scheme, acc);
             colorize_scheme(&mut scheme, &colorizer);
@@ -825,42 +794,42 @@ fn render_embedded_theme_cards(
     }
 }
 
-/// Paints the "Your name color" value: the first name in the user's peer color on a tinted pill.
+/// Paints the "Your name color" value (`Ui::ColorSample`): the name in the user's color on a pill.
 fn paint_name_color_pill(
     ui: &Ui,
     row: &egui::Response,
     name: &str,
     color_index: u8,
+    is_dark: bool,
     colors: &dyn Colors,
 ) {
+    const PILL_OPACITY: f32 = 0.12;
     if name.is_empty() {
         return;
     }
-    let token = format!("historyPeer{}NameFg", (color_index % 7) + 1);
-    let mut fg = colors.color(&token);
-    if fg.a() == 0 {
-        fg = colors.color("windowActiveTextFg");
-    }
-    let font = font_id_from_style(st::normal_font);
+    let accent = tg_ui::peer_color::PeerAccent {
+        index: color_index,
+        collectible: None,
+    };
+    let fg = tg_ui::peer_color::peer_accent_name_color(accent, colors, is_dark);
+    let font = font_id_from_style(st::semibold_font);
     let galley = ui.painter().layout_no_wrap(name.to_owned(), font, fg);
-    let pad = 8.0_f32;
-    let pill = Rect::from_min_size(
-        Pos2::new(
-            row.rect.right() - settings_row_pad_x() - galley.size().x - pad * 2.0 + 8.0,
-            row.rect.center().y - 11.0,
-        ),
-        Vec2::new(galley.size().x + pad * 2.0, 22.0),
+    let padding = st::settings_color_sample_padding;
+    let left = padding.left.scaled() as f32;
+    let size = Vec2::new(
+        left + galley.size().x.ceil() + padding.right.scaled() as f32,
+        padding.top.scaled() as f32 + galley.size().y + padding.bottom.scaled() as f32,
     );
-    ui.painter().rect_filled(
-        pill,
-        CornerRadius::same(11),
-        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 36),
-    );
-    ui.painter().galley(
-        Pos2::new(pill.left() + pad, pill.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
+    // `AddPeerColorButton`: the text of the pill ends where the values of other rows do.
+    let right = row.rect.right() - st::settings_button.padding.right.scaled() as f32
+        + padding.right.scaled() as f32;
+    let corner = Pos2::new(right - size.x, row.rect.center().y - (size.y / 2.0).round());
+    let pill = Rect::from_min_size(corner, size);
+    let radius = CornerRadius::same((size.y / 2.0) as u8);
+    ui.painter()
+        .rect_filled(pill, radius, fg.gamma_multiply(PILL_OPACITY));
+    let text = corner + Vec2::new(left, padding.top.scaled() as f32);
+    ui.painter().galley(text, galley, fg);
 }
 
 /// Current wallpaper thumbnail with the "Choose from gallery" / "Choose from file" links
@@ -1031,6 +1000,7 @@ fn render_accent_palette(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if resp.clicked() {
+            core.system_accent_color_enabled = false;
             if color == scheme_accent {
                 core.themes_accent_colors.clear(core_kind);
                 live_theme.update(live_theme.kind, None);
@@ -1119,6 +1089,7 @@ fn render_accent_palette(
                     .clicked()
                     {
                         if let Some(parsed) = Color::from_hex(state.custom_accent_hex.trim()) {
+                            core.system_accent_color_enabled = false;
                             core.themes_accent_colors
                                 .set(core_kind, theme_color_to_core(parsed));
                             live_theme.update(live_theme.kind, Some(parsed));
@@ -1140,6 +1111,7 @@ fn render_accent_palette(
                     .show(ui)
                     .clicked()
                     {
+                        core.system_accent_color_enabled = false;
                         core.themes_accent_colors.clear(core_kind);
                         live_theme.update(live_theme.kind, None);
                         state.custom_accent_open = false;

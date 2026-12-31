@@ -1072,8 +1072,8 @@ fn a_shared_folder_is_deleted_after_a_question() {
     let folders = |h: &Settings| h.state().ctrl.backend.folders();
     let shared = folders(&h).into_iter().find(|folder| folder.shareable);
     let shared = shared.expect("a shared folder");
-    let row = place_of(&h, &format!("Manage Invite Links: {}", shared.title));
-    let bin = row.expect("the row") + Vec2::new(33.0, 0.0);
+    let bin = place_of(&h, &format!("Delete Folder: {}", shared.title));
+    let bin = bin.expect("the button");
     let is_there = |h: &Settings| folders(h).iter().any(|folder| folder.id == shared.id);
     click_at(&mut h, bin);
     assert!(is_there(&h) && has(&h, &tr::lng_filters_delete_sure()));
@@ -1105,8 +1105,8 @@ fn a_joined_folder_asks_which_chats_to_leave() {
         backend.save_folder(shared.clone()).expect("saved");
         let size = Vec2::new(390.0, 1200.0);
         let mut h = settings_in(size, SettingsSection::Folders, backend);
-        let row = place_of(&h, &format!("Manage Invite Links: {}", shared.title));
-        click_at(&mut h, row.expect("the row") + Vec2::new(33.0, 0.0));
+        let bin = place_of(&h, &format!("Delete Folder: {}", shared.title));
+        click_at(&mut h, bin.expect("the button"));
         (RefCell::new(h), shared.id)
     };
     let left = |h: &Settings, id: i32| {

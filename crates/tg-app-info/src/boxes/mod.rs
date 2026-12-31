@@ -25,8 +25,11 @@ pub mod delete_messages;
 #[cfg(test)]
 mod tests_dead_ends;
 #[cfg(test)]
+mod tests_edit_contact;
+#[cfg(test)]
 mod tests_waits;
 pub use tg_app_core::core_types::dto::dictionaries;
+pub mod edit_contact;
 pub mod edit_peer;
 pub mod edit_peer_extras;
 mod edit_peer_switches;
@@ -47,6 +50,7 @@ pub mod peer_reactions;
 pub mod peer_tags;
 pub mod photo_crop;
 pub mod report;
+pub(crate) mod rows;
 pub mod security_confirm;
 pub mod self_destruct;
 pub mod share;
@@ -66,7 +70,7 @@ use tg_ui::anim::{SimpleAnimation, Transition, interpolate_f32, with_alpha};
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
 use tg_ui::layers::{BoxButtonKind, BoxModal};
-use tg_ui::painter::{BoxShadow, RoundRect};
+use tg_ui::painter::BoxShadow;
 use tg_ui::stand_in::{BoxStyle, Colors, ScrollAreaStyle};
 use tg_ui::tg_style::st;
 use tg_ui::theme::ColorsResolver;
@@ -102,6 +106,7 @@ use crate::boxes::create_peer::{
     CreatePeerBodyAction,
 };
 use crate::boxes::delete_messages::DeleteMessagesBoxState;
+use crate::boxes::edit_contact::{EditContactAct, EditContactBoxState};
 use crate::boxes::edit_peer::{
     AdminsListAction, AdminsListBoxState, AutoDeleteTimerBoxState, EditAdminRightsBoxState,
     EditPeerInfoBoxState, EditPeerSubAction, EditPermissionsBoxState,
@@ -136,6 +141,7 @@ use crate::boxes::verify_peers::{VerifyPeersAction, VerifyPeersBoxState};
 use crate::boxes::waits::Outcome;
 use crate::boxes::welcome_messages::WelcomeMessagesBoxState;
 use crate::info::backend::InfoBackend;
+use tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoMode;
 use tg_app_core::core_types::window_types::DeepLinkOverlayRequest;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -156,6 +162,8 @@ pub enum BoxKind {
     Contacts(ContactsBoxState),
     /// Add Contact dialog (`AddContactBox`).
     AddContact(AddContactBoxState),
+    /// «Edit contact» of a person (`EditContactBox`).
+    EditContact(EditContactBoxState),
     /// 2-step Create Group wizard (`GroupInfoBox` -> `AddParticipantsBox`).
     CreateGroup(CreateGroupBoxState),
     /// 2-step Create Channel wizard (`GroupInfoBox` -> `SetupChannelBox`).
@@ -276,6 +284,15 @@ pub enum BoxKind {
 }
 
 impl BoxKind {
+    /// Whether the rows of the box reach from side to side and end right over the buttons.
+    fn fills_width(&self) -> bool {
+        match self {
+            Self::EditContact(_) => true,
+            Self::Share(s) => !s.is_forward_list(),
+            _ => false,
+        }
+    }
+
     /// Builds the corresponding `tg-ui` [`BoxModal`] descriptor for `id`.
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
@@ -287,6 +304,7 @@ impl BoxKind {
             Self::ConfirmPhoneCode(s) => s.to_modal(id),
             Self::Contacts(s) => s.to_modal(id),
             Self::AddContact(s) => s.to_modal(id),
+            Self::EditContact(s) => s.to_modal(id),
             Self::CreateGroup(s) => s.to_modal(id),
             Self::CreateChannel(s) => s.to_modal(id),
             Self::EditPeerInfo(s) => s.to_modal(id),
@@ -491,6 +509,8 @@ pub enum BoxEvent {
         item: tg_app_core::media::backend::MediaRef,
         /// Selected destination peers.
         targets: Vec<PeerId>,
+        /// Topics of forums, by their first messages.
+        topics: Vec<(PeerId, MsgId)>,
         /// Optional accompanying comment.
         comment: String,
     },
@@ -639,6 +659,10 @@ pub enum BoxEvent {
         /// `true` for custom-emoji sets.
         is_emoji: bool,
     },
+    /// The menu of a photo row of «Edit contact» opened: it needs to know what the clipboard has.
+    ContactPhotoMenu,
+    /// «Suggest Date of Birth» of «Edit contact».
+    SuggestBirthday(PeerId),
     /// Requests the host controller to hydrate the newly pushed [`BoxKind::EmojiUserpic`]
     /// from [`tg_app_core::chat_helpers::backend::ChatHelpersBackend::default_emoji_catalog`].
     LoadEmojiUserpicCatalog {
@@ -691,6 +715,8 @@ struct HostedBox {
 /// [`BoxStyle`], [`BoxShadow`], [`TgScrollArea`], and fade/slide transitions.
 #[derive(Default)]
 pub struct BoxHost {
+    /// A box of another kind lies over these: they wait without being seen.
+    pub covered: bool,
     stack: Vec<HostedBox>,
     backdrop_anim: SimpleAnimation,
     was_shown: bool,
@@ -743,7 +769,9 @@ impl BoxHost {
         let style = BoxStyle::default_box(colors);
         let now = ctx.input(|i| i.time);
         let mut enter_anim = SimpleAnimation::new();
-        enter_anim.start(now, 0.0, 1.0, style.duration_ms, Transition::EaseOutCirc);
+        // A box over another one stands in its place at once (`LayerStackWidget::pushLayer`).
+        let from = if self.stack.is_empty() { 0.0 } else { 1.0 };
+        enter_anim.start(now, from, 1.0, style.duration_ms, Transition::EaseOutCirc);
         if self.stack.is_empty() {
             self.backdrop_anim
                 .change(now, 1.0, style.duration_ms, Transition::EaseOutCirc);
@@ -836,7 +864,7 @@ impl BoxHost {
         if self.backdrop_anim.animating() {
             ctx.request_repaint();
         }
-        if self.stack.is_empty() && backdrop_opacity <= 0.01 {
+        if self.covered || (self.stack.is_empty() && backdrop_opacity <= 0.01) {
             return events;
         }
 
@@ -847,11 +875,7 @@ impl BoxHost {
             .fixed_pos(bounds.min)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(bounds.size(), Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::ZERO,
-                    with_alpha(style.layer_bg, backdrop_opacity),
-                );
+                tg_ui::dim::dim(ui.painter(), rect, backdrop_opacity as f32);
                 if resp.clicked() {
                     outside_clicked = true;
                 }
@@ -886,12 +910,18 @@ impl BoxHost {
 
         let mut step_back = false;
         let top_idx = self.stack.len() - 1;
+        let top_id = Id::unique(("tg_boxhost_card", top_idx, &self.stack[top_idx].id));
+        let top_is_measured = ctx.memory(|m| m.area_rect(top_id).is_some());
         for (idx, entry) in self.stack.iter_mut().enumerate() {
             let is_top = idx == top_idx;
             let over = tg_ui::over::Over::page(ctx, ("tg_boxhost_card", idx, &entry.id));
             if is_top {
                 step_back = over.back();
                 outside_clicked = over.beside(outside_clicked);
+            } else if top_is_measured {
+                // Those under the top one are hidden (`LayerStackWidget::pushLayer`), but not on the
+                // frame that only measures a new one.
+                continue;
             }
             tg_ui::widgets::input_field::cover_fields(ctx, !is_top);
             let progress = entry.enter_anim.sample(now, 1.0);
@@ -925,137 +955,162 @@ impl BoxHost {
                             |ui| {
                                 ui.set_min_width(box_w);
                                 ui.set_max_width(box_w);
-
-                                // Title row (`st::box_title_height`, `st::box_title_font`, `st::box_title_close_icon`).
-                                let title_h = st::box_title_height.0 as f32;
-                                let (title_rect, _) = ui
-                                    .allocate_exact_size(Vec2::new(box_w, title_h), Sense::hover());
-                                let title_font = font_id_from_style(st::box_title_font);
-                                let title_fg = with_alpha(style.title.text_fg, f64::from(opacity));
-                                let title_galley = ui.painter().layout_no_wrap(
-                                    modal.title.clone(),
-                                    title_font,
-                                    title_fg,
-                                );
-                                let title_pos = Pos2::new(
-                                    title_rect.min.x + st::box_title_position.x.0 as f32,
-                                    title_rect.center().y - title_galley.size().y * 0.5,
-                                );
-                                ui.painter()
-                                    .galley(title_pos, title_galley.clone(), title_fg);
-
-                                if let Some(add) = &modal.additional_title {
-                                    ui.painter().text(
-                                        Pos2::new(
-                                            title_pos.x
-                                                + title_galley.size().x
-                                                + st::box_title_additional_skip.0 as f32,
-                                            title_rect.center().y,
-                                        ),
-                                        Align2::LEFT_CENTER,
-                                        add,
-                                        font_id_from_style(st::box_title_additional_font),
-                                        with_alpha(style.title_additional_fg, f64::from(opacity)),
-                                    );
+                                let fills_width = entry.kind.fills_width();
+                                if fills_width {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                 }
 
-                                if waits::turns_in_title(&modal, entry.busy.as_deref()) {
-                                    let side = if modal.show_close_button {
-                                        st::box_title_close.width.0 as f32
-                                    } else {
-                                        0.0
-                                    };
-                                    let center =
-                                        title_rect.right_center() - Vec2::new(side + 20.0, 0.0);
-                                    waits::paint_waiting(ui, center, colors);
+                                // Without a title and a cross the text begins at the top.
+                                let has_title = !modal.title.is_empty() || modal.show_close_button;
+                                if !has_title {
+                                    ui.add_space(st::box_top_margin.0 as f32);
                                 }
+                                if has_title {
+                                    // Title row (`st::box_title_height`, `st::box_title_font`, `st::box_title_close_icon`).
+                                    let title_h = st::box_title_height.0 as f32;
+                                    let (title_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(box_w, title_h),
+                                        Sense::hover(),
+                                    );
+                                    let title_font = font_id_from_style(st::box_title_font);
+                                    let title_fg =
+                                        with_alpha(style.title.text_fg, f64::from(opacity));
+                                    let title_galley = ui.painter().layout_no_wrap(
+                                        modal.title.clone(),
+                                        title_font,
+                                        title_fg,
+                                    );
+                                    let title_pos = Pos2::new(
+                                        title_rect.min.x + st::box_title_position.x.0 as f32,
+                                        title_rect.center().y - title_galley.size().y * 0.5,
+                                    );
+                                    ui.painter()
+                                        .galley(title_pos, title_galley.clone(), title_fg);
 
-                                if modal.show_close_button {
-                                    let close_w = st::box_title_close.width.0 as f32;
-                                    let close_h = st::box_title_close.height.0 as f32;
-                                    let close_rect = Rect::from_min_size(
-                                        Pos2::new(
-                                            title_rect.max.x - close_w,
-                                            title_rect.center().y - close_h * 0.5,
-                                        ),
-                                        Vec2::new(close_w, close_h),
-                                    );
-                                    let c_resp = ui.interact(
-                                        close_rect,
-                                        ui.make_persistent_id((&entry.id, "box_title_close")),
-                                        Sense::click(),
-                                    );
-                                    if c_resp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    if let Some(add) = &modal.additional_title {
+                                        ui.painter().text(
+                                            Pos2::new(
+                                                title_pos.x
+                                                    + title_galley.size().x
+                                                    + st::box_title_additional_skip.0 as f32,
+                                                title_rect.center().y,
+                                            ),
+                                            Align2::LEFT_CENTER,
+                                            add,
+                                            font_id_from_style(st::box_title_additional_font),
+                                            with_alpha(
+                                                style.title_additional_fg,
+                                                f64::from(opacity),
+                                            ),
+                                        );
                                     }
-                                    let close_icon = if c_resp.hovered() {
-                                        st::box_title_close_icon_over
-                                    } else {
-                                        st::box_title_close_icon
-                                    };
-                                    let ic_rect = Rect::from_center_size(
-                                        close_rect.center(),
-                                        Vec2::splat(18.0),
-                                    );
-                                    paint_style_icon(
-                                        ui.painter(),
-                                        ic_rect,
-                                        close_icon,
-                                        &ColorsResolver(colors),
-                                        None,
-                                    );
-                                    if c_resp.clicked() && is_top {
-                                        triggered_action =
-                                            Some((entry.id.clone(), "__close__".to_owned()));
+
+                                    if waits::turns_in_title(&modal, entry.busy.as_deref()) {
+                                        let side = if modal.show_close_button {
+                                            st::box_title_close.width.0 as f32
+                                        } else {
+                                            0.0
+                                        };
+                                        let center =
+                                            title_rect.right_center() - Vec2::new(side + 20.0, 0.0);
+                                        waits::paint_waiting(ui, center, colors);
+                                    }
+
+                                    if modal.show_close_button {
+                                        let close_w = st::box_title_close.width.0 as f32;
+                                        let close_h = st::box_title_close.height.0 as f32;
+                                        let close_rect = Rect::from_min_size(
+                                            Pos2::new(
+                                                title_rect.max.x - close_w,
+                                                title_rect.center().y - close_h * 0.5,
+                                            ),
+                                            Vec2::new(close_w, close_h),
+                                        );
+                                        let c_resp = ui.interact(
+                                            close_rect,
+                                            ui.make_persistent_id((&entry.id, "box_title_close")),
+                                            Sense::click(),
+                                        );
+                                        if c_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        let close_icon = if c_resp.hovered() {
+                                            st::box_title_close_icon_over
+                                        } else {
+                                            st::box_title_close_icon
+                                        };
+                                        let ic_rect = Rect::from_center_size(
+                                            close_rect.center(),
+                                            Vec2::splat(18.0),
+                                        );
+                                        paint_style_icon(
+                                            ui.painter(),
+                                            ic_rect,
+                                            close_icon,
+                                            &ColorsResolver(colors),
+                                            None,
+                                        );
+                                        if c_resp.clicked() && is_top {
+                                            triggered_action =
+                                                Some((entry.id.clone(), "__close__".to_owned()));
+                                        }
                                     }
                                 }
 
                                 // Body content with generous natural height up to `max_body_h`.
                                 let scroll_st = ScrollAreaStyle::solid(colors);
-                                let body_w = (box_w - style.content_padding.horizontal()).max(80.0);
-                                let uses_scroll = matches!(
-                                    entry.kind,
-                                    BoxKind::PeerList(_)
-                                        | BoxKind::CreateGroup(CreateGroupBoxState {
-                                            step: CreateGroupStep::AddMembers,
-                                            ..
-                                        })
-                                        | BoxKind::EditPeerInfo(_)
-                                        | BoxKind::EditPermissions(_)
-                                        | BoxKind::AdminsList(_)
-                                        | BoxKind::EditAdminRights(_)
-                                        | BoxKind::AutoDeleteTimer(_)
-                                        | BoxKind::Share(_)
-                                        | BoxKind::Language(_)
-                                        | BoxKind::TermsOfService(_)
-                                        | BoxKind::Contacts(_)
-                                        | BoxKind::EditInviteLinks(_)
-                                        | BoxKind::JoinRequests(_)
-                                        | BoxKind::EditPeerColor(_)
-                                        | BoxKind::ChatImport(_)
-                                        | BoxKind::PeerQr(_)
-                                        | BoxKind::EmojiUserpic(_)
-                                        | BoxKind::EditPeerReactions(_)
-                                        | BoxKind::VerifyPeers(_)
-                                        | BoxKind::StickerSet(_)
-                                        | BoxKind::Community(_)
-                                        | BoxKind::ManageCommunity(_)
-                                        | BoxKind::CommunityPendingRequests(_)
-                                        | BoxKind::AddToCommunity(_)
-                                        | BoxKind::EditBotInfo(_)
-                                        | BoxKind::BotIntroPreview(_)
-                                        | BoxKind::TranslateBotInfo(_)
-                                        | BoxKind::MusicAttach(_)
-                                        | BoxKind::ModerateMessages(_)
-                                        | BoxKind::WelcomeMessages(_)
-                                        | BoxKind::CollectibleInfo(_)
-                                        | BoxKind::EditPeerTag(_)
-                                        | BoxKind::EditHistoryVisibility(_)
-                                        | BoxKind::EditGroupStickers(_)
-                                        | BoxKind::AttachedStickers(_)
-                                );
+                                let padding = if fills_width {
+                                    tg_ui::stand_in::Margins::default()
+                                } else {
+                                    style.content_padding
+                                };
+                                let body_w = (box_w - padding.horizontal()).max(80.0);
+                                let is_list =
+                                    matches!(&entry.kind, BoxKind::Share(s) if s.is_forward_list());
+                                let uses_scroll = is_list
+                                    || matches!(
+                                        entry.kind,
+                                        BoxKind::PeerList(_)
+                                            | BoxKind::CreateGroup(CreateGroupBoxState {
+                                                step: CreateGroupStep::AddMembers,
+                                                ..
+                                            })
+                                            | BoxKind::EditPeerInfo(_)
+                                            | BoxKind::EditPermissions(_)
+                                            | BoxKind::AdminsList(_)
+                                            | BoxKind::EditAdminRights(_)
+                                            | BoxKind::AutoDeleteTimer(_)
+                                            | BoxKind::EditContact(_)
+                                            | BoxKind::Language(_)
+                                            | BoxKind::TermsOfService(_)
+                                            | BoxKind::Contacts(_)
+                                            | BoxKind::EditInviteLinks(_)
+                                            | BoxKind::JoinRequests(_)
+                                            | BoxKind::EditPeerColor(_)
+                                            | BoxKind::ChatImport(_)
+                                            | BoxKind::PeerQr(_)
+                                            | BoxKind::EmojiUserpic(_)
+                                            | BoxKind::EditPeerReactions(_)
+                                            | BoxKind::VerifyPeers(_)
+                                            | BoxKind::StickerSet(_)
+                                            | BoxKind::Community(_)
+                                            | BoxKind::ManageCommunity(_)
+                                            | BoxKind::CommunityPendingRequests(_)
+                                            | BoxKind::AddToCommunity(_)
+                                            | BoxKind::EditBotInfo(_)
+                                            | BoxKind::BotIntroPreview(_)
+                                            | BoxKind::TranslateBotInfo(_)
+                                            | BoxKind::MusicAttach(_)
+                                            | BoxKind::ModerateMessages(_)
+                                            | BoxKind::WelcomeMessages(_)
+                                            | BoxKind::CollectibleInfo(_)
+                                            | BoxKind::EditPeerTag(_)
+                                            | BoxKind::EditHistoryVisibility(_)
+                                            | BoxKind::EditGroupStickers(_)
+                                            | BoxKind::AttachedStickers(_)
+                                    );
                                 ui.horizontal(|ui| {
-                                    ui.add_space(style.content_padding.left);
+                                    ui.add_space(padding.left);
                                     ui.vertical(|ui| {
                                         ui.set_min_width(body_w);
                                         ui.set_max_width(body_w);
@@ -1072,6 +1127,7 @@ impl BoxHost {
                                                 |ui| {
                                                     TgScrollArea::new(&entry.id, scroll_st)
                                                         .max_height(max_body_h)
+                                                        .fit_content(fills_width)
                                                         .show_shadows(true)
                                                         .show(ui, |ui| {
                                                             render_box_kind_body(
@@ -1114,7 +1170,7 @@ impl BoxHost {
                                     });
                                 });
 
-                                ui.add_space(style.content_padding.bottom);
+                                ui.add_space(padding.bottom);
 
                                 // Footer button row (`defaultBoxButton` / `attentionBoxButton`).
                                 if !modal.buttons.is_empty() || modal.left_button.is_some() {
@@ -1171,9 +1227,7 @@ impl BoxHost {
                         frame_start,
                         Vec2::new(box_w, inner_resp.rect.height()),
                     );
-                    if is_top {
-                        top_box_rect = final_rect;
-                    }
+                    top_box_rect = final_rect;
 
                     let bg_shape = egui::Shape::rect_filled(
                         final_rect,
@@ -1189,10 +1243,6 @@ impl BoxHost {
                         style.radius,
                         style.shadow.opacity * opacity * 0.45,
                     );
-                    if !is_top {
-                        RoundRect::new(style.radius, with_alpha(style.layer_bg, 0.35))
-                            .paint(ui.painter(), final_rect);
-                    }
                 });
         }
 
@@ -1209,6 +1259,17 @@ impl BoxHost {
                         .is_none_or(|p| !top_box_rect.contains(p)));
             if should_close {
                 triggered_action = Some((top.id.clone(), "__close__".to_owned()));
+            }
+        }
+
+        if triggered_action.is_none()
+            && let Some(top) = self.stack.last_mut()
+            && let BoxKind::EditContact(s) = &mut top.kind
+        {
+            if s.take_entered() {
+                triggered_action = Some((top.id.clone(), "save".to_owned()));
+            } else if s.is_over(&*backend) {
+                body_should_pop = true;
             }
         }
 
@@ -1282,6 +1343,14 @@ impl BoxHost {
                     choice: s.to_user_choice(false),
                 });
             }
+            // Escape and a click beside the box leave the topics of a forum first.
+            if let Some(top) = self.stack.last_mut()
+                && top.id == box_id
+                && let BoxKind::Share(share) = &mut top.kind
+                && share.go_back()
+            {
+                return;
+            }
             self.pop(ctx, colors);
             return;
         }
@@ -1340,6 +1409,27 @@ fn act_on_box(
                     events.push(BoxEvent::PeerUpdated(*pid));
                     events.push(BoxEvent::Toast(tr::lng_gigagroup_done()));
                 }
+                ConfirmTag::AddBot { bot_id, chat } => {
+                    let done = backend.add_members(*chat, &[*bot_id]);
+                    if added(events, done, *chat, backend).is_none() {
+                        return outcome;
+                    }
+                    // `close` of `addBotToGroup`: every box goes and the chat opens.
+                    events.push(BoxEvent::PeerCreated(*chat));
+                }
+                ConfirmTag::DeleteContact(pid) => {
+                    if !saved(events, backend.delete_contact(*pid)) {
+                        return outcome;
+                    }
+                    events.push(BoxEvent::PeerUpdated(*pid));
+                }
+                ConfirmTag::ResetContactPhoto(pid) => {
+                    let done = backend.clear_contact_profile_photo(*pid).map(|_| ());
+                    if !saved(events, done) {
+                        return outcome;
+                    }
+                    events.push(BoxEvent::PeerUpdated(*pid));
+                }
                 ConfirmTag::DeactivateAllUsernames(pid) => {
                     if !saved(events, backend.deactivate_all_channel_usernames(*pid)) {
                         return outcome;
@@ -1373,6 +1463,15 @@ fn act_on_box(
             if let Ok(new_id) = s.submit(backend) {
                 events.push(BoxEvent::PeerCreated(new_id));
                 events.push(BoxEvent::Toast(strings::TOAST_CONTACT_ADDED.to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::EditContact(s) if action_id == "save" => {
+            if !s.can_save() {
+                events.extend(s.complain().map(BoxEvent::Toast));
+            } else if let Ok(done) = s.submit(backend) {
+                events.push(BoxEvent::PeerUpdated(s.peer_id));
+                events.extend(done.map(BoxEvent::Toast));
                 should_pop = true;
             }
         }
@@ -1560,12 +1659,15 @@ fn act_on_box(
                     should_pop = true;
                 }
             }
+            PeerListPurpose::AddBot { .. } => {}
             PeerListPurpose::Generic => {
                 should_pop = true;
             }
         },
         BoxKind::Share(s) => {
-            if action_id == "copy_link" {
+            if action_id == "back" {
+                s.go_back();
+            } else if action_id == "copy_link" {
                 if let Some(ref link) = s.share_link {
                     ctx.copy_text(link.clone());
                     events.push(BoxEvent::Toast(format!(
@@ -1579,11 +1681,19 @@ fn act_on_box(
                         s.error = Some(strings::SHARE_SELECT_ONE_ERROR.to_owned());
                     } else {
                         s.error = None;
+                        let (targets, topics) = s.targets();
                         events.push(BoxEvent::ForwardMediaItem {
                             item,
-                            targets: s.selected.clone(),
+                            targets,
+                            topics,
                             comment: s.comment.clone(),
                         });
+                        should_pop = true;
+                    }
+                } else if s.contact.is_some() {
+                    if let Ok(target_count) = s.submit(backend) {
+                        events.push(BoxEvent::Forwarded { target_count });
+                        events.push(BoxEvent::Toast(tr::lng_share_done()));
                         should_pop = true;
                     }
                 } else if let Ok(n) = s.submit(backend) {
@@ -1688,14 +1798,23 @@ fn act_on_box(
             } else if action_id == "save" {
                 let saved = state.finalize_jpeg().and_then(|jpeg| match *target_peer {
                     Some(peer) => {
-                        backend
-                            .start_peer_photo(peer, jpeg)
-                            .map(|_| None)
-                            .map_err(|err| {
-                                tg_app_core::user_error::error_type_toast("photo upload", &err)
-                                    .into_text()
-                                    .unwrap_or_else(tr::lng_attach_failed)
-                            })
+                        let started = match state.contact_mode() {
+                            Some(mode) => {
+                                use tg_app_core::core_types::dto::contacts_extras as dto;
+                                let photo = dto::ContactProfilePhotoUpload::static_photo(
+                                    mode,
+                                    "photo.jpg",
+                                    jpeg,
+                                );
+                                backend.start_contact_photo(peer, photo, "")
+                            }
+                            None => backend.start_peer_photo(peer, jpeg),
+                        };
+                        started.map(|_| None).map_err(|err| {
+                            tg_app_core::user_error::error_type_toast("photo upload", &err)
+                                .into_text()
+                                .unwrap_or_else(tr::lng_attach_failed)
+                        })
                     }
                     // The group or channel is not created yet: its box keeps the photo.
                     None => Ok(Some(jpeg)),
@@ -1705,6 +1824,12 @@ fn act_on_box(
                         events.push(BoxEvent::PhotoCropped {
                             target_peer: *target_peer,
                         });
+                        // `processChosenPhoto` shows the chat where it was suggested.
+                        if let Some(peer) = *target_peer
+                            && state.contact_mode() == Some(ContactProfilePhotoMode::Suggest)
+                        {
+                            events.push(BoxEvent::OpenPeerHistory(peer));
+                        }
                         parent_photo = Some(kept);
                         should_pop = true;
                     }
@@ -1886,7 +2011,13 @@ fn act_on_box(
             let pid = s.peer_id;
             if saved(events, s.submit(backend)) {
                 events.push(BoxEvent::PeerUpdated(pid));
-                events.push(BoxEvent::Toast("Emoji avatar updated".to_owned()));
+                match s.contact_mode() {
+                    None => events.push(BoxEvent::Toast("Emoji avatar updated".to_owned())),
+                    Some(ContactProfilePhotoMode::Suggest) => {
+                        events.push(BoxEvent::OpenPeerHistory(pid));
+                    }
+                    Some(ContactProfilePhotoMode::Save) => {}
+                }
                 parent_photo = Some(None);
                 should_pop = true;
             }
@@ -2208,6 +2339,11 @@ fn render_box_kind_body(
             }
         }
         BoxKind::AddContact(s) => s.show_body(ui, colors),
+        BoxKind::EditContact(s) => {
+            if let Some(act) = s.show_body(ui, backend, colors) {
+                *deferred_push = edit_contact_step(s, act, body_events);
+            }
+        }
         BoxKind::CreateGroup(s) => {
             if let Some(CreatePeerBodyAction::OpenPhotoCrop) = s.show_body(ui, contacts, colors) {
                 *deferred_push = photo_crop_box(strings::CROP_GROUP_PHOTO_TITLE, None, body_events);
@@ -2550,11 +2686,30 @@ fn render_box_kind_body(
                     .into_iter()
                     .cloned()
                     .collect(),
+                PeerListPurpose::AddBot { bot_id } => {
+                    let offers = backend.profile_offers(bot_id).bot.unwrap_or_default();
+                    let fits = |chat: &&crate::info::backend::PeerProfile| {
+                        offers.rights_in(chat).is_some()
+                    };
+                    all_peers.iter().filter(fits).cloned().collect()
+                }
                 PeerListPurpose::Generic => all_peers.to_vec(),
             };
             s.show_body(ui, box_id, &pool, colors);
+            if let PeerListPurpose::AddBot { bot_id } = s.purpose
+                && let Some(chosen) = s.selected.pop()
+                && let Some(chat) = pool.iter().find(|chat| chat.id == chosen)
+                && let Some(next) = add_bot_step(bot_id, chat, backend)
+            {
+                *body_should_pop = matches!(next, BoxKind::EditAdminRights(_));
+                *deferred_push = Some(next);
+            }
         }
-        BoxKind::Share(s) => s.show_body(ui, all_peers, colors),
+        BoxKind::Share(s) => {
+            let had_choice = !s.selected.is_empty();
+            s.show_body(ui, backend, all_peers, colors);
+            *body_refresh_modal |= had_choice == s.selected.is_empty();
+        }
         BoxKind::Report(s) => s.show_body(ui, colors),
         BoxKind::DeleteMessages(s) => {
             if s.future_creator.is_none()
@@ -2860,12 +3015,94 @@ fn render_box_kind_body(
 
 /// The crop box over an image file the person chooses; `target_peer` is `None` for a group or
 /// channel that is not created yet.
+/// The question about adding a bot to `chat`, or the box with the rights it gets there
+/// (`AddBotToGroupBoxController::addBotToGroup`).
+fn add_bot_step(
+    bot_id: PeerId,
+    chat: &crate::info::backend::PeerProfile,
+    backend: &dyn InfoBackend,
+) -> Option<BoxKind> {
+    let rights = backend.profile_offers(bot_id).bot?.rights_in(chat)?;
+    if rights.is_empty() {
+        let text = tr::lng_bot_sure_invite(&chat.title);
+        let tag = ConfirmTag::AddBot {
+            bot_id,
+            chat: chat.id,
+        };
+        let state = ConfirmBoxState::new("", text, tr::lng_box_ok(), tag);
+        return Some(BoxKind::Confirm(state));
+    }
+    let bot = backend.peer_profile(bot_id)?;
+    let state = EditAdminRightsBoxState::for_bot(chat, &bot, rights);
+    Some(BoxKind::EditAdminRights(state))
+}
+
+/// The box that opens over «Edit contact» after a click in it.
+fn edit_contact_step(
+    s: &EditContactBoxState,
+    act: EditContactAct,
+    events: &mut Vec<BoxEvent>,
+) -> Option<BoxKind> {
+    let ask = |text: String, button: String, tag: ConfirmTag| {
+        BoxKind::Confirm(ConfirmBoxState::new("", text, button, tag))
+    };
+    let crop = |mut chosen: BoxKind, mode| {
+        if let BoxKind::PhotoCrop { state, .. } = &mut chosen {
+            state.set_contact(mode, &s.short_name());
+        }
+        chosen
+    };
+    let peer = Some(s.peer_id);
+    match act {
+        EditContactAct::Delete => {
+            let text = tr::lng_sure_delete_contact(&s.title);
+            let tag = ConfirmTag::DeleteContact(s.peer_id);
+            Some(BoxKind::Confirm(
+                ConfirmBoxState::new("", text, tr::lng_box_delete(), tag).attention(true),
+            ))
+        }
+        EditContactAct::ResetPhoto => Some(ask(
+            tr::lng_profile_photo_reset_sure(&s.short_name()),
+            tr::lng_profile_photo_reset_button(),
+            ConfirmTag::ResetContactPhoto(s.peer_id),
+        )),
+        EditContactAct::PhotoMenu => {
+            events.push(BoxEvent::ContactPhotoMenu);
+            None
+        }
+        EditContactAct::SuggestBirthday => {
+            events.push(BoxEvent::SuggestBirthday(s.peer_id));
+            None
+        }
+        EditContactAct::ChoosePhoto(mode) => {
+            photo_crop_box("", peer, events).map(|chosen| crop(chosen, mode))
+        }
+        EditContactAct::PastePhoto(mode) => {
+            let picture = PhotoCropBoxState::from_bytes("", s.clipboard()?);
+            crop_box(picture, peer, events).map(|chosen| crop(chosen, mode))
+        }
+        EditContactAct::EmojiPhoto(mode) => {
+            let catalog = tg_app_core::chat_helpers::backend::DefaultEmojiCatalogKind::ProfilePhoto;
+            let state = EmojiUserpicBoxState::with_catalog_kind(s.peer_id, &s.title, catalog);
+            Some(BoxKind::EmojiUserpic(state.for_contact(mode)))
+        }
+    }
+}
+
 fn photo_crop_box(
     title: &str,
     target_peer: Option<PeerId>,
     events: &mut Vec<BoxEvent>,
 ) -> Option<BoxKind> {
-    match PhotoCropBoxState::choose_file(title)? {
+    crop_box(PhotoCropBoxState::choose_file(title)?, target_peer, events)
+}
+
+fn crop_box(
+    picture: Result<PhotoCropBoxState, String>,
+    target_peer: Option<PeerId>,
+    events: &mut Vec<BoxEvent>,
+) -> Option<BoxKind> {
+    match picture {
         Ok(state) => Some(BoxKind::PhotoCrop {
             state: Box::new(state),
             target_peer,

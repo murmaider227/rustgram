@@ -451,24 +451,8 @@ impl ViewOnceLayer {
                 .map(|i| c + Vec2::angled(start + i as f32 * 0.25) * (VOICE_BUTTON / 2.0 - 6.0))
                 .collect();
             painter.add(Shape::line(points, Stroke::new(2.5, Color32::WHITE)));
-        } else if is_playing {
-            for dx in [-3.5, 3.5] {
-                painter.rect_filled(
-                    Rect::from_center_size(Pos2::new(c.x + dx, c.y), Vec2::new(3.2, 13.0)),
-                    CornerRadius::same(1),
-                    Color32::WHITE,
-                );
-            }
         } else {
-            painter.add(Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 4.0, c.y - 7.5),
-                    Pos2::new(c.x + 8.0, c.y),
-                    Pos2::new(c.x - 4.0, c.y + 7.5),
-                ],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
+            crate::history::look::paint_play_icon(painter, c, is_playing, Color32::WHITE);
         }
 
         let left = button.right() + VOICE_PADDING;

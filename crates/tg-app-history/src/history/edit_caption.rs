@@ -144,11 +144,7 @@ impl EditCaptionBoxState {
             .fixed_pos(full.min)
             .show(ui.ctx(), |ui| {
                 let (r, resp) = ui.allocate_exact_size(full.size(), Sense::click());
-                ui.painter().rect_filled(
-                    r,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                );
+                tg_ui::dim::dim(ui.painter(), r, 1.0);
                 if resp.clicked() {
                     clicked_outside = true;
                 }

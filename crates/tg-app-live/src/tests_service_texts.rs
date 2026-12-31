@@ -1379,3 +1379,32 @@ fn a_notification_about_a_service_message_has_the_whole_sentence_once() {
     assert!(notification.is_service);
     assert_eq!(notification.text, "Anna pinned \"hello\"");
 }
+
+/// The names are links to the people, in the order of the language, and the text is the same as
+/// without them.
+#[test]
+fn the_names_in_a_service_message_are_links() {
+    use tg_app_core::history::backend::ServiceLinkTarget;
+
+    let s = session();
+    let action = A::ChatAddUser {
+        users: vec![UserId(1003)],
+    };
+    let msg = message(GROUP, ANNA, action.clone());
+    let (text, links) = crate::service_texts::service_text_with_links(&s, &msg, &action);
+    assert_eq!(text, service_text(&s, &msg, &action));
+    let links = links.into_iter().map(|link| {
+        let chars = text.chars().skip(link.chars.start);
+        (
+            chars.take(link.chars.len()).collect::<String>(),
+            link.target,
+        )
+    });
+    let links: Vec<_> = links.collect();
+    let of = |peer: PeerId| {
+        let name = s.peer(peer).expect("a person").name().to_owned();
+        let target = ServiceLinkTarget::Peer(crate::convert::from_data_peer(peer));
+        (name, target)
+    };
+    assert_eq!(links, [of(ANNA), of(BOT)]);
+}

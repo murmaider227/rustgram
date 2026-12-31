@@ -992,8 +992,9 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
         }
         tl_enums::Message::Service(s) => {
             let peer_id = peer_id_from_tl(&s.peer_id);
+            // In a supergroup nobody is named then but the group itself (`HistoryItem::_from`).
             let from_id = s.from_id.as_ref().map(peer_id_from_tl).or_else(|| {
-                if s.out && !s.post {
+                if s.out && !s.post && !peer_id.is_channel() {
                     Some(PeerId::from_user(self_id))
                 } else {
                     None

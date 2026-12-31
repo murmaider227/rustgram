@@ -502,7 +502,7 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
     step_n(&mut harness, 3);
     give_side_profile_stack_history(&mut harness, editable_bot_peer);
 
-    // "Edit Bot Info" lives in the profile `⋮` menu (rightmost "More actions" button).
+    // "Manage Bot" lives in the profile `⋮` menu (rightmost "More actions" button).
     let more = harness
         .get_all_by_label("More actions")
         .max_by(|a, b| {
@@ -515,7 +515,9 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
         .expect("profile More actions button");
     more.click();
     step_n(&mut harness, 3);
-    harness.get_by_label("Edit Bot Info").click();
+    harness
+        .get_by_label(&tg_lang::tr::lng_manage_bot_title())
+        .click();
     step_n(&mut harness, 3);
     crate::send_wait::wait_screen(&mut harness, "the texts of the bot", |h| {
         matches!(

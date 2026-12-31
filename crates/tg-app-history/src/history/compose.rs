@@ -12,13 +12,13 @@
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Id, Key, Pos2, Rect, Role,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo,
 };
 use tg_chat::send_options::{
     BuiltSendMenu, SendMenuDetails, SendMenuItem, SendMenuType, build_send_menu,
 };
 use tg_text::TextWithEntities;
-use tg_ui::widgets::buttons::{IconKind, paint_icon};
+use tg_ui::tg_style::st;
 use tg_ui::widgets::rich_input::{
     EditLinkDialogAction, EditLinkDialogState, FormatAction, FormattingContextMenu,
     FormattingMenuEvent, RichEditState, RichInputPalette, detect_format_shortcut,
@@ -30,6 +30,7 @@ use crate::bots::reply_keyboard::paint_reply_keyboard_toggle_button;
 use crate::history::backend::{
     DraftMessage, HistoryBackend, SendMessageExtended, ThreadDraft, TypingAction,
 };
+use crate::history::channel_bar::{self, BottomButton, BottomButtonAction};
 use crate::history::compose_extras::{
     ComposeSpellchecker, InlineBotPanelState, InlineBotQueryHook, LinkPreviewEditorState,
     MessageEffectsPickerState, RecordButtonMode, RecordedVoice, RoundVideoRecorderState,
@@ -38,6 +39,7 @@ use crate::history::compose_extras::{
 };
 use crate::history::field_bar::{BarPicture, field_bar_height};
 use crate::history::file_places::section_field_id;
+use crate::history::look;
 use crate::history::rich_compose::{
     ComposeHistoryShortcut, FormatStripAction, MentionAutocompleteState,
     QuickReplyAutocompleteState, RichThreadDraft, detect_compose_history_shortcut,
@@ -51,6 +53,7 @@ use crate::history::send_flight::SendingFieldText;
 use crate::history::text_bridge::parse_compose_markdown;
 use crate::history::theme::HistoryColors;
 use tg_app_core::core_types::dto::monoforum::SuggestOptions;
+use tg_app_core::history::peer_menu::{ChannelMove, PeerMenuCaps};
 use tg_app_core::history::pending_sends::{EditDraft, RefusedSend, SendPlace};
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
@@ -67,6 +70,8 @@ pub const SEND_MY_TYPING_INTERVAL_MS: u64 = 5_000;
 pub const COMPOSE_MIN_HEIGHT: f32 = 46.0;
 /// From the row to the field above and below it (`historySendPadding`).
 const FIELD_PADDING: f32 = 9.0;
+/// A button beside the field (`historyAttach.width`).
+const BUTTON_WIDTH: f32 = 44.0;
 /// The menu of the send button is at least this wide.
 const SEND_MENU_MIN_WIDTH: f32 = 196.0;
 /// Around the text in the field (`setDocumentMargin` of `InitMessageFieldGeometry`).
@@ -96,9 +101,13 @@ impl SendShortcut {
         if !enter_pressed {
             return false;
         }
+        // `InputField::ShouldSubmit`: both keys together always send.
+        if shift && ctrl_or_cmd {
+            return true;
+        }
         match self {
             Self::Enter => !shift && !ctrl_or_cmd,
-            Self::CtrlEnter => ctrl_or_cmd && !shift,
+            Self::CtrlEnter => ctrl_or_cmd,
         }
     }
 }
@@ -241,6 +250,12 @@ impl TypingThrottle {
 pub enum ComposeEvent {
     /// "Mute" / "Unmute" under a chat the person cannot write to (`HistoryWidget::toggleMuteUnmute`).
     ToggleMute,
+    /// The gift beside the button of a channel (`HistoryWidget::_giftToChannel`).
+    GiftToChannel,
+    /// "Archive" or "Unarchive" of a channel.
+    ToggleArchive,
+    /// "Remove from Chats", "Add to Chats", "Remove from News".
+    MoveChannel(ChannelMove),
     /// The button that is there while messages are scheduled (`HistoryWidget::_scheduled`).
     OpenScheduled,
     /// "Join Channel" / "Join Group" (`HistoryWidget::joinChannel`).
@@ -456,6 +471,8 @@ pub struct ComposeControls {
     pub send_menu_open: bool,
     /// True while Attach menu (Files / Poll / Location / Contact) is open.
     pub attach_menu_open: bool,
+    /// The emoji panel is shown for this field: its button is in the active colour.
+    pub emoji_panel_open: bool,
     /// Files can come in: the attach button opens the file dialog, and its menu opens when the
     /// pointer stays on it (`_attachBotsMenu`).
     pub takes_files: bool,
@@ -557,6 +574,7 @@ impl Default for ComposeControls {
             silent_mode: false,
             send_menu_open: false,
             attach_menu_open: false,
+            emoji_panel_open: false,
             takes_files: false,
             covered: false,
             keys_elsewhere: false,
@@ -1367,13 +1385,6 @@ impl ComposeControls {
 
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.left(), rect.top()),
-                Pos2::new(rect.right(), rect.top()),
-            ],
-            Stroke::new(1.0, colors.divider),
-        );
 
         // Read-only broadcast channel bottom bar ("MUTE" / "UNMUTE").
         if !can_send {
@@ -1387,36 +1398,47 @@ impl ComposeControls {
                 !caps.am_in
                     && caps.kind != tg_app_core::history::peer_menu::PeerMenuKind::BasicGroup
             });
-            let asks = caps.is_some_and(|caps| caps.request_to_join && !caps.am_creator);
+            let asks = caps
+                .as_ref()
+                .is_some_and(|caps| caps.request_to_join && !caps.am_creator);
             let label = match (outside, channel, muted) {
-                (true, true, _) => tg_lang::tr::lng_profile_join_channel().to_uppercase(),
-                (true, false, _) if asks => {
-                    tg_lang::tr::lng_profile_apply_to_join_group().to_uppercase()
-                }
-                (true, false, _) => tg_lang::tr::lng_profile_join_group().to_uppercase(),
-                (false, true, true) => "UNMUTE CHANNEL".to_owned(),
-                (false, true, false) => "MUTE CHANNEL".to_owned(),
-                (false, false, true) => tg_lang::tr::lng_channel_unmute().to_uppercase(),
-                (false, false, false) => tg_lang::tr::lng_channel_mute().to_uppercase(),
-            };
-            let button = ui.interact(rect, self.id("tg_compose_mute_join"), Sense::click());
-            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-            if button.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                (true, true, _) => tg_lang::tr::lng_profile_join_channel(),
+                (true, false, _) if asks => tg_lang::tr::lng_profile_apply_to_join_group(),
+                (true, false, _) => tg_lang::tr::lng_profile_join_group(),
+                (false, _, true) => tg_lang::tr::lng_channel_unmute(),
+                (false, _, false) => tg_lang::tr::lng_channel_mute(),
             }
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(13.0),
-                colors.active_text_fg,
-            );
-            if button.clicked() {
-                events.push(if outside {
-                    ComposeEvent::JoinChat
-                } else {
-                    ComposeEvent::ToggleMute
-                });
+            .to_uppercase();
+            let of_channel = caps.filter(|_| channel);
+            // What is not known is shown as for most channels (`Api::UsesNewsSubscription`).
+            let uses_news = channel && of_channel.as_ref().is_none_or(|caps| caps.uses_news);
+            let is = |fact: fn(&PeerMenuCaps) -> bool| of_channel.as_ref().is_some_and(fact);
+            let button = if uses_news && !outside {
+                BottomButton::AddedToChats {
+                    muted,
+                    archived: is(|caps| caps.archived),
+                    can_archive: is(|caps| caps.can_archive),
+                }
+            } else if uses_news && is(|caps| caps.in_news) {
+                BottomButton::AddedToNews
+            } else {
+                BottomButton::Text(&label)
+            };
+            let has_gifts = is(|caps| caps.gifts_available);
+            let id = self.id("tg_compose_mute_join");
+            match channel_bar::show(ui, rect, id, button, has_gifts, colors) {
+                Some(BottomButtonAction::Clicked) if outside => {
+                    events.push(ComposeEvent::JoinChat);
+                }
+                Some(BottomButtonAction::Clicked | BottomButtonAction::ToggleMute) => {
+                    events.push(ComposeEvent::ToggleMute);
+                }
+                Some(BottomButtonAction::ToggleArchive) => {
+                    events.push(ComposeEvent::ToggleArchive);
+                }
+                Some(BottomButtonAction::Move(to)) => events.push(ComposeEvent::MoveChannel(to)),
+                Some(BottomButtonAction::Gift) => events.push(ComposeEvent::GiftToChannel),
+                None => {}
             }
             return events;
         }
@@ -1448,9 +1470,8 @@ impl ComposeControls {
             if !use_rich_inline {
                 self.inline_bot.sync_from_text(&self.text, be);
             }
-            let mention_cands = be.chat_mention_candidates(peer_id);
             self.mention_autocomplete
-                .update(&self.rich_edit, &mention_cands);
+                .update(&self.rich_edit, || be.chat_mention_candidates(peer_id));
         }
 
         // Floating `@mention` autocomplete popup above compose bar (`MentionName` insertion).
@@ -1548,117 +1569,58 @@ impl ComposeControls {
         }
 
         let input_bar = Rect::from_min_max(Pos2::new(rect.left(), field_top), rect.max);
-        let mut left_edge = input_bar.left() + 8.0;
-
-        // 3. Optional Send-As peer chooser button when peer allows posting as channel/alias.
-        if send_as_peers.len() > 1 {
-            let sa_rect = Rect::from_center_size(
-                Pos2::new(
-                    left_edge + 16.0,
-                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-                ),
-                Vec2::splat(30.0),
-            );
-            let sa_resp = ui.interact(sa_rect, self.id("tg_compose_send_as"), Sense::click());
-            if sa_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let active_sa = self
-                .send_as
-                .selected
-                .and_then(|id| send_as_peers.iter().find(|p| p.peer_id == id))
-                .unwrap_or(&send_as_peers[0]);
-            sa_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, format!("Send as {}", active_sa.title))
-            });
-            let [r, g, b] = active_sa.avatar_rgb;
-            ui.painter()
-                .circle_filled(sa_rect.center(), 13.0, Color32::from_rgb(r, g, b));
-            let ch = active_sa.title.chars().next().unwrap_or('A').to_string();
-            ui.painter().text(
-                sa_rect.center(),
-                Align2::CENTER_CENTER,
-                ch,
-                FontId::proportional(11.5),
-                Color32::WHITE,
-            );
-            if sa_resp
-                .on_hover_text(format!("Sending as {} (click to switch)", active_sa.title))
-                .clicked()
-            {
-                self.send_as.open = !self.send_as.open;
-            }
-            if let Some(chosen_sa) =
-                self.send_as
-                    .show_popup(ui, sa_rect.left_top(), send_as_peers, colors)
-            {
-                events.push(ComposeEvent::SaveDefaultSendAs(chosen_sa));
-            }
-            left_edge = sa_rect.right() + 4.0;
-        }
+        let buttons_top = input_bar.bottom() - COMPOSE_MIN_HEIGHT;
+        let mut left_edge = input_bar.left() + st::history_send_right.raw() as f32;
 
         // 3b. Optional Bot Menu Button (Commands or Web App) at the left edge of bot chats.
         if let Some(ref chrome) = bot_chrome
             && let Some(menu_btn) = chrome.menu_button
             && (menu_btn.is_web_app() || chrome.has_bot_commands)
         {
+            // `HistoryWidget::moveFieldControls`.
+            let skip = st::history_bot_menu_skip.raw() as f32;
+            let height = st::history_bot_menu_button.height.raw() as f32;
+            left_edge = input_bar.left() + skip;
             let menu_max = Rect::from_min_size(
-                Pos2::new(left_edge, input_bar.bottom() - 40.0),
-                Vec2::new(146.0, 32.0),
+                Pos2::new(left_edge, input_bar.bottom() - skip - height),
+                Vec2::new(st::history_bot_menu_max_width.raw() as f32, height),
             );
+            // `kSmallMenuAfter`: a longer message leaves room for the icon alone.
+            let is_small = self.text.chars().count() > 10;
             let out = ui.scope_builder(egui::UiBuilder::new().max_rect(menu_max), |ui| {
                 paint_bot_menu_button(
                     ui,
                     menu_btn,
                     chrome.has_bot_commands,
                     chrome.commands_popup_open,
-                    false,
+                    is_small,
                     chrome.palette,
                 )
             });
             if let Some(act) = out.inner {
                 events.push(ComposeEvent::BotMenuButton(act));
             }
-            left_edge += out.response.rect.width().max(68.0) + 6.0;
+            left_edge = out.response.rect.right();
         }
 
         // 4. Left Attach button (opens Attach Menu: Files / Poll / Location / Contact + Attach Menu Bots)
         let use_bot_attach = bot_chrome.as_ref().is_some_and(|c| c.use_bot_attach_menu);
         let attach_highlighted =
             self.attach_menu_open || bot_chrome.as_ref().is_some_and(|c| c.bot_attach_open);
-        let attach_rect = Rect::from_center_size(
-            Pos2::new(
-                left_edge + 16.0,
-                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-            ),
-            Vec2::splat(34.0),
+        let attach_resp = look::icon_button(
+            ui,
+            Pos2::new(left_edge, buttons_top),
+            self.id("tg_compose_attach"),
+            &st::history_attach,
+            attach_highlighted.then_some(st::history_attach.icon_over),
+            "Attach",
+            colors,
         );
-        let attach_resp = ui.interact(attach_rect, self.id("tg_compose_attach"), Sense::click());
-        attach_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Attach"));
-        if attach_resp.hovered() || attach_highlighted {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(attach_rect.center(), 17.0, colors.bar_bg_over);
-        }
-        // `st::historyAttach` (chat/input_attach) at its own size.
-        let attach_fg = if attach_highlighted {
-            colors.accent
-        } else {
-            colors.sub_text_fg
-        };
-        if !tg_app_core::ui_icons::paint_style_tinted(
-            ui.painter(),
-            Rect::from_center_size(attach_rect.center(), Vec2::splat(40.0)),
-            tg_ui::tg_style::st::history_attach.icon,
-            attach_fg,
-        ) {
-            paint_icon(
-                ui.painter(),
-                attach_rect.shrink(8.0),
-                IconKind::Attach,
-                attach_fg,
-            );
-        }
+        let attach_rect = Rect::from_min_size(
+            Pos2::new(left_edge, buttons_top),
+            Vec2::new(BUTTON_WIDTH, COMPOSE_MIN_HEIGHT),
+        );
+        left_edge = attach_rect.right();
         self.attach_button = attach_rect;
         let attach_resp = if self.takes_files {
             attach_resp
@@ -1697,6 +1659,53 @@ impl ComposeControls {
             self.paint_attach_menu(ui, attach_rect.left_top(), colors, &mut events);
         }
 
+        // 3. Optional Send-As peer chooser button when peer allows posting as channel/alias.
+        if send_as_peers.len() > 1 {
+            let sa_rect = Rect::from_center_size(
+                Pos2::new(
+                    left_edge + BUTTON_WIDTH / 2.0,
+                    buttons_top + COMPOSE_MIN_HEIGHT / 2.0,
+                ),
+                Vec2::splat(30.0),
+            );
+            let sa_resp = ui.interact(sa_rect, self.id("tg_compose_send_as"), Sense::click());
+            if sa_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let active_sa = self
+                .send_as
+                .selected
+                .and_then(|id| send_as_peers.iter().find(|p| p.peer_id == id))
+                .unwrap_or(&send_as_peers[0]);
+            sa_resp.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Send as {}", active_sa.title))
+            });
+            let [r, g, b] = active_sa.avatar_rgb;
+            ui.painter()
+                .circle_filled(sa_rect.center(), 13.0, Color32::from_rgb(r, g, b));
+            let ch = active_sa.title.chars().next().unwrap_or('A').to_string();
+            ui.painter().text(
+                sa_rect.center(),
+                Align2::CENTER_CENTER,
+                ch,
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+            if sa_resp
+                .on_hover_text(format!("Sending as {} (click to switch)", active_sa.title))
+                .clicked()
+            {
+                self.send_as.open = !self.send_as.open;
+            }
+            if let Some(chosen_sa) =
+                self.send_as
+                    .show_popup(ui, sa_rect.left_top(), send_as_peers, colors)
+            {
+                events.push(ComposeEvent::SaveDefaultSendAs(chosen_sa));
+            }
+            left_edge += BUTTON_WIDTH;
+        }
+
         // 5. Right buttons (`HistoryWidget::updateControlsGeometry`): Send/Mic, Emoji and, for
         // broadcast channels the user can post in, the silent toggle (`hasSilentToggle`).
         // Message effects live in the Send menu (`lng_effect_add_title`).
@@ -1708,44 +1717,25 @@ impl ComposeControls {
             .place
             .is_none_or(|place| matches!(place.thread, ThreadKey::Main(_)));
         let show_silent_toggle = is_broadcast && in_channel && can_send;
-        let send_rect = Rect::from_center_size(
-            Pos2::new(
-                input_bar.right() - 24.0,
-                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-            ),
-            Vec2::new(44.0, 46.0),
-        );
-        let emoji_rect = Rect::from_center_size(
-            Pos2::new(
-                send_rect.left() - 22.0,
-                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-            ),
-            Vec2::new(44.0, 46.0),
-        );
+        // From the right edge: send, emoji, the toggle of the channel or of the bot keyboard, a
+        // suggested post, the scheduled messages.
+        let mut right_edge = input_bar.right() - st::history_send_right.raw() as f32;
+        let mut take_button = || {
+            right_edge -= BUTTON_WIDTH;
+            Rect::from_min_size(
+                Pos2::new(right_edge, buttons_top),
+                Vec2::new(BUTTON_WIDTH, COMPOSE_MIN_HEIGHT),
+            )
+        };
+        let send_rect = take_button();
+        let emoji_rect = take_button();
         let effects_rect = emoji_rect;
-        let silent_rect = Rect::from_center_size(
-            Pos2::new(
-                emoji_rect.left() - 22.0,
-                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-            ),
-            Vec2::new(44.0, 46.0),
-        );
+        let silent_rect = show_silent_toggle.then(&mut take_button);
 
-        let mut right_edge = if show_silent_toggle {
-            silent_rect.left()
-        } else {
-            emoji_rect.left()
-        } - 4.0;
         if let Some(ref chrome) = bot_chrome
             && chrome.has_reply_keyboard
         {
-            let kb_btn_rect = Rect::from_center_size(
-                Pos2::new(
-                    right_edge - 17.0,
-                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-                ),
-                Vec2::splat(34.0),
-            );
+            let kb_btn_rect = Rect::from_center_size(take_button().center(), Vec2::splat(34.0));
             let clicked = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(kb_btn_rect), |ui| {
                     paint_reply_keyboard_toggle_button(
@@ -1760,73 +1750,42 @@ impl ComposeControls {
             if clicked {
                 events.push(ComposeEvent::ToggleReplyKeyboard);
             }
-            right_edge = kb_btn_rect.left() - 4.0;
-        }
-        // `HistoryWidget::refreshScheduledToggle`: only while there are scheduled messages.
-        if can_send && backend.is_some_and(|be| self.has_scheduled(peer_id, be)) {
-            let rect = Rect::from_center_size(
-                Pos2::new(
-                    right_edge - 18.0,
-                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-                ),
-                Vec2::new(36.0, 46.0),
-            );
-            let resp = ui
-                .interact(rect, self.id("tg_compose_scheduled"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let label = tg_lang::tr::lng_scheduled_messages();
-            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-            if resp.hovered() {
-                ui.painter()
-                    .circle_filled(rect.center(), 16.0, colors.bar_bg_over);
-            }
-            let icon = tg_ui::tg_style::st::history_scheduled_toggle.icon;
-            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
-            tg_app_core::ui_icons::paint_style_own(ui.painter(), icon_rect, icon);
-            if resp.on_hover_text(&label).clicked() {
-                events.push(ComposeEvent::OpenScheduled);
-            }
-            right_edge = rect.left() - 4.0;
         }
         // `ChatWidget::refreshSuggestPostToggle`.
         if self.offers_posts() {
-            let rect = Rect::from_center_size(
-                Pos2::new(
-                    right_edge - 18.0,
-                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-                ),
-                Vec2::new(36.0, 46.0),
+            let resp = look::icon_button(
+                ui,
+                take_button().min,
+                self.id("tg_compose_suggest"),
+                &st::history_suggest_post_toggle,
+                self.suggest
+                    .is_some()
+                    .then_some(st::history_suggest_icon_active),
+                "Suggest Post",
+                colors,
             );
-            let resp = ui
-                .interact(rect, self.id("tg_compose_suggest"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Suggest Post"));
-            if resp.hovered() {
-                ui.painter()
-                    .circle_filled(rect.center(), 16.0, colors.bar_bg_over);
-            }
-            let color = if self.suggest.is_some() {
-                colors.accent
-            } else {
-                colors.sub_text_fg
-            };
-            tg_app_core::ui_icons::paint_style_tinted(
-                ui.painter(),
-                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
-                tg_ui::tg_style::st::history_suggest_post_toggle.icon,
-                color,
-            );
-            if resp.on_hover_text("Suggest Post").clicked() {
+            if resp.clicked() {
                 events.push(ComposeEvent::SuggestPost);
             }
-            right_edge = rect.left() - 4.0;
+        }
+        // `HistoryWidget::refreshScheduledToggle`: only while there are scheduled messages.
+        if can_send && backend.is_some_and(|be| self.has_scheduled(peer_id, be)) {
+            let resp = look::icon_button(
+                ui,
+                take_button().min,
+                self.id("tg_compose_scheduled"),
+                &st::history_scheduled_toggle,
+                None,
+                &tg_lang::tr::lng_scheduled_messages(),
+                colors,
+            );
+            if resp.clicked() {
+                events.push(ComposeEvent::OpenScheduled);
+            }
         }
         if slow_mode_remaining_secs > 0 {
             let sm_rect = Rect::from_center_size(
-                Pos2::new(
-                    right_edge - 24.0,
-                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
-                ),
+                Pos2::new(right_edge - 24.0, buttons_top + COMPOSE_MIN_HEIGHT / 2.0),
                 Vec2::new(46.0, 22.0),
             );
             paint_slow_mode_badge(ui.painter(), sm_rect, slow_mode_remaining_secs, colors);
@@ -1845,46 +1804,17 @@ impl ComposeControls {
         }
 
         // Silent broadcast toggle (`HistoryWidget::_silent`, broadcast channels only).
-        if show_silent_toggle {
-            let silent_resp =
-                ui.interact(silent_rect, self.id("tg_compose_silent"), Sense::click());
-            silent_resp.widget_info(|| {
-                WidgetInfo::selected(
-                    Role::Button,
-                    true,
-                    self.silent_mode,
-                    tg_lang::tr::lng_shortcuts_silent_send(),
-                )
-            });
-            if silent_resp.hovered() || self.silent_mode {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter()
-                    .circle_filled(silent_rect.center(), 14.0, colors.bar_bg_over);
-            }
-            let silent_color = if self.silent_mode {
-                colors.accent
-            } else {
-                colors.sub_text_fg
-            };
-            let silent_icon = if self.silent_mode {
-                tg_ui::tg_style::st::menu_icon_mute
-            } else {
-                tg_ui::tg_style::st::menu_icon_notifications
-            };
-            tg_app_core::ui_icons::paint_style_tinted(
-                ui.painter(),
-                Rect::from_center_size(silent_rect.center(), Vec2::splat(16.0)),
-                silent_icon,
-                silent_color,
+        if let Some(silent_rect) = silent_rect {
+            let silent_resp = look::icon_button(
+                ui,
+                silent_rect.min,
+                self.id("tg_compose_silent"),
+                &st::history_silent_toggle,
+                self.silent_mode.then_some(st::history_silent_toggle_on),
+                &tg_lang::tr::lng_shortcuts_silent_send(),
+                colors,
             );
-            if silent_resp
-                .on_hover_text(if self.silent_mode {
-                    "Silent send ON (no sound)"
-                } else {
-                    "Toggle silent send"
-                })
-                .clicked()
-            {
+            if silent_resp.clicked() {
                 self.silent_mode = !self.silent_mode;
             }
         }
@@ -1910,19 +1840,36 @@ impl ComposeControls {
             .show_popup(ui, effects_rect.right_top(), colors);
 
         // Emoji panel button
-        let emoji_resp = ui.interact(emoji_rect, self.id("tg_compose_emoji"), Sense::click());
-        emoji_resp
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Emoji, stickers and GIFs"));
-        if emoji_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(emoji_rect.center(), 16.0, colors.bar_bg_over);
-        }
-        paint_emoji_button_icon(ui.painter(), emoji_rect.center(), colors.sub_text_fg);
-        if emoji_resp
-            .on_hover_text("Emoji, stickers and GIFs")
-            .clicked()
-        {
+        let emoji_resp = look::icon_button(
+            ui,
+            emoji_rect.min,
+            self.id("tg_compose_emoji"),
+            &st::history_attach_emoji.inner,
+            self.emoji_panel_open
+                .then_some(st::history_attach_emoji_active),
+            "Emoji, stickers and GIFs",
+            colors,
+        );
+        // `EmojiButton::paintEvent`: the circle around the face is half the icon wide.
+        let face = look::icon_size(st::history_attach_emoji.inner.icon).x;
+        // Half a pixel less: the painter feathers a stroke on both sides.
+        let circle = face / 2.0 - (face / 4.0).trunc() - 0.5;
+        ui.painter().circle_stroke(
+            emoji_rect.center(),
+            circle,
+            Stroke::new(
+                1.5,
+                look::named(
+                    colors,
+                    match (self.emoji_panel_open, emoji_resp.hovered()) {
+                        (true, _) => "windowBgActive",
+                        (false, true) => "historyComposeIconFgOver",
+                        (false, false) => "historyComposeIconFg",
+                    },
+                ),
+            ),
+        );
+        if emoji_resp.clicked() {
             events.push(ComposeEvent::ToggleEmojiPanel);
         }
 
@@ -1931,9 +1878,12 @@ impl ComposeControls {
 
         // 6. Multi-line compose field OR live `tg-audio` voice recording waveform bar
         let field_rect = Rect::from_min_max(
-            Pos2::new(attach_rect.right() + 6.0, input_bar.top() + FIELD_PADDING),
             Pos2::new(
-                right_edge.max(attach_rect.right() + 60.0),
+                left_edge + FIELD_TEXT_MARGIN,
+                input_bar.top() + FIELD_PADDING,
+            ),
+            Pos2::new(
+                right_edge.max(left_edge + 60.0),
                 input_bar.bottom() - FIELD_PADDING,
             ),
         );
@@ -2080,14 +2030,32 @@ impl ComposeControls {
             let mut input_secondary_pos = None;
             self.last_field_text = None;
             let mut drawn = None;
-            // One line, whatever the width (`InputField::paintEvent` elides it).
-            let hint_width = (field_rect.width() - 8.0).max(0.0);
-            let hint = tg_ui::elide::elide_end(
-                ui.painter(),
-                placeholder,
-                &FontId::proportional(13.0),
-                hint_width,
-            );
+            // One line, whatever the width (`InputField::paintEvent` elides it), two pixels right
+            // of the text (`historyComposeField.placeholderMargins`).
+            if self.rich_edit.text.is_empty() {
+                let hint = tg_ui::elide::elide_end(
+                    ui.painter(),
+                    placeholder,
+                    &FontId::proportional(13.0),
+                    (field_rect.width() - 8.0).max(0.0),
+                );
+                let fg = if was_focused {
+                    "placeholderFgActive"
+                } else {
+                    "placeholderFg"
+                };
+                let margin = st::history_compose_field.placeholder_margins.left.raw() as f32;
+                ui.painter().text(
+                    Pos2::new(
+                        field_rect.left() + margin,
+                        field_rect.top() + FIELD_TEXT_MARGIN,
+                    ),
+                    Align2::LEFT_TOP,
+                    hint,
+                    FontId::proportional(13.0),
+                    look::named(colors, fg),
+                );
+            }
             ui.scope_builder(egui::UiBuilder::new().max_rect(field_rect), |ui| {
                 ScrollArea::vertical()
                     .id_salt(("tg_compose_scroll", peer_id.0))
@@ -2098,12 +2066,16 @@ impl ComposeControls {
                             ui,
                             input_id,
                             &mut self.rich_edit,
-                            &hint,
+                            "",
                             13.0,
                             field_rect.width(),
                             &rich_pal,
                             self.focus_requested && !self.covered,
                         );
+                        // The hint is painted above, so the field does not name itself.
+                        ui.ctx().accesskit_node_builder(out.response.id, |node| {
+                            node.set_label(placeholder);
+                        });
                         if self.focus_requested && !self.covered {
                             self.focus_requested = false;
                         }
@@ -2233,16 +2205,23 @@ impl ComposeControls {
         });
         if send_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(send_rect.center(), 18.0, colors.bar_bg_over);
         }
+        if send_resp.is_pointer_button_down_on() {
+            look::paint_ripple_area(ui.painter(), send_rect, &st::history_send.inner, colors);
+        }
+        let send_icon_pos = send_rect.min
+            + Vec2::new(
+                st::history_send.send_icon_position.x.raw() as f32,
+                st::history_send.send_icon_position.y.raw() as f32,
+            );
 
         if self.voice_recorder.is_active() {
-            paint_icon(
+            look::paint_icon(
                 ui.painter(),
-                send_rect.shrink(9.0),
-                IconKind::Send,
-                colors.accent,
+                send_icon_pos,
+                st::history_send_icon,
+                None,
+                colors,
             );
             // Handle hold-and-drag gestures while Holding
             if !self.voice_recorder.is_locked() {
@@ -2261,28 +2240,39 @@ impl ComposeControls {
                 self.voice_done(now_secs, &mut events);
             }
         } else if has_sendable_content {
-            let icon = if matches!(self.mode, ComposeMode::Edit { .. }) {
-                IconKind::Check
-            } else {
-                IconKind::Send
-            };
             let slowmode_blocks =
                 slow_mode_remaining_secs > 0 && !matches!(self.mode, ComposeMode::Edit { .. });
-            let send_col = if slowmode_blocks {
-                colors.sub_text_fg
-            } else {
-                colors.accent
-            };
             let editing = matches!(self.mode, ComposeMode::Edit { .. });
             if self.asks_time() && !editing {
-                tg_app_core::ui_icons::paint_style_tinted(
+                // `SendButton::paintSchedule`.
+                ui.painter().circle_filled(
+                    send_rect.center(),
+                    16.0,
+                    look::named(colors, "historySendIconFg"),
+                );
+                look::paint_icon_in_center(
                     ui.painter(),
-                    Rect::from_center_size(send_rect.center(), Vec2::splat(24.0)),
-                    tg_ui::tg_style::st::menu_icon_schedule,
-                    send_col,
+                    send_rect,
+                    st::history_schedule_icon,
+                    None,
+                    colors,
+                );
+            } else if editing {
+                look::paint_icon_in_center(
+                    ui.painter(),
+                    send_rect,
+                    st::history_edit_save_icon,
+                    None,
+                    colors,
                 );
             } else {
-                paint_icon(ui.painter(), send_rect.shrink(9.0), icon, send_col);
+                look::paint_icon(
+                    ui.painter(),
+                    send_icon_pos,
+                    st::history_send_icon,
+                    slowmode_blocks.then(|| look::named(colors, "historyComposeIconFg")),
+                    colors,
+                );
             }
             // The text of an edit is not a new message: there is nothing to choose.
             if send_resp.secondary_clicked() && (self.asks_time() || editing) {
@@ -2305,10 +2295,10 @@ impl ComposeControls {
         } else if self.waits_for_place {
             match self.record_mode {
                 RecordButtonMode::Voice => {
-                    paint_mic_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
+                    paint_record_icon(ui.painter(), send_rect, VOICE_ICON, colors);
                 }
                 RecordButtonMode::RoundVideo => {
-                    paint_round_video_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
+                    paint_record_icon(ui.painter(), send_rect, ROUND_ICON, colors);
                 }
             }
             if send_resp.drag_started() || send_resp.clicked() {
@@ -2321,7 +2311,7 @@ impl ComposeControls {
                 .flatten();
             match self.record_mode {
                 RecordButtonMode::Voice => {
-                    paint_mic_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
+                    paint_record_icon(ui.painter(), send_rect, VOICE_ICON, colors);
                     if let Some(note) = forbidden {
                         events.push(ComposeEvent::RecordingForbidden(note));
                     } else if slow_mode_remaining_secs > 0 && (send_resp.drag_started() || send_resp.clicked())
@@ -2352,7 +2342,7 @@ impl ComposeControls {
                     }
                 }
                 RecordButtonMode::RoundVideo => {
-                    paint_round_video_icon(ui.painter(), send_rect.center(), colors.accent);
+                    paint_record_icon(ui.painter(), send_rect, ROUND_ICON, colors);
                     if let Some(note) = forbidden {
                         events.push(ComposeEvent::RecordingForbidden(note));
                     } else if slow_mode_remaining_secs > 0 && send_resp.clicked() {
@@ -2883,60 +2873,29 @@ impl ComposeControls {
     }
 }
 
-fn paint_emoji_button_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
-    painter.circle_stroke(c, 9.0, stroke);
-    painter.circle_filled(Pos2::new(c.x - 3.2, c.y - 2.0), 1.3, color);
-    painter.circle_filled(Pos2::new(c.x + 3.2, c.y - 2.0), 1.3, color);
-    painter.add(Shape::line(
-        vec![
-            Pos2::new(c.x - 4.0, c.y + 2.2),
-            Pos2::new(c.x - 1.5, c.y + 4.3),
-            Pos2::new(c.x + 1.5, c.y + 4.3),
-            Pos2::new(c.x + 4.0, c.y + 2.2),
-        ],
-        stroke,
-    ));
-}
+/// The first frames of what turns the microphone into the camera and back
+/// (`SendButton::initVoiceRoundIcon`).
+const VOICE_ICON: (&str, &[u8]) = (
+    "voice_to_video",
+    include_bytes!("../../assets/animations/voice_to_video.tgs"),
+);
+const ROUND_ICON: (&str, &[u8]) = (
+    "video_to_voice",
+    include_bytes!("../../assets/animations/video_to_voice.tgs"),
+);
 
-fn paint_mic_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.7, color);
-    let body = Rect::from_center_size(Pos2::new(c.x, c.y - 2.5), Vec2::new(7.0, 11.0));
-    painter.rect_stroke(body, CornerRadius::same(4), stroke, StrokeKind::Middle);
-    painter.add(Shape::line(
-        vec![
-            Pos2::new(c.x - 6.5, c.y - 1.0),
-            Pos2::new(c.x - 5.2, c.y + 4.2),
-            Pos2::new(c.x, c.y + 6.0),
-            Pos2::new(c.x + 5.2, c.y + 4.2),
-            Pos2::new(c.x + 6.5, c.y - 1.0),
-        ],
-        stroke,
-    ));
-    painter.line_segment(
-        [Pos2::new(c.x, c.y + 6.0), Pos2::new(c.x, c.y + 9.5)],
-        stroke,
+/// The microphone or the camera of the send button (`SendButton::paintLottieIcon`).
+fn paint_record_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: (&'static str, &'static [u8]),
+    colors: &HistoryColors,
+) {
+    look::paint_lottie_icon(
+        painter,
+        rect,
+        st::history_send.record_size.width.raw() as f32,
+        icon,
+        look::named(colors, "historyComposeIconFg"),
     );
-    painter.line_segment(
-        [
-            Pos2::new(c.x - 3.8, c.y + 9.5),
-            Pos2::new(c.x + 3.8, c.y + 9.5),
-        ],
-        stroke,
-    );
-}
-
-fn paint_round_video_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.7, color);
-    let body = Rect::from_center_size(Pos2::new(c.x - 2.0, c.y), Vec2::new(12.0, 9.0));
-    painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle);
-    painter.add(Shape::line(
-        vec![
-            Pos2::new(c.x + 4.5, c.y - 2.5),
-            Pos2::new(c.x + 8.5, c.y - 4.5),
-            Pos2::new(c.x + 8.5, c.y + 4.5),
-            Pos2::new(c.x + 4.5, c.y + 2.5),
-        ],
-        stroke,
-    ));
 }

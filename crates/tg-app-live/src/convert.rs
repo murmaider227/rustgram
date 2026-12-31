@@ -32,8 +32,8 @@ use tg_app_core::dialogs::backend::{
 use tg_app_core::history::backend::{
     AlbumItem, AnsweredMedia, ContactStatusBanner, DocumentAttachment, DraftMessage, ForwardHeader,
     GameAttachment, GiveawayAttachment, GiveawayResultsAttachment, HistoryMedia, HistoryMessage,
-    HistoryPeerInfo, MessageExtra, PaidMediaPrice, PhotoAttachment, PollAttachment, PollOption,
-    ReplyHeader, ReplyLink, ServiceAction as UiServiceAction, StickerAttachment, StoryAttachment,
+    HistoryPeerInfo, MessageExtra, PaidMediaPrice, PhotoAttachment, ReplyHeader, ReplyLink,
+    ServiceAction as UiServiceAction, StickerAttachment, StoryAttachment,
     TypingAction as HistoryTypingAction, ViaBotPeer, VideoAttachment, VideoStreamAttachment,
     VoiceAttachment, WidgetAttachment,
 };
@@ -976,9 +976,22 @@ pub fn dialog_item_from_session(
     // An item that displays nothing (`item->isEmpty()`) paints no date, preview or ticks in
     // the row (`Dialogs::Ui::PaintRow`), like a chat with no last message.
     let top_is_empty = loaded_top.is_some_and(displays_nothing);
-    let top_msg = loaded_top.filter(|msg| !displays_nothing(msg));
+    let joined = session.joined_line_is_last(peer_id);
+    let top_msg = loaded_top.filter(|msg| joined.is_none() && !displays_nothing(msg));
     let (last_message_id, last_message, last_sender, last_message_time, send_state) =
-        if let Some(msg) = top_msg {
+        if let Some(joined) = joined {
+            let text = crate::joined_line::text(session, peer_id, joined);
+            (
+                MsgId::JOINED_LINE,
+                crate::preview_text::PreviewText {
+                    text,
+                    ..Default::default()
+                },
+                None,
+                unix_to_local_datetime(joined.date),
+                DialogSendState::None,
+            )
+        } else if let Some(msg) = top_msg {
             let preview = crate::preview_text::message_preview(session, msg);
             let sender = crate::preview_text::preview_sender(session, msg);
             let send_state = message_send_state(session, msg);
@@ -1040,7 +1053,10 @@ pub fn dialog_item_from_session(
     let is_contact = peer
         .and_then(Peer::as_user)
         .is_some_and(|u| !u.is_self() && u.is_contact());
-    let media_preview = top_msg.and_then(crate::preview_text::message_media_preview);
+    let media_preview = match joined {
+        Some(_) => Some(crate::preview_text::service_preview()),
+        None => top_msg.and_then(crate::preview_text::message_media_preview),
+    };
 
     Some(DialogItem {
         peer_id: from_data_peer(peer_id),
@@ -1571,6 +1587,7 @@ pub fn message_to_history_message_with_resolvers(
         format!("Peer {}", from_data_id.bare())
     };
 
+    let mut service_links = Vec::new();
     let (text, media, service, link_preview) = match &msg.content {
         MessageContent::Empty => (UiText::default(), None, None, None),
         MessageContent::Regular { text, media } => {
@@ -1591,6 +1608,15 @@ pub fn message_to_history_message_with_resolvers(
         }
         MessageContent::Service(action) => {
             let ui_service = history_service_action(session, msg, action);
+            if let UiServiceAction::Custom(shown)
+            | UiServiceAction::AboutTopic { in_chat: shown, .. } = &ui_service
+            {
+                let (text, links) =
+                    crate::service_texts::service_text_with_links(session, msg, action);
+                if text == *shown {
+                    service_links = links;
+                }
+            }
             (UiText::default(), None, Some(ui_service), None)
         }
     };
@@ -1646,7 +1672,7 @@ pub fn message_to_history_message_with_resolvers(
             open_answers: false,
             shuffle_answers: false,
             revoting_disabled: false,
-            hide_results_until_close: false,
+            hide_results_until_close: poll.hides_results && !poll.creator,
             option_attachments: vec![None; poll.answers.len()],
             option_bytes: poll.answers.iter().map(|a| a.option.clone()).collect(),
             option_added_by: vec![None; poll.answers.len()],
@@ -1664,7 +1690,16 @@ pub fn message_to_history_message_with_resolvers(
     } else {
         msg.is_outgoing()
     };
+    // `Message::displayedEditDate`.
+    let edited = msg.edit_date.is_some() && !msg.flags.contains(MessageFlags::HIDE_EDITED);
+    let edited_date = msg
+        .edit_date
+        .filter(|_| edited && session.shows_edit_dates());
     let extra = MessageExtra {
+        edited_date,
+        service_links,
+        menu_edit_date: msg.edit_date.filter(|_| edited),
+        forward_date: msg.forward_from.as_ref().map(|forward| forward.date),
         answered: None,
         reply_link: reply_link(session, msg),
         caption_above: msg.flags.contains(MessageFlags::INVERT_MEDIA),
@@ -1740,7 +1775,7 @@ pub fn message_to_history_message_with_resolvers(
         forward,
         reactions,
         views: msg.views.map(|v| v.max(0) as u32),
-        edited: msg.edit_date.is_some() && !msg.flags.contains(MessageFlags::HIDE_EDITED),
+        edited,
         is_read,
         // A failed send keeps the clock (`HistoryView::BottomInfo`, `Flag::Sending`).
         is_sending: msg
@@ -2030,36 +2065,11 @@ fn convert_message_media(
             (None, Some(lp), None)
         }
         MessageMedia::Poll(poll) => {
-            let options = poll
-                .answers
-                .iter()
-                .map(|ans| {
-                    let tally = poll.results.results.iter().find(|r| r.option == ans.option);
-                    PollOption {
-                        text: ans.text.text.clone(),
-                        votes: tally.map_or(0, |t| t.voters.max(0) as u32),
-                        chosen: tally.is_some_and(|t| t.chosen),
-                        correct: tally.is_some_and(|t| t.correct),
-                    }
-                })
-                .collect();
-            (
-                Some(HistoryMedia::Poll(PollAttachment {
-                    question: poll.question.text.clone(),
-                    is_quiz: poll.quiz,
-                    is_anonymous: !poll.public_voters,
-                    multiple_choice: poll.multiple_choice,
-                    closed: poll.closed,
-                    options,
-                    total_voters: poll.results.total_voters.unwrap_or(0).max(0) as u32,
-                    explanation: poll.results.solution.as_ref().map(|s| s.text.clone()),
-                    sending: (0..poll.answers.len())
-                        .filter(|&at| poll.sending.contains(&poll.answers[at].option))
-                        .collect(),
-                })),
-                None,
-                None,
-            )
+            let above = poll.attached_media.as_deref();
+            let above = above.and_then(tg_data::PollMedia::to_media);
+            let above = above.and_then(|media| convert_message_media(&media, ctx).0);
+            let poll = crate::poll_attachment::poll_attachment(ctx.session, poll, above);
+            (Some(HistoryMedia::Poll(poll)), None, None)
         }
         MessageMedia::Location(pt) => (
             Some(HistoryMedia::Location(LocationAttachment {
@@ -3047,6 +3057,7 @@ fn compute_shared_media_counts(
                 match media {
                     MessageMedia::Photo(_) => counts.photos_videos += 1,
                     MessageMedia::WebPage(_) => counts.links += 1,
+                    MessageMedia::Poll(_) => counts.polls += 1,
                     MessageMedia::Document(doc) => match doc.kind {
                         DocumentKind::Video => {
                             counts.photos_videos += 1;
@@ -3172,6 +3183,13 @@ pub fn message_to_info_media_item(
                 size_bytes: d.size.max(0) as u64,
             })
         }
+        (SharedMediaTab::Polls, MessageMedia::Poll(poll)) => Some(InfoMediaItem::Poll {
+            id,
+            date_group,
+            question: poll.question.text.clone(),
+            about: crate::profile_offers::poll_about(poll),
+            date_label,
+        }),
         (SharedMediaTab::Gifs, MessageMedia::Document(d)) if d.kind == DocumentKind::Gif => {
             Some(InfoMediaItem::Gif {
                 id,
@@ -3227,6 +3245,27 @@ pub fn message_to_viewer_media_items(session: &Session, msg: &Message) -> Vec<Vi
         .into_iter()
         .filter_map(|media| viewer_media_item(session, msg, media, now))
         .collect()
+}
+
+/// The picture of the web page under `msg` or above the question of its poll, as the media it is.
+#[must_use]
+pub fn page_picture(msg: &Message) -> Option<MessageMedia> {
+    match msg.media()? {
+        MessageMedia::WebPage(page) => page.photo.clone().map(|p| MessageMedia::Photo(Box::new(p))),
+        MessageMedia::Poll(poll) => poll.attached_media.as_deref()?.to_media(),
+        _ => None,
+    }
+}
+
+/// That picture ([`page_picture`]) for the viewer. It is no media of the chat: the viewer
+/// shows it alone and without a caption (`OverlayWidget::sharedMediaType`, `refreshCaption`).
+#[must_use]
+pub fn page_picture_item(session: &Session, msg: &Message) -> Option<ViewerMediaItem> {
+    let item = viewer_media_item(session, msg, &page_picture(msg)?, now_unix_i32())?;
+    Some(ViewerMediaItem {
+        caption: UiText::default(),
+        ..item
+    })
 }
 
 /// Converts a `tg_data::Message` with photo/document media into a viewer [`ViewerMediaItem`],
@@ -3396,13 +3435,7 @@ pub fn message_to_audio_track_metadata(
     session: &Session,
     msg: &Message,
 ) -> Option<AudioTrackMetadata> {
-    let MessageContent::Regular {
-        media: MessageMedia::Document(doc),
-        ..
-    } = &msg.content
-    else {
-        return None;
-    };
+    let doc = msg.file()?;
     if !matches!(doc.kind, DocumentKind::Voice | DocumentKind::Audio) {
         return None;
     }
@@ -3699,7 +3732,26 @@ pub fn all_chats_folder_unread(session: &Session) -> FolderUnreadState {
 /// unread mentions, like `Dialogs::UnreadState::mentions`.
 #[must_use]
 pub fn app_unread_badge_state(session: &Session) -> UnreadBadgeState {
-    let state = session.main_list().unread_state() + session.archive().unread_state();
+    app_unread_badge_state_besides(session, tg_data::PeerId::ZERO)
+}
+
+/// [`app_unread_badge_state`] without the chat `open`: the counter at the back arrow of a chat
+/// (`VisibleBadgeState(session, ignore)` in `data/data_session.cpp`).
+#[must_use]
+pub fn app_unread_badge_state_besides(
+    session: &Session,
+    open: tg_data::PeerId,
+) -> UnreadBadgeState {
+    let mut state = session.main_list().unread_state() + session.archive().unread_state();
+    if let Some(history) = session.history(open).filter(|h| h.in_chat_list) {
+        let mut own = history.unread_state();
+        if history.folder_id().is_some() {
+            own.messages_muted = own.messages;
+            own.chats_muted = own.chats;
+            own.marks_muted = own.marks;
+        }
+        state -= own;
+    }
     let count = |n: i32| n.max(0) as u32;
     UnreadBadgeState {
         messages: count(state.messages),
@@ -3925,7 +3977,8 @@ pub fn authorization_from_tl(auth: &tl_types::Authorization) -> ActiveSession {
     let active_time = if entry.hash == 0 {
         "online".to_owned()
     } else {
-        format_date_time(entry.active_time)
+        // `Authorizations::ActiveDateString`.
+        format_dialogs_date_at(entry.active_time, now_unix_i32())
     };
     ActiveSession {
         hash: entry.hash as u64,

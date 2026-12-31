@@ -42,12 +42,16 @@ Its own MTProto protocol, encryption, sync and interface. No TDLib, no Qt, no C+
 |---|---|---|
 | **Windows 11 and 10**, 64-bit (x64) | Main platform | Installer or portable `.zip` from [Releases](https://github.com/murmaider227/rustgram/releases), or [Scoop](#install) |
 | **Ubuntu 22.04+, Debian 12+, Linux Mint 21+**, x64 | Experimental | `.deb` package |
+| **Arch Linux** and systems based on it, x64 | Experimental | Portable `.tar.gz` |
 | **Other Linux**, x64, glibc 2.35 or newer | Experimental | Portable `.tar.gz` |
 | **macOS** | Not yet | |
 | **ARM** (Windows or Linux) | Not yet | |
 
-On Linux, Mini Apps, Instant View and screen sharing do not work yet, and Rustgram does not update itself. It has been
-tried on X11; Wayland still needs testers.
+**Tested on Linux:** Arch Linux (Omarchy with Hyprland), Ubuntu 22.04 and Debian, on Wayland and X11. All automated tests
+pass on Arch and Ubuntu, and the `.deb` and the portable build are started on Ubuntu before every release.
+
+On Linux, Mini Apps, Instant View and screen sharing do not work yet, files cannot be dropped into the window on Wayland,
+and Rustgram does not update itself.
 
 ## Install
 
@@ -65,7 +69,7 @@ scoop install rustgram
 sudo apt install ./rustgram-<version>-linux-amd64.deb
 ```
 
-**Other Linux:** unpack `rustgram-<version>-linux-x64.tar.gz` and run `rustgram/rustgram`.
+**Arch and other Linux:** unpack `rustgram-<version>-linux-x64.tar.gz` and run `rustgram/rustgram`.
 
 **With Cargo** (Windows and Linux; downloads the finished build, checks it and starts it):
 

@@ -278,6 +278,8 @@ fn new_message_update(message: tl_enums::Message, pts: i32) -> tl_enums::Updates
 
 /// The checklist as the history view converts it.
 fn loaded_checklist(live: &LiveSession) -> UiTodoList {
+    // The test reads the store itself here, which no window does.
+    let _background = crate::window_waits::as_background();
     let session = Arc::clone(live.runtime().session());
     crate::media::block_on_runtime(live.runtime().tokio_handle(), async move {
         let s = session.read().await;

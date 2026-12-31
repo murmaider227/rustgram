@@ -8,8 +8,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Order, Pos2, Rect, Sense, Stroke,
-    Vec2,
+    Align, Color32, CornerRadius, Frame, Layout, Margin, Order, Pos2, Rect, Sense, Stroke, Vec2,
 };
 use tg_platform::notifications::{ContextId, NotificationId};
 use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
@@ -717,11 +716,10 @@ impl CustomPopupManager {
                                     } else {
                                         shown.initials.as_str()
                                     };
-                                    ui.painter().text(
-                                        avatar_rect.center(),
-                                        Align2::CENTER_CENTER,
+                                    tg_ui::userpic::paint_initials(
+                                        ui.painter(),
+                                        avatar_rect,
                                         avatar_text,
-                                        egui::FontId::proportional(20.0),
                                         Color32::WHITE,
                                     );
                                 }

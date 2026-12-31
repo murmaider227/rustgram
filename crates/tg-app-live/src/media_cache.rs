@@ -1190,6 +1190,9 @@ impl LiveMediaCache {
                 Some((key, tag, resolved))
             }
             MessageMedia::WebPage(wp) => wp.photo.as_ref().map(photo),
+            MessageMedia::Poll(poll) => {
+                Self::download_target(&poll.attached_media.as_deref()?.to_media()?)
+            }
             MessageMedia::Game(game) if game.document.is_none() => game.photo.as_ref().map(photo),
             MessageMedia::PaidMedia(paid) => {
                 paid.extended_media.iter().find_map(|item| match item {
@@ -1444,6 +1447,14 @@ impl LiveMediaCache {
                     None
                 }
             }
+            MessageMedia::Poll(poll) => self.descriptor_for_media(
+                &poll.attached_media.as_deref()?.to_media()?,
+                photo_autoload,
+                refresh,
+                rpc,
+                handle,
+                bridge,
+            ),
             MessageMedia::Game(game) => {
                 if let Some(ref doc) = game.document {
                     self.descriptor_for_document(doc, photo_autoload, refresh, rpc, handle, bridge)

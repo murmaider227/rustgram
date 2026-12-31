@@ -3,7 +3,7 @@
 
 use crate::info::backend::InfoBackend;
 use crate::info::mock::{MockBackend, mock_peers};
-use crate::info::profile_controls::{ContactNoteDraft, DeleteContactDraft};
+use crate::info::profile_controls::{ContactNoteDraft, DeleteOwnPhotoDraft};
 use crate::info::profile_work::Card;
 use crate::info::wrap_widget::{InfoWrapEvent, InfoWrapWidget};
 use tg_app_core::user_error;
@@ -77,11 +77,12 @@ fn a_card_closed_too_early_still_counts_and_tells() {
         note_card(&mut profile, &mut backend, "likes tea");
         // Another card is opened meanwhile.
         profile.clear_inline_drafts();
-        profile.delete_contact_draft = Some(DeleteContactDraft {
-            peer_id: MIRA,
-            peer_title: "Mira".to_owned(),
-            error: None,
-        });
+        let photo = tg_app_core::info::backend::ProfilePhotoRef {
+            id: 1,
+            access_hash: 2,
+            file_reference: Vec::new(),
+        };
+        profile.delete_own_photo_draft = Some(DeleteOwnPhotoDraft { photo, error: None });
         backend.server.refusal.clone_from(&refusal);
         assert!(backend.answer_next());
         let events = profile.settle(&backend);
@@ -92,7 +93,7 @@ fn a_card_closed_too_early_still_counts_and_tells() {
             "Saved"
         };
         assert_eq!(told(&events), [wanted]);
-        let other = profile.delete_contact_draft.as_ref().expect("other card");
+        let other = profile.delete_own_photo_draft.as_ref().expect("other card");
         assert_eq!(other.error, None, "the error is not about this card");
     }
 }

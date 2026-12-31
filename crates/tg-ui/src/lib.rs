@@ -20,6 +20,7 @@ pub mod bidi;
 pub mod clipboard;
 pub mod colored;
 pub mod custom_emoji;
+pub mod dim;
 pub mod effects;
 pub mod elide;
 pub mod entity_bounds;
@@ -44,6 +45,7 @@ pub mod style;
 pub mod text;
 pub mod theme;
 pub mod toast;
+pub mod typed_letters;
 pub mod unread_badge;
 pub mod userpic;
 pub mod userpic_images;
@@ -57,6 +59,8 @@ pub fn apply_tdesktop_visuals(ctx: &egui::Context, colors: &dyn theme::Colors) {
     theme::apply_palette_visuals(ctx, colors);
 }
 
+#[cfg(test)]
+mod draw_call_tests;
 #[cfg(test)]
 mod text_weight_tests;
 

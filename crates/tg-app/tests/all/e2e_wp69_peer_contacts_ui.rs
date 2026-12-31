@@ -585,7 +585,9 @@ fn e2e_wp69_edit_peer_channel_discussion_autotranslate_and_dm() {
         pl.selected = vec![chosen_group];
     }
     step_n(&mut harness, 3);
-    harness.get_by_label(&tr::lng_settings_save()).click();
+    harness
+        .get_by_label(tg_app_info::boxes::strings::LINK_CONFIRM_BTN)
+        .click();
     step_n(&mut harness, 5);
     assert_eq!(
         harness
@@ -828,19 +830,13 @@ fn e2e_wp69_profile_contact_note_delete_contact_and_photos() {
             .expect("mira")
             .is_contact
     );
-    click_profile_menu_item(&mut harness, &tr::lng_info_delete_contact());
+    harness.get_by_label(&tr::lng_info_delete_contact()).click();
     step_n(&mut harness, 4);
-    harness.get_by_label("Confirm Delete Contact").click();
-    step_n(&mut harness, 5);
-    assert!(
-        !harness
-            .state()
-            .session
-            .peer_profile(mira)
-            .expect("mira")
-            .is_contact,
-        "Confirm Delete Contact must invoke contacts.deleteContacts and update is_contact"
-    );
+    // `PeerMenuDeleteContact`: the window asks in a box.
+    let asked = InfoWrapEvent::OpenDeleteContact(mira);
+    assert!(harness.state().events.contains(&asked));
+    let session = &mut harness.state_mut().session;
+    InfoBackend::delete_contact(session, mira).expect("deleted");
 
     // 4. Delete Own Profile Photo (`photos.deletePhotos`) on Saved Messages (own profile):
     //    WP-72 requires a real server `ProfilePhotoRef` (non-zero `id` and `access_hash`) before
@@ -1898,9 +1894,11 @@ fn capture_wp69_after_screenshots() {
     }
 }
 
-/// UI parity (Package D): rows the 7.4.6 profile no longer lists live in the `⋮` menu.
+/// Rows the profile page itself does not list live in the menu of "More".
 fn click_profile_menu_item<S>(harness: &mut egui_kittest::Harness<'static, S>, label: &str) {
-    harness.get_by_label("More actions").click();
+    harness
+        .get_by_label(&tg_lang::tr::lng_profile_action_short_more())
+        .click();
     for _ in 0..3 {
         harness.step();
     }

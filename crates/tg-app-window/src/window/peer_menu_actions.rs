@@ -39,6 +39,9 @@ pub fn run_peer_menu_command(
         // `Filler::addBoostChat` -> `resolveBoostState`: Rustgram's boost screen, as the
         // `t.me/boost` link opens it.
         PeerMenuCommand::Boost => Some(InfoWrapEvent::OpenBoosts(peer_id)),
+        // `ContactStatus::setupAddHandler` -> `EditContactBox`.
+        PeerMenuCommand::AddContact => Some(InfoWrapEvent::OpenEditContact(peer_id)),
+        PeerMenuCommand::SendGift => Some(InfoWrapEvent::OpenSendGift(peer_id)),
         PeerMenuCommand::Export => Some(InfoWrapEvent::ExportChatHistory(peer_id)),
         PeerMenuCommand::Report => Some(InfoWrapEvent::OpenReport(peer_id)),
         PeerMenuCommand::ClearHistory => Some(InfoWrapEvent::OpenClearHistory(peer_id)),

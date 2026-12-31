@@ -40,6 +40,7 @@ use crate::convert::{from_data_peer, to_data_peer};
 use crate::engagement::{is_basic_group, supergroup_for_setting};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
+use tg_app_core::history::peer_menu::ChannelMove;
 use tg_app_core::info::backend::{
     AdminWithInvitesEntry, ChannelManagementState, ChannelStickerSetRef, DiscussionGroupCandidate,
 };
@@ -503,6 +504,52 @@ fn enough_members_for_topics(live: &LiveSession, peer_id: PeerId) -> Result<(), 
     missing.map_or(Ok(()), |min| {
         Err(tg_lang::tr::lng_forum_topics_not_enough(i64::from(min)).replace("**", ""))
     })
+}
+
+// ---------------------------------------------------------------------------
+// Chats and News
+// ---------------------------------------------------------------------------
+
+/// `Api::NewsAvailable`: `news_feed` of the app config says who has News.
+pub(crate) fn news_available(live: &LiveSession) -> bool {
+    match live.config_text("news_feed").as_deref() {
+        Some("premium") => read_session(live, |s| s.send_context().account_premium),
+        Some("disabled") => false,
+        _ => true,
+    }
+}
+
+/// Moves a channel between Chats and News, or leaves it (`ApiWrap::moveChannelToNews`,
+/// `joinChannel` with `JoinChannelMode::Chats`, `leaveChannel`).
+pub(crate) fn move_channel(
+    live: &mut LiveSession,
+    peer_id: PeerId,
+    to: ChannelMove,
+) -> Result<(), String> {
+    let (_, channel) = resolve_channel(live, peer_id)?;
+    let answer = match to {
+        ChannelMove::OutOfChats => {
+            let request = tl_fns::channels::EditChannelNews {
+                channel,
+                news: true,
+            };
+            invoke_rpc_raw(live, request)
+        }
+        ChannelMove::OutOfNews => invoke_rpc_raw(live, tl_fns::channels::LeaveChannel { channel }),
+        ChannelMove::IntoChats => {
+            use tl_enums::messages::ChatInviteJoinResult;
+            let request = tl_fns::channels::JoinChannel {
+                for_news: false,
+                channel,
+            };
+            match invoke_rpc_raw(live, request).map_err(|err| err.to_string())? {
+                ChatInviteJoinResult::Ok(ok) => Ok(ok.updates),
+                ChatInviteJoinResult::WebView(_) => return Err("JOIN_WEB_VIEW".to_owned()),
+            }
+        }
+    };
+    apply_updates_via_actor(live, answer.map_err(|err| err.to_string())?);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

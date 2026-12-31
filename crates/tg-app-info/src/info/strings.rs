@@ -22,7 +22,6 @@ pub const TOP_BAR_SELECTED_SUFFIX: &str = "selected";
 
 /// Cover badge & hover label.
 pub const COVER_EDIT_OVERLAY: &str = "Edit";
-pub const COVER_BOT_BADGE: &str = "BOT";
 
 /// Profile details & actions copy without direct `lang.strings` keys.
 pub const PHONE_NUMBER_LABEL: &str = "Phone number";

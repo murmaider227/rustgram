@@ -423,6 +423,13 @@ fn render_list_row(
                 entry.peer_title
             ),
         ),
+        MediaItem::Poll {
+            question, about, ..
+        } => (
+            tg_lang::tr::lng_polls_public(),
+            question.clone(),
+            format!("{about} · {}", entry.peer_title),
+        ),
         MediaItem::Photo { caption, .. } => (
             "IMG".to_owned(),
             if caption.is_empty() {

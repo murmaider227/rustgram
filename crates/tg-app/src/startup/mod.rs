@@ -317,6 +317,9 @@ pub fn run_from_cli() -> anyhow::Result<()> {
     );
     profiler::mark("update_controller_start");
 
+    scale_restart::apply_saved_font(&plan.resolved_working_dir.path);
+    profiler::mark("saved_font");
+
     let live_mode = select_live_mode(
         plan.live_mode,
         plan.demo_mode,

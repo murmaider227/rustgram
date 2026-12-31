@@ -100,6 +100,12 @@ pub struct MockSectionsData {
     pub originals: HashMap<MsgId, HistoryMessage>,
     /// Public groups and channels the account has not joined.
     pub outside: std::collections::HashSet<PeerId>,
+    /// Chats in the archive.
+    pub archived: std::collections::HashSet<PeerId>,
+    /// Channels that were moved, and where to.
+    pub channel_moves: Vec<(PeerId, tg_app_core::history::peer_menu::ChannelMove)>,
+    /// Channels take gifts.
+    pub takes_gifts: bool,
     /// The posts whose views were counted, as they were told; an empty list for a chat that was
     /// opened anew.
     pub counted_views: Vec<(PeerId, Vec<MsgId>)>,
@@ -739,6 +745,9 @@ impl MockSectionsData {
             deleted_topics: Default::default(),
             reactors: HashMap::new(),
             outside: std::collections::HashSet::new(),
+            archived: std::collections::HashSet::new(),
+            channel_moves: Vec::new(),
+            takes_gifts: false,
             no_previews: std::collections::HashSet::new(),
             counted_views: Vec::new(),
             manages_topics: false,
@@ -789,6 +798,7 @@ impl MockSectionsData {
             total_voters: 0,
             explanation: req.explanation,
             sending: Vec::new(),
+            ..Default::default()
         };
         let id = self.alloc_id();
         Ok(HistoryMessage {

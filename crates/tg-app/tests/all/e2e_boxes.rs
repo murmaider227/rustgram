@@ -153,13 +153,13 @@ fn box_add_contact_flow() {
     wait_until(
         &mut harness,
         DEFAULT_MAX_FRAMES,
-        "AddContactBox must expose 3 settled TextInputs (first, last, phone) over the search field",
+        "AddContactBox must expose 3 settled TextInputs (first, last, phone)",
         |h| {
             !h.state().controller.is_animating()
                 && h.query_all_by_role(egui::accesskit::Role::TextInput)
                     .filter(|n| (n.rect().center().x - modal_center.x).abs() < 260.0)
                     .count()
-                    >= 4
+                    == 3
         },
     );
     harness.step();
@@ -176,10 +176,9 @@ fn box_add_contact_flow() {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // The first one is the search field of the list below.
-    let first_rect = modal_inputs[1].rect();
-    let last_rect = modal_inputs[2].rect();
-    let phone_rect = modal_inputs[3].rect();
+    let first_rect = modal_inputs[0].rect();
+    let last_rect = modal_inputs[1].rect();
+    let phone_rect = modal_inputs[2].rect();
 
     click_at(&mut harness, first_rect.center());
     type_text(&mut harness, "Casey");
@@ -281,10 +280,14 @@ fn box_share_flow() {
     click_at(&mut harness, tile_pos);
     settle_animations(&mut harness);
 
-    // Click the bottom-right "Send (1)" button in the ShareBox footer.
-    // ShareBox uses scroll area with `max_body_h = 420.0`, width = box_wide_width(364) + 48 = 412.
-    let send_btn_pos = Pos2::new(modal_center.x + 150.0, modal_center.y + 244.0);
-    click_at(&mut harness, send_btn_pos);
+    // "Send" is there only when a chat is chosen.
+    let send = harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            &tg_lang::tr::lng_share_confirm(),
+        )
+        .rect();
+    click_at(&mut harness, send.center());
     wait_until(
         &mut harness,
         DEFAULT_MAX_FRAMES,
@@ -301,4 +304,31 @@ fn box_share_flow() {
                     == mira_before + 1
         },
     );
+}
+
+/// «Edit contact» of a profile: the keys go to the box, not to the profile under it.
+#[test]
+fn edit_contact_over_a_profile_takes_the_keys() {
+    use tg_app::boxes::BoxKind;
+
+    let mut harness = build_harness(AppTestState::main_workspace(), Vec2::new(1280.0, 1300.0));
+    settle_layout(&mut harness);
+    let session = harness
+        .state_mut()
+        .controller
+        .session_mut()
+        .expect("session");
+    session.show_peer_info_layer(session_peers::USER_MIRA);
+    let label = tg_lang::tr::lng_info_edit_contact();
+    wait_for_label_settled(&mut harness, &label);
+    let row = harness.get_by_label(&label).rect();
+    click_at(&mut harness, row.center());
+    settle_animations(&mut harness);
+    type_text(&mut harness, "Lane");
+    harness.step();
+    let host = harness.state().controller.box_host();
+    let Some(BoxKind::EditContact(state)) = host.top_kind() else {
+        panic!("the box is open");
+    };
+    assert!(state.last_name.contains("Lane"), "{:?}", state.last_name);
 }

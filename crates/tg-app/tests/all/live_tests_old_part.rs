@@ -552,7 +552,7 @@ fn a_selection_over_the_border_is_copied_and_deleted_in_both_groups() {
     assert!(before.is_some() && before < after, "{copied}");
 
     harness.step();
-    let delete = tg_lang::tr::lng_selected_delete();
+    let delete = tg_lang::tr::lng_selected_delete().to_uppercase();
     harness
         .query_all_by_label_contains(&delete)
         .next()

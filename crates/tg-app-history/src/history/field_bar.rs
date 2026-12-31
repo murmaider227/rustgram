@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use egui::{
-    ColorImage, CornerRadius, CursorIcon, PointerButton, Pos2, Rect, Role, Sense, Stroke,
-    TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, pos2, vec2,
+    ColorImage, CursorIcon, PointerButton, Pos2, Rect, Role, Sense, TextureHandle, TextureOptions,
+    Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use tg_app_core::core_types::platform_call::{PlatformCall, PlatformCallState};
 use tg_app_core::info::backend::SharedMediaThumb;
@@ -19,6 +19,7 @@ use tg_ui::tg_style::{Icon, st};
 
 use crate::history::backend::HistoryBackend;
 use crate::history::compose::{ComposeControls, ComposeEvent, ComposeMode};
+use crate::history::look;
 use crate::history::reply_preview::decode_reply_thumb;
 use crate::history::theme::HistoryColors;
 
@@ -204,11 +205,8 @@ impl ComposeControls {
         let cancel_width = px(st::history_reply_cancel.width);
         let (bar, cancel) = rect.split_left_right_at_x(rect.right() - cancel_width);
         let icon_at = st::history_reply_icon_position;
-        let icon_rect = Rect::from_min_size(
-            rect.min + vec2(px(icon_at.x), px(icon_at.y)),
-            Vec2::splat(32.0),
-        );
-        tg_app_core::ui_icons::paint_style_tinted(ui.painter(), icon_rect, icon, colors.accent);
+        let icon_pos = rect.min + vec2(px(icon_at.x), px(icon_at.y));
+        look::paint_icon(ui.painter(), icon_pos, icon, None, colors);
 
         let mut left = rect.left() + px(st::history_reply_skip);
         let side = px(st::history_reply_preview);
@@ -241,10 +239,6 @@ impl ComposeControls {
 
         let pressed = self.press_on_bar(ui, bar, &title);
         self.cross_of_bar(ui, cancel, colors);
-        ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, colors.divider),
-        );
         if let Some(pressed) = pressed {
             self.pressed_bar(pressed, events);
         }
@@ -267,23 +261,9 @@ impl ComposeControls {
 
     fn cross_of_bar(&mut self, ui: &mut Ui, rect: Rect, colors: &HistoryColors) {
         let id = self.id("tg_compose_preview_cancel");
-        let response = ui.interact(rect, id, Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel compose mode"));
         let style = &st::history_reply_cancel;
-        let color = if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            let at = style.ripple_area_position;
-            let area = Rect::from_min_size(
-                rect.min + vec2(px(at.x), px(at.y)),
-                Vec2::splat(px(style.ripple_area_size)),
-            );
-            let round = CornerRadius::same((area.width() / 2.0) as u8);
-            ui.painter().rect_filled(area, round, colors.bar_bg_over);
-            colors.text_fg
-        } else {
-            colors.sub_text_fg
-        };
-        tg_app_core::ui_icons::paint_style_tinted(ui.painter(), rect, style.icon, color);
+        let response =
+            look::icon_button(ui, rect.min, id, style, None, "Cancel compose mode", colors);
         if !response.clicked() {
             return;
         }

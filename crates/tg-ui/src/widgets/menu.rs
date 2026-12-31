@@ -5,8 +5,8 @@
 //! `Telegram/lib_ui/ui/widgets/menu/menu_action.cpp`.
 
 use egui::{
-    Align2, Area, CornerRadius, CursorIcon, Id, Key, Order, Pos2, Rect, Role, Sense, Ui, Vec2,
-    WidgetInfo,
+    Align2, Area, Color32, CornerRadius, CursorIcon, Id, Key, Order, Pos2, Rect, Role, Sense, Ui,
+    Vec2, WidgetInfo,
 };
 
 use tg_style::{DefaultPaletteResolver, Icon};
@@ -15,7 +15,8 @@ use crate::anim::{SimpleAnimation, Transition, interpolate_f32, with_alpha};
 use crate::effects::{RippleMask, update_and_paint_ripple};
 use crate::icons::paint_style_icon;
 use crate::painter::{BoxShadow, RoundRect};
-use crate::style::{PopupMenuStyle, ToggleStyle};
+use crate::style::{Margins, PopupMenuStyle, ToggleStyle};
+use crate::tg_style::st;
 use crate::widgets::buttons::{IconKind, paint_icon};
 use crate::widgets::checkbox::paint_toggle_view;
 
@@ -251,12 +252,28 @@ impl PopupMenuState {
             (menu_st.item_padding.left, menu_st.item_padding.bottom)
         };
         let font_id = menu_st.item_style.font.font_id();
+        // `popupMenuWithIcons` has less room above and below its rows.
+        let around = if has_any_icon {
+            Margins::from_tg(st::popup_menu_with_icons.scroll_padding)
+        } else {
+            style.scroll_padding
+        };
+        let text_width = |text: &str| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let galley = painter.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE);
+            galley.size().x.ceil()
+        };
         let row_h = menu_st.item_padding.top + menu_st.item_style.font.line_height() + bottom_pad;
+        let arrow_size = st::menu_icon_submenu_arrow
+            .scaled_size()
+            .map_or(Vec2::splat(24.0), |size| {
+                Vec2::new(size.width as f32, size.height as f32)
+            });
         let sep_h = menu_st.separator.padding.vertical() + menu_st.separator.width;
 
         // Compute natural width clamped to `[width_min, width_max]`.
         let mut width = menu_st.width_min;
-        let mut total_h = style.scroll_padding.vertical();
+        let mut total_h = around.vertical();
         for item in items {
             match item {
                 MenuItem::Separator => total_h += sep_h,
@@ -267,21 +284,23 @@ impl PopupMenuState {
                     ..
                 } => {
                     total_h += row_h;
-                    let approx_label = label.chars().count() as f32 * 7.2;
-                    let approx_extra = if *has_submenu {
-                        menu_st.item_right_skip + 16.0
-                    } else if let Some(sc) = shortcut {
-                        menu_st.item_right_skip + sc.chars().count() as f32 * 6.8 + 16.0
+                    // `Action::setMarkedText`.
+                    let beside = if *has_submenu {
+                        menu_st.item_right_skip + arrow_size.x
+                    } else if let Some(shortcut) = shortcut {
+                        menu_st.item_right_skip + text_width(shortcut)
                     } else {
                         0.0
                     };
-                    width = width
-                        .max(left_pad + approx_label + approx_extra + menu_st.item_padding.right);
+                    let row = left_pad + text_width(label) + beside + menu_st.item_padding.right;
+                    width = width.max(row);
                 }
                 MenuItem::Toggle { label, .. } => {
                     total_h += row_h;
-                    let approx_label = label.chars().count() as f32 * 7.2;
-                    width = width.max(left_pad + approx_label + 48.0 + menu_st.item_padding.right);
+                    let toggle = crate::widgets::checkbox::Toggle::toggle_size(toggle_style).x;
+                    let beside = menu_st.item_right_skip + toggle;
+                    let row = left_pad + text_width(label) + beside + menu_st.item_padding.right;
+                    width = width.max(row);
                 }
             }
         }
@@ -329,7 +348,7 @@ impl PopupMenuState {
                 .paint(ui.painter(), rect);
 
                 let clipped = ui.painter().with_clip_rect(rect);
-                let mut cursor_y = rect.min.y + style.scroll_padding.top;
+                let mut cursor_y = rect.min.y + around.top;
 
                 for (idx, item) in items.iter().enumerate() {
                     match item {
@@ -337,8 +356,11 @@ impl PopupMenuState {
                             let sep_y = cursor_y + menu_st.separator.padding.top;
                             clipped.rect_filled(
                                 Rect::from_min_size(
-                                    Pos2::new(rect.min.x, sep_y),
-                                    Vec2::new(rect.width(), menu_st.separator.width),
+                                    Pos2::new(rect.min.x + menu_st.separator.padding.left, sep_y),
+                                    Vec2::new(
+                                        rect.width() - menu_st.separator.padding.horizontal(),
+                                        menu_st.separator.width,
+                                    ),
                                 ),
                                 CornerRadius::ZERO,
                                 with_alpha(menu_st.separator.fg, f64::from(anim_opacity)),
@@ -443,14 +465,20 @@ impl PopupMenuState {
                             );
 
                             if *has_submenu {
-                                let arrow_rect = Rect::from_center_size(
+                                let arrow_rect = Rect::from_min_size(
                                     Pos2::new(
-                                        item_rect.max.x - menu_st.item_padding.right,
-                                        item_rect.center().y,
+                                        item_rect.max.x - menu_st.item_right_skip - arrow_size.x,
+                                        item_rect.center().y - arrow_size.y / 2.0,
                                     ),
-                                    Vec2::splat(12.0),
+                                    arrow_size,
                                 );
-                                paint_icon(&clipped, arrow_rect, IconKind::ChevronRight, fg);
+                                paint_style_icon(
+                                    &clipped,
+                                    arrow_rect,
+                                    st::menu_icon_submenu_arrow,
+                                    &DefaultPaletteResolver,
+                                    Some(fg),
+                                );
                             } else if let Some(sc) = shortcut {
                                 let sc_fg = if !*enabled {
                                     menu_st.item_fg_shortcut_disabled

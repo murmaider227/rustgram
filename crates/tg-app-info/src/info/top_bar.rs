@@ -4,16 +4,13 @@
 //! `Telegram/SourceFiles/info/info_top_bar.cpp`,
 //! and `Telegram/SourceFiles/info/info.style` (`infoTopBarHeight = 54px`).
 
-use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Align2, Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use tg_lang::tr;
-use tg_ui::fonts::{family_regular, font_id_from_style};
+use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::{Colors, InputFieldStyle, PopupMenuStyle, ToggleStyle};
 use tg_ui::tg_style::{Icon, st};
 use tg_ui::theme::{ColorsResolver, resolve_color_ref};
-use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
@@ -21,6 +18,15 @@ use crate::info::strings;
 
 /// Fixed pixel height of the Info top bar (`st::infoTopBarHeight` in `info.style`).
 pub const INFO_TOP_BAR_HEIGHT: f32 = st::info_top_bar_height.0 as f32;
+
+/// The height of the bar, in the layer `infoLayerTopBarHeight`.
+pub(super) const fn top_bar_height(layer: bool) -> f32 {
+    if layer {
+        st::info_layer_top_bar_height.0 as f32
+    } else {
+        INFO_TOP_BAR_HEIGHT
+    }
+}
 
 /// Events emitted by [`InfoTopBar::show`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +63,12 @@ pub struct TopBarConfig<'a> {
     pub show_edit: bool,
     /// Overflow popup menu entries (if non-empty, shows the `⋮` button).
     pub menu_items: Vec<MenuItem>,
+    /// The menu opens from "More" on the cover ([`InfoTopBar::open_menu`]): no `⋮` button.
+    pub menu_on_cover: bool,
     /// Number of currently selected shared media items (`> 0` activates selection bar).
     pub selected_count: usize,
-    /// The bookmark before the title: the page of Saved Messages.
-    pub bookmark: bool,
+    /// The bar of the layer (`infoLayerTopBar`).
+    pub layer: bool,
     /// The colour of the buttons over a coloured cover (`updateButtonsColorOverride`).
     pub ink: Option<Color32>,
     /// Draw only the buttons over the profile cover (no background, title or shadow), like
@@ -103,6 +111,20 @@ impl InfoTopBar {
         }
     }
 
+    /// Opens the menu with its top-right corner at `anchor` (`TopBar::showTopBarMenu`).
+    pub fn open_menu(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: Pos2,
+        items: &[MenuItem],
+        colors: &dyn Colors,
+    ) {
+        let popup_st = PopupMenuStyle::default_popup(colors);
+        let left = anchor.x - menu_width(items, &popup_st);
+        self.menu_state
+            .open_at(ctx, Pos2::new(left, anchor.y), &popup_st);
+    }
+
     /// Opens inline search mode.
     pub fn open_search(&mut self) {
         self.search_open = true;
@@ -139,12 +161,7 @@ impl InfoTopBar {
         let mut action = None;
         let width = ui.available_width().max(180.0);
         let (bar_rect, _) =
-            ui.allocate_exact_size(Vec2::new(width, INFO_TOP_BAR_HEIGHT), Sense::hover());
-
-        if !cfg.overlay {
-            ui.painter()
-                .rect_filled(bar_rect, CornerRadius::ZERO, colors.color("windowBg"));
-        }
+            ui.allocate_exact_size(Vec2::new(width, top_bar_height(cfg.layer)), Sense::hover());
 
         let center_y = bar_rect.center().y;
         let title_font = font_id_from_style(st::info_top_bar_title.style.font);
@@ -306,11 +323,24 @@ impl InfoTopBar {
             } else {
                 (st::info_top_bar_back_icon, st::info_top_bar_back_icon_over)
             };
-            let mut left_x = bar_rect.min.x + 18.0;
+            let bar = if cfg.layer {
+                &st::info_layer_top_bar
+            } else {
+                &st::info_top_bar
+            };
+            let title_at = if cfg.subtitle.is_some() {
+                bar.title_with_subtitle_position
+            } else {
+                bar.title_position
+            };
+            let mut left_x = bar_rect.min.x + title_at.x.0 as f32;
             if cfg.show_back {
                 // `infoTopBarBack`: 60 px wide, the 32 px icon at x = 11.
                 let back_rect = Rect::from_center_size(
-                    Pos2::new(bar_rect.min.x + 27.0, center_y),
+                    Pos2::new(
+                        bar_rect.min.x + if cfg.layer { 26.0 } else { 27.0 },
+                        center_y,
+                    ),
                     Vec2::splat(40.0),
                 );
                 if top_bar_icon_btn(
@@ -325,14 +355,7 @@ impl InfoTopBar {
                 ) {
                     action = Some(TopBarAction::Back);
                 }
-                left_x = bar_rect.min.x + 54.0;
-            }
-
-            if cfg.bookmark {
-                let photo =
-                    Rect::from_center_size(Pos2::new(left_x + 16.0, center_y), Vec2::splat(32.0));
-                EmptyUserpic::paint_saved_messages(ui.painter(), photo, colors);
-                left_x += 42.0;
+                left_x = bar_rect.min.x + bar.back.width.0 as f32;
             }
 
             // Right-side action buttons from right to left.
@@ -345,7 +368,10 @@ impl InfoTopBar {
                     &st::info_top_bar_close
                 };
                 let r = Rect::from_center_size(
-                    Pos2::new(bar_rect.max.x - 27.0, center_y),
+                    Pos2::new(
+                        bar_rect.max.x - if cfg.layer { 28.0 } else { 27.0 },
+                        center_y,
+                    ),
                     Vec2::splat(40.0),
                 );
                 if top_bar_icon_btn(
@@ -363,7 +389,7 @@ impl InfoTopBar {
                 right_x -= 40.0;
             }
 
-            if !cfg.menu_items.is_empty() {
+            if !cfg.menu_items.is_empty() && !cfg.menu_on_cover {
                 let r =
                     Rect::from_center_size(Pos2::new(right_x - 20.0, center_y), Vec2::splat(40.0));
                 let menu_st = if cfg.overlay {
@@ -435,26 +461,26 @@ impl InfoTopBar {
             let p = ui.painter().with_clip_rect(title_clip);
             if let Some(sub) = cfg.subtitle.filter(|_| !cfg.overlay) {
                 p.text(
-                    Pos2::new(left_x, bar_rect.min.y + 10.0),
+                    Pos2::new(left_x, bar_rect.min.y + title_at.y.0 as f32),
                     Align2::LEFT_TOP,
                     cfg.title,
-                    title_font,
+                    font_id_from_style(bar.title_with_subtitle.style.font),
                     title_fg,
                 );
                 p.text(
-                    Pos2::new(left_x, bar_rect.min.y + 30.0),
+                    Pos2::new(left_x, bar_rect.min.y + bar.subtitle_position.y.0 as f32),
                     Align2::LEFT_TOP,
                     sub,
-                    FontId::new(12.0, family_regular()),
+                    font_id_from_style(bar.subtitle.style.font),
                     colors.color("windowSubTextFg"),
                 );
             } else {
                 p.text(
-                    Pos2::new(left_x, center_y),
-                    Align2::LEFT_CENTER,
+                    Pos2::new(left_x, bar_rect.min.y + title_at.y.0 as f32),
+                    Align2::LEFT_TOP,
                     title_text,
-                    title_font,
-                    title_fg,
+                    font_id_from_style(bar.title.style.font),
+                    resolve_color_ref(bar.title.text_fg, colors),
                 );
             }
         }
@@ -487,6 +513,20 @@ impl InfoTopBar {
 
         action
     }
+}
+
+/// The width [`PopupMenuState::show`] gives a menu with icons.
+fn menu_width(items: &[MenuItem], style: &PopupMenuStyle) -> f32 {
+    let menu = &style.menu;
+    let icons = st::menu_with_icons.item_padding.left.0 as f32;
+    let rows = items.iter().map(|item| match item {
+        MenuItem::Action { label, .. } => label.chars().count() as f32 * 7.2,
+        MenuItem::Toggle { label, .. } => label.chars().count() as f32 * 7.2 + 48.0,
+        MenuItem::Separator => 0.0,
+    });
+    let widest = rows.fold(0.0, f32::max);
+    (menu.item_padding.left.max(icons) + widest + menu.item_padding.right)
+        .clamp(menu.width_min, menu.width_max)
 }
 
 /// Paints a circular hoverable top-bar icon button backed by real `tg_style` icons.

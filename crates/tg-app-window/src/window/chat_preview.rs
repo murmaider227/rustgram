@@ -522,11 +522,7 @@ impl ChatSwitchOverlay {
             .fixed_pos(viewport_rect.min)
             .show(ctx, |ui| {
                 let (_, bg_resp) = ui.allocate_exact_size(viewport_rect.size(), Sense::click());
-                ui.painter().rect_filled(
-                    viewport_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_black_alpha(110),
-                );
+                tg_ui::dim::dim(ui.painter(), viewport_rect, 1.0);
                 if bg_resp.clicked() {
                     click_action = Some(ChatSwitchAction::Cancel);
                 }
@@ -1102,7 +1098,7 @@ impl FramelessTitleBarState {
                 (false, true) => colors.button_fg_over,
                 _ => colors.button_fg,
             };
-            paint_title_glyph(&painter, btn_rect.center(), idx, maximized, fg);
+            paint_title_glyph(&painter, btn_rect, idx, maximized, fg);
             if resp.clicked() {
                 match idx {
                     0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
@@ -1161,51 +1157,30 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
 }
 
-/// Draws the 10 px `title_button_minimize` / `_maximize` / `_restore` / `_close` glyphs.
-fn paint_title_glyph(painter: &egui::Painter, c: Pos2, idx: usize, maximized: bool, fg: Color32) {
-    let stroke = Stroke::new(1.0, fg);
-    let c = Pos2::new(c.x.round() + 0.5, c.y.round() + 0.5);
-    match idx {
-        0 => {
-            painter.line_segment(
-                [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
-                stroke,
-            );
-        }
-        1 if maximized => {
-            let front = Rect::from_min_size(Pos2::new(c.x - 5.0, c.y - 3.0), Vec2::splat(8.0));
-            painter.rect_stroke(front, CornerRadius::ZERO, stroke, StrokeKind::Middle);
-            painter.line_segment(
-                [
-                    Pos2::new(c.x - 3.0, c.y - 5.0),
-                    Pos2::new(c.x + 5.0, c.y - 5.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(c.x + 5.0, c.y - 5.0),
-                    Pos2::new(c.x + 5.0, c.y + 3.0),
-                ],
-                stroke,
-            );
-        }
-        1 => {
-            let sq = Rect::from_center_size(c, Vec2::splat(10.0));
-            painter.rect_stroke(sq, CornerRadius::ZERO, stroke, StrokeKind::Middle);
-        }
-        _ => {
-            let r = 5.0;
-            painter.line_segment(
-                [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r, c.y + r), Pos2::new(c.x + r, c.y - r)],
-                stroke,
-            );
-        }
-    }
+/// Paints the sign of a title button in the middle of it: the icon of `st::defaultWindowTitle`
+/// without its background, which is its first layer.
+fn paint_title_glyph(
+    painter: &egui::Painter,
+    button: Rect,
+    idx: usize,
+    maximized: bool,
+    fg: Color32,
+) {
+    let style = &st::default_window_title;
+    let icon = match idx {
+        0 => style.minimize.icon,
+        1 if maximized => style.restore_icon,
+        1 => style.maximize.icon,
+        _ => style.close.icon,
+    };
+    let glyph = tg_ui::tg_style::Icon::new(icon.parts.get(1..).unwrap_or_default());
+    tg_ui::icons::paint_style_icon(
+        painter,
+        button,
+        glyph,
+        &tg_ui::tg_style::DefaultPaletteResolver,
+        Some(fg),
+    );
 }
 
 const fn map_resize_edge(edge: ResizeEdge) -> (CursorIcon, ResizeDirection) {

@@ -172,28 +172,31 @@ pub fn render_scale_controls(
     ui.add_space(pad_top);
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, label_h), Sense::hover());
     ui.add_space(pad_bottom);
-    let label_skip = st::normal_font.scaled_size() as f32 * 0.5;
+    let label_skip = 2.0
+        * ui.painter()
+            .layout_no_wrap(
+                " ".to_owned(),
+                font_id_from_style(st::normal_font),
+                label_fg,
+            )
+            .size()
+            .x;
     let slider_w = (full_w - pad_x - pad_right - label_w - label_skip).max(120.0);
     let slider_rect = Rect::from_min_size(
         Pos2::new(row_rect.left() + pad_x, row_rect.top()),
         Vec2::new(slider_w, row_rect.height()),
     );
-    let slider_resp = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(slider_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                MediaSlider::new(
-                    &mut slider_val,
-                    MediaSliderStyle::from_tg(&st::settings_scale, colors),
-                )
-                .always_display_marker(true)
-                .width(slider_w)
-                .show(ui)
-            },
-        )
-        .inner;
+    // `new_child` leaves the cursor of the page under the row.
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(slider_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let look = MediaSliderStyle::from_tg(&st::settings_scale, colors);
+    let slider_resp = MediaSlider::new(&mut slider_val, look)
+        .always_display_marker(true)
+        .width(slider_w)
+        .show(&mut child);
     if slider_resp.changed() || slider_resp.drag_stopped() {
         let new_scale = slider_to_scale_in(&values, slider_val);
         if slider_resp.dragged() {

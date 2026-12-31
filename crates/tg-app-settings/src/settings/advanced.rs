@@ -29,7 +29,7 @@ use tg_platform::spellcheck::{is_system_spellchecker_supported, supported_langua
 use tg_platform::system_info;
 use tg_transport::{ProxyData as TransportProxyData, ProxyStatus};
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, InputFieldStyle, MediaSliderStyle, RoundButtonStyle, ToggleStyle};
+use tg_ui::stand_in::{Colors, InputFieldStyle, MediaSliderStyle, RoundButtonStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::checkbox::{Toggle, paint_toggle_view};
@@ -57,8 +57,9 @@ use super::codes::{DebugOptions, SecretCodeAction};
 use super::strings;
 use super::widgets::{
     SETTINGS_LIST_SKIP, SettingsIconKind, paint_badge_pill, paint_tinted_icon, settings_card,
-    settings_checkbox_row, settings_divider, settings_radio_row, settings_row, settings_row_pad_x,
-    settings_section_divider, settings_split_toggle_row, settings_toggle_row, subsection_title,
+    settings_checkbox_row, settings_divider_text, settings_radio_row, settings_row,
+    settings_row_pad_x, settings_section_divider, settings_split_toggle_row, settings_toggle_row,
+    settings_toggle_style, subsection_title,
 };
 
 /// Power saving flag group mask for Animated Stickers (`PowerSavingLabels` in `settings_power_saving.cpp`).
@@ -645,7 +646,7 @@ impl Default for AdvancedState {
             last_backend_proxy: None,
             export_request: ExportRequest::default(),
             power_saving: PowerSavingFlags::default(),
-            power_saving_expanded: [true, true, true],
+            power_saving_expanded: [false; 3],
             spellcheck_langs: Vec::new(),
             dictionaries: ManageDictionariesState::default(),
             dictionary_source: MockDictionaryCloudSource::default(),
@@ -698,8 +699,13 @@ fn theme_mode_from_colors(colors: &dyn Colors) -> tg_app_core::stand_in::theme::
     }
 }
 
-/// Vertical skip around dividers and titles (`Builder::addSkip`).
-const SECTION_SKIP: f32 = 8.0;
+/// `addSkip()`, `addDivider()`, `addSkip()` between two sections.
+fn section_break(ui: &mut Ui, colors: &dyn Colors) {
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_section_divider(ui, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
+}
+
 /// `st::settings_checkboxes_skip`: the skip that ends the data and auto-download sections.
 const CHECKBOXES_SKIP: f32 = 12.0;
 
@@ -752,8 +758,10 @@ pub fn render_advanced_section(
     // automatic updates are disabled or a verified update is ready to install.
     let update_at_top = update_snapshot.is_ready() || !global.auto_update;
     if update_at_top {
+        ui.add_space(SETTINGS_LIST_SKIP);
         render_update_section(ui, global, update_snapshot, colors, &mut out);
-        settings_divider(ui, None, colors);
+        ui.add_space(SETTINGS_LIST_SKIP);
+        settings_section_divider(ui, colors);
     }
 
     // 1. Data and storage (`BuildDataStorageSection`): Connection type, Download path,
@@ -895,7 +903,7 @@ pub fn render_advanced_section(
 
     settings_toggle_row(
         ui,
-        strings::ASK_DOWNLOAD_PATH,
+        &tr::lng_download_path_ask(),
         None,
         None,
         &mut core.ask_download_path,
@@ -1012,8 +1020,28 @@ pub fn render_advanced_section(
     settings_section_divider(ui, colors);
     ui.add_space(SETTINGS_LIST_SKIP);
 
-    // 4. System integration (`BuildSystemIntegrationSection`): checkboxes.
-    subsection_title(ui, &tr::lng_settings_native_title(), colors);
+    // 4. When window closed (`BuildWindowCloseBehaviorSection`).
+    subsection_title(ui, &tr::lng_settings_window_close(), colors);
+    let behaviors = [
+        (
+            CloseBehavior::RunInBackground,
+            tr::lng_settings_run_in_background(),
+        ),
+        (
+            CloseBehavior::CloseToTaskbar,
+            tr::lng_settings_close_to_taskbar(),
+        ),
+        (CloseBehavior::Quit, tr::lng_settings_quit_on_close()),
+    ];
+    for (behavior, label) in behaviors {
+        settings_radio_row(ui, &mut core.close_behavior, behavior, &label, true, colors);
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_section_divider(ui, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
+
+    // 5. System integration (`BuildSystemIntegrationSection`): checkboxes.
+    subsection_title(ui, &tr::lng_settings_system_integration(), colors);
 
     let mut show_tray = matches!(core.work_mode, WorkMode::WindowAndTray | WorkMode::TrayOnly);
     let mut show_taskbar = matches!(
@@ -1034,49 +1062,17 @@ pub fn render_advanced_section(
         };
     }
 
-    settings_checkbox_row(
-        ui,
-        &mut core.tray_icon_monochrome,
-        &tr::lng_settings_monochrome_icon(),
-        show_tray,
-        colors,
-    );
+    if show_tray {
+        settings_checkbox_row(
+            ui,
+            &mut core.tray_icon_monochrome,
+            &tr::lng_settings_monochrome_icon(),
+            true,
+            colors,
+        );
+    }
 
     let pad_x = settings_row_pad_x();
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(pad_x);
-        ui.label(
-            egui::RichText::new(format!("{}:", tr::lng_settings_window_close()))
-                .font(font_id_from_style(st::normal_font))
-                .color(colors.color("windowSubTextFg")),
-        );
-    });
-    settings_radio_row(
-        ui,
-        &mut core.close_behavior,
-        CloseBehavior::Quit,
-        strings::CLOSE_BEHAVIOR_QUIT,
-        true,
-        colors,
-    );
-    settings_radio_row(
-        ui,
-        &mut core.close_behavior,
-        CloseBehavior::CloseToTaskbar,
-        &tr::lng_settings_close_to_taskbar(),
-        true,
-        colors,
-    );
-    settings_radio_row(
-        ui,
-        &mut core.close_behavior,
-        CloseBehavior::RunInBackground,
-        strings::CLOSE_BEHAVIOR_BACKGROUND,
-        true,
-        colors,
-    );
-
     let autostart_lbl = tr::lng_settings_auto_start();
     let _autostart_hint = match state.autostart_state {
         StartupTaskState::DisabledByUser => "Disabled in Windows Startup Apps settings",
@@ -1181,14 +1177,15 @@ pub fn render_advanced_section(
             });
     }
 
-    let start_min_lbl = tr::lng_settings_start_min();
-    settings_checkbox_row(
-        ui,
-        &mut global.start_minimized,
-        &start_min_lbl,
-        global.auto_start,
-        colors,
-    );
+    if global.auto_start {
+        settings_checkbox_row(
+            ui,
+            &mut global.start_minimized,
+            &tr::lng_settings_start_min(),
+            true,
+            colors,
+        );
+    }
 
     let send_to_lbl = tr::lng_settings_add_sendto();
     // The "Send to" menu exists in Windows Explorer only.
@@ -1208,60 +1205,32 @@ pub fn render_advanced_section(
         state.restore_windows_policy = SavedWindowsSnapshot::load_from(&global.working_dir).policy;
         state.restore_windows_loaded = true;
     }
-    let restore_val = match state.restore_windows_policy {
-        RestoreWindowsPolicy::Ask => "Ask",
-        RestoreWindowsPolicy::Always => "Always",
-        RestoreWindowsPolicy::Never => "Never",
-    };
-    if settings_row(
-        ui,
-        "Restore windows on launch",
-        Some("Reopen saved secondary chat windows after restart"),
-        Some(restore_val),
-        None,
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        state.restore_windows_policy = match state.restore_windows_policy {
-            RestoreWindowsPolicy::Ask => RestoreWindowsPolicy::Always,
-            RestoreWindowsPolicy::Always => RestoreWindowsPolicy::Never,
-            RestoreWindowsPolicy::Never => RestoreWindowsPolicy::Ask,
+    let mut restores = state.restore_windows_policy == RestoreWindowsPolicy::Always;
+    let restore = tr::lng_settings_restore_windows();
+    if settings_checkbox_row(ui, &mut restores, &restore, true, colors).changed() {
+        state.restore_windows_policy = if restores {
+            RestoreWindowsPolicy::Always
+        } else {
+            RestoreWindowsPolicy::Never
         };
         if !global.working_dir.as_os_str().is_empty() {
             let mut snap = SavedWindowsSnapshot::load_from(&global.working_dir);
             snap.policy = state.restore_windows_policy;
             let _ = snap.save_to(&global.working_dir);
         }
-        out.toast = Some(match state.restore_windows_policy {
-            RestoreWindowsPolicy::Always => tr::lng_restore_windows_enabled_toast(),
-            RestoreWindowsPolicy::Never => tr::lng_restore_windows_disabled_toast(),
-            RestoreWindowsPolicy::Ask => "Will ask to restore windows on launch.".to_owned(),
+        out.toast = Some(if restores {
+            tr::lng_restore_windows_enabled_toast()
+        } else {
+            tr::lng_restore_windows_disabled_toast()
         });
     }
 
-    ui.add_space(SECTION_SKIP);
-    settings_divider(ui, None, colors);
-    ui.add_space(SECTION_SKIP);
+    section_break(ui, colors);
 
     // 5. Performance (`BuildPerformanceSection`).
     subsection_title(ui, &tr::lng_settings_performance(), colors);
-    let power_summary = power_saving_summary(core);
     let power_menu_lbl = tr::lng_settings_power_menu();
-    if settings_row(
-        ui,
-        &power_menu_lbl,
-        None,
-        Some(&power_summary),
-        Some(SettingsIconKind::Power),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
+    if settings_row(ui, &power_menu_lbl, None, None, None, false, false, colors).clicked() {
         toggle_panel(&mut state.panel, AdvancedSubPanel::PowerSaving);
     }
 
@@ -1303,32 +1272,11 @@ pub fn render_advanced_section(
         );
     }
 
-    ui.add_space(SECTION_SKIP);
-    settings_divider(ui, None, colors);
-    ui.add_space(SECTION_SKIP);
+    section_break(ui, colors);
 
     // 5. Spell Checker (`tg-platform::spellcheck`).
     subsection_title(ui, &tr::lng_settings_spellchecker(), colors);
     let spell_supported = is_system_spellchecker_supported();
-    let spell_sub = if spell_supported {
-        if state.spellcheck_langs.is_empty() {
-            strings::SPELLCHECKER_AVAILABLE.to_owned()
-        } else {
-            let preview: Vec<&str> = state
-                .spellcheck_langs
-                .iter()
-                .take(5)
-                .map(String::as_str)
-                .collect();
-            format!(
-                "Windows ISpellChecker ({} languages: {})",
-                state.spellcheck_langs.len(),
-                preview.join(", ")
-            )
-        }
-    } else {
-        String::new()
-    };
     let title = if spell_supported {
         tr::lng_settings_system_spellchecker()
     } else {
@@ -1337,7 +1285,7 @@ pub fn render_advanced_section(
     settings_toggle_row(
         ui,
         &title,
-        Some(spell_sub.as_str()).filter(|text| !text.is_empty()),
+        None,
         None,
         &mut core.spellchecker_enabled,
         true,
@@ -1423,9 +1371,19 @@ pub fn render_advanced_section(
         }
     }
 
-    settings_divider(ui, None, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
 
-    // Export Telegram data (`BuildExportSection`).
+    // 8. Version and updates (`BuildUpdateSection`).
+    if !update_at_top {
+        settings_section_divider(ui, colors);
+        ui.add_space(SETTINGS_LIST_SKIP);
+        render_update_section(ui, global, update_snapshot, colors, &mut out);
+        ui.add_space(SETTINGS_LIST_SKIP * 2.0);
+    }
+    settings_section_divider(ui, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
+
+    // 9. Export Telegram data (`BuildExportSection`).
     if settings_row(
         ui,
         &tr::lng_settings_export_data(),
@@ -1441,16 +1399,6 @@ pub fn render_advanced_section(
         crate::export::AppExportHost::open_full_export(ui.ctx(), theme_mode_from_colors(colors));
         out.open_full_export = true;
     }
-    ui.add_space(SECTION_SKIP);
-    settings_divider(ui, None, colors);
-    ui.add_space(SECTION_SKIP);
-
-    // 6. Version & Updates (`SetupUpdate` in `settings_advanced.cpp`) + Debug / Secret Codes.
-    if !update_at_top {
-        render_update_section(ui, global, update_snapshot, colors, &mut out);
-        settings_divider(ui, None, colors);
-    }
-
     // None of the experimental options is read by the app yet and most debug codes only answer with
     // a text, so a signed-in account does not see either row.
     if !backend.is_signed_in_account() {
@@ -1458,7 +1406,7 @@ pub fn render_advanced_section(
         if settings_row(
             ui,
             &exp_lbl,
-            Some(strings::EXPERIMENTAL_DEBUG_SUBTITLE),
+            None,
             None,
             Some(SettingsIconKind::Debug),
             false,
@@ -1498,7 +1446,6 @@ pub fn render_advanced_section(
         }
     }
 
-    ui.add_space(16.0);
     out
 }
 
@@ -1516,74 +1463,6 @@ fn render_update_section(
 
     let display = format_update_status(update_snapshot);
     let pad_x = settings_row_pad_x();
-
-    // Version & live status card.
-    settings_card(ui, colors, |ui| {
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&display.version_line)
-                        .font(font_id_from_style(st::semibold_font))
-                        .color(colors.color("windowBoldFg")),
-                );
-                if update_snapshot.allow_beta || global.install_beta_version {
-                    ui.add_space(4.0);
-                    paint_badge_pill(ui, "BETA", colors.color("windowBgActive"), Color32::WHITE);
-                }
-                if display.is_ready {
-                    ui.add_space(4.0);
-                    paint_badge_pill(ui, "READY", colors.color("settingsIconBg2"), Color32::WHITE);
-                }
-            });
-
-            ui.add_space(4.0);
-            let status_color = if display.is_error {
-                colors.color("boxTextFgError")
-            } else if display.is_ready {
-                colors.color("windowActiveTextFg")
-            } else {
-                colors.color("windowSubTextFg")
-            };
-            ui.label(
-                egui::RichText::new(&display.status_line)
-                    .font(font_id_from_style(st::normal_font))
-                    .color(status_color),
-            );
-
-            if let Some(detail) = &display.detail_line {
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(detail)
-                        .font(egui::FontId::new(12.0, tg_ui::fonts::family_regular()))
-                        .color(if display.is_error {
-                            colors.color("boxTextFgError")
-                        } else {
-                            colors.color("windowSubTextFg")
-                        }),
-                );
-            }
-
-            if let Some(frac) = display.download_fraction {
-                ui.add_space(6.0);
-                let bar_w = ui.available_width().max(120.0);
-                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(3), colors.color("shadowFg"));
-                let fill_rect = Rect::from_min_size(
-                    bar_rect.min,
-                    Vec2::new((bar_w * frac.clamp(0.0, 1.0)).max(4.0), 6.0),
-                );
-                ui.painter().rect_filled(
-                    fill_rect,
-                    CornerRadius::same(3),
-                    colors.color("windowBgActive"),
-                );
-            }
-        });
-    });
-
-    ui.add_space(4.0);
-
     let auto_upd_lbl = tr::lng_settings_update_automatically();
     let auto_toggled = settings_toggle_row(
         ui,
@@ -2498,209 +2377,242 @@ pub fn render_power_saving_panel(
 ) {
     let power_status = system_info::power_status();
     sync_battery_saver_to_core(core, power_status.and_then(|s| s.battery_saver_enabled));
-    let locked_by_battery = is_power_saving_locked_by_battery(core);
-    let editable = !locked_by_battery;
+    let editable = !is_power_saving_locked_by_battery(core);
 
-    settings_card(ui, colors, |ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(tr::lng_settings_power_title())
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.label(
-                egui::RichText::new(tr::lng_settings_power_subtitle())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            if let Some(ps) = power_status {
-                let battery_saver_active = ps.battery_saver_enabled.unwrap_or(false);
-                let summary = if ps.has_battery {
-                    format!(
-                        "Power: {} ({}%), OS Battery Saver: {}",
-                        if ps.on_battery { "Battery" } else { "AC" },
-                        ps.battery_percent.unwrap_or(0),
-                        if battery_saver_active { "ON" } else { "off" }
-                    )
-                } else {
-                    strings::POWER_AC_DESKTOP.to_owned()
-                };
-                ui.label(
-                    egui::RichText::new(summary)
-                        .font(egui::FontId::new(12.0, tg_ui::fonts::family_regular()))
-                        .color(colors.color("windowSubTextFg")),
-                );
-            }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    ui.add_space(st::power_saving_subtitle_padding.top.scaled() as f32);
+    subsection_title(ui, &tr::lng_settings_power_subtitle(), colors);
+    ui.add_space(st::power_saving_subtitle_padding.bottom.scaled() as f32);
+    if !editable {
+        settings_divider_text(ui, &tr::lng_settings_power_turn_off(), colors);
+        ui.add_space(SETTINGS_LIST_SKIP);
+    }
 
-            if locked_by_battery {
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(colors.color("windowBg"))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(tr::lng_settings_power_turn_off())
-                                .font(egui::FontId::new(12.0, tg_ui::fonts::family_regular()))
-                                .color(colors.color("windowActiveTextFg")),
-                        );
-                    });
-            }
+    // Exact 5 flag groups from `PowerSavingLabels()` in `settings_power_saving.cpp:138-190`.
+    // Checked / ON means the animation is enabled (the power-saving disable bit is cleared).
+    let stickers_items = [
+        (
+            CorePowerSavingFlags::STICKERS_PANEL,
+            tr::lng_settings_power_stickers_panel(),
+        ),
+        (
+            CorePowerSavingFlags::STICKERS_CHAT,
+            tr::lng_settings_power_stickers_chat(),
+        ),
+    ];
+    render_power_saving_group(
+        ui,
+        &tr::lng_settings_power_stickers(),
+        POWER_SAVING_GROUP_STICKERS,
+        SettingsIconKind::Sticker,
+        &stickers_items,
+        &mut expanded[0],
+        core,
+        editable,
+        colors,
+    );
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if RoundButton::new(
-                    strings::POWER_DISABLE_ALL_BTN,
-                    RoundButtonStyle::default_light(colors),
-                )
-                .enabled(editable)
-                .show(ui)
-                .clicked()
-                {
-                    core.power_saving = CorePowerSavingFlags::ALL;
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(
-                    strings::POWER_ENABLE_ALL_BTN,
-                    RoundButtonStyle::default_light(colors),
-                )
-                .enabled(editable)
-                .show(ui)
-                .clicked()
-                {
-                    core.power_saving = CorePowerSavingFlags::NONE;
-                }
-            });
-            ui.add_space(8.0);
+    let emoji_items = [
+        (
+            CorePowerSavingFlags::EMOJI_PANEL,
+            tr::lng_settings_power_emoji_panel(),
+        ),
+        (
+            CorePowerSavingFlags::EMOJI_REACTIONS,
+            tr::lng_settings_power_emoji_reactions(),
+        ),
+        (
+            CorePowerSavingFlags::EMOJI_CHAT,
+            tr::lng_settings_power_emoji_chat(),
+        ),
+        (
+            CorePowerSavingFlags::EMOJI_STATUS,
+            tr::lng_settings_power_emoji_status(),
+        ),
+    ];
+    render_power_saving_group(
+        ui,
+        &tr::lng_settings_power_emoji(),
+        POWER_SAVING_GROUP_EMOJI,
+        SettingsIconKind::Emoji,
+        &emoji_items,
+        &mut expanded[1],
+        core,
+        editable,
+        colors,
+    );
 
-            // Exact 5 flag groups from `PowerSavingLabels()` in `settings_power_saving.cpp:138-190`.
-            // Checked / ON means the animation is enabled (the power-saving disable bit is cleared).
-            let stickers_items = [
-                (
-                    CorePowerSavingFlags::STICKERS_PANEL,
-                    tr::lng_settings_power_stickers_panel(),
-                ),
-                (
-                    CorePowerSavingFlags::STICKERS_CHAT,
-                    tr::lng_settings_power_stickers_chat(),
-                ),
-            ];
-            render_power_saving_group(
-                ui,
-                &tr::lng_settings_power_stickers(),
-                POWER_SAVING_GROUP_STICKERS,
-                &stickers_items,
-                &mut expanded[0],
-                core,
-                editable,
-                colors,
-            );
+    let chat_items = [
+        (
+            CorePowerSavingFlags::CHAT_BACKGROUND,
+            tr::lng_settings_power_chat_background(),
+        ),
+        (
+            CorePowerSavingFlags::CHAT_SPOILER,
+            tr::lng_settings_power_chat_spoiler(),
+        ),
+        (
+            CorePowerSavingFlags::CHAT_EFFECTS,
+            tr::lng_settings_power_chat_effects(),
+        ),
+    ];
+    render_power_saving_group(
+        ui,
+        &tr::lng_settings_power_chat(),
+        POWER_SAVING_GROUP_CHAT,
+        SettingsIconKind::Chat,
+        &chat_items,
+        &mut expanded[2],
+        core,
+        editable,
+        colors,
+    );
 
-            let emoji_items = [
-                (
-                    CorePowerSavingFlags::EMOJI_PANEL,
-                    tr::lng_settings_power_emoji_panel(),
-                ),
-                (
-                    CorePowerSavingFlags::EMOJI_REACTIONS,
-                    tr::lng_settings_power_emoji_reactions(),
-                ),
-                (
-                    CorePowerSavingFlags::EMOJI_CHAT,
-                    tr::lng_settings_power_emoji_chat(),
-                ),
-                (
-                    CorePowerSavingFlags::EMOJI_STATUS,
-                    tr::lng_settings_power_emoji_status(),
-                ),
-            ];
-            render_power_saving_group(
-                ui,
-                &tr::lng_settings_power_emoji(),
-                POWER_SAVING_GROUP_EMOJI,
-                &emoji_items,
-                &mut expanded[1],
-                core,
-                editable,
-                colors,
-            );
+    // Single-flag groups: Animations in Calls & Interface animations.
+    let single = [
+        (
+            POWER_SAVING_GROUP_CALLS,
+            SettingsIconKind::Phone,
+            tr::lng_settings_power_calls(),
+        ),
+        (
+            POWER_SAVING_GROUP_UI,
+            SettingsIconKind::StartStream,
+            tr::lng_settings_power_ui(),
+        ),
+    ];
+    for (flag, icon, label) in single {
+        let mut is_on = !power_saving_effective_flags(core).contains(flag);
+        if power_saving_row(ui, &label, Some(icon), &mut is_on, editable, colors) {
+            set_power_saving_flag_enabled(core, flag, is_on);
+        }
+    }
 
-            let chat_items = [
-                (
-                    CorePowerSavingFlags::CHAT_BACKGROUND,
-                    tr::lng_settings_power_chat_background(),
-                ),
-                (
-                    CorePowerSavingFlags::CHAT_SPOILER,
-                    tr::lng_settings_power_chat_spoiler(),
-                ),
-                (
-                    CorePowerSavingFlags::CHAT_EFFECTS,
-                    tr::lng_settings_power_chat_effects(),
-                ),
-            ];
-            render_power_saving_group(
-                ui,
-                &tr::lng_settings_power_chat(),
-                POWER_SAVING_GROUP_CHAT,
-                &chat_items,
-                &mut expanded[2],
-                core,
-                editable,
-                colors,
-            );
-
-            // Single-flag groups: Animations in Calls & Interface animations.
-            let effective = power_saving_effective_flags(core);
-            let mut calls_anim_on = !effective.contains(POWER_SAVING_GROUP_CALLS);
-            let calls_lbl = tr::lng_settings_power_calls();
-            if settings_toggle_row(
-                ui,
-                &calls_lbl,
-                None,
-                None,
-                &mut calls_anim_on,
-                editable,
-                colors,
-            ) {
-                set_power_saving_flag_enabled(core, POWER_SAVING_GROUP_CALLS, calls_anim_on);
-            }
-
-            let effective = power_saving_effective_flags(core);
-            let mut ui_anim_on = !effective.contains(POWER_SAVING_GROUP_UI);
-            let ui_lbl = tr::lng_settings_power_ui();
-            if settings_toggle_row(ui, &ui_lbl, None, None, &mut ui_anim_on, editable, colors) {
-                set_power_saving_flag_enabled(core, POWER_SAVING_GROUP_UI, ui_anim_on);
-            }
-
-            ui.add_space(6.0);
-            settings_divider(ui, None, colors);
-            let mut auto_on_battery = !core.ignore_battery_saving;
-            let power_auto_lbl = tr::lng_settings_power_auto();
-            let power_auto_sub = tr::lng_settings_power_auto_about();
-            if settings_toggle_row(
-                ui,
-                &power_auto_lbl,
-                Some(&power_auto_sub),
-                None,
-                &mut auto_on_battery,
-                true,
-                colors,
-            ) {
-                set_power_saving_auto_on_low_battery(core, auto_on_battery);
-            }
-        });
-    });
+    // The rest state of the battery.
+    {
+        section_break(ui, colors);
+        let mut auto_on_battery = !core.ignore_battery_saving;
+        let label = tr::lng_settings_power_auto();
+        if power_saving_row(ui, &label, None, &mut auto_on_battery, true, colors) {
+            set_power_saving_auto_on_low_battery(core, auto_on_battery);
+        }
+        ui.add_space(SETTINGS_LIST_SKIP);
+        settings_divider_text(ui, &tr::lng_settings_power_auto_about(), colors);
+    }
 
     // Mirror typed `CoreSettings::power_saving` back into `AdvancedState::power_saving`.
     *legacy_flags = PowerSavingFlags::from_core(core.power_saving);
 }
 
+/// Where a `powerSavingButton` puts its icon and its text.
+struct PowerRow {
+    rect: Rect,
+    text_left: f32,
+}
+
+fn allocate_power_row(
+    ui: &mut Ui,
+    icon: Option<SettingsIconKind>,
+    colors: &dyn Colors,
+) -> PowerRow {
+    let style = if icon.is_some() {
+        &st::power_saving_button
+    } else {
+        &st::power_saving_button_no_icon
+    };
+    let height = style.padding.top.scaled() + style.height.scaled() + style.padding.bottom.scaled();
+    let size = Vec2::new(ui.available_width(), height as f32);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let text_left = rect.left() + style.padding.left.scaled() as f32;
+    if let Some(icon) = icon {
+        let side = 24.0;
+        let left = rect.left() + style.icon_left.scaled() as f32;
+        let place = Rect::from_min_size(
+            Pos2::new(left, rect.center().y - side / 2.0),
+            Vec2::splat(side),
+        );
+        ui.painter().add(egui::Shape::Noop);
+        super::widgets::paint_settings_icon(ui.painter(), place, icon, colors);
+    }
+    PowerRow { rect, text_left }
+}
+
+fn paint_power_toggle(
+    ui: &Ui,
+    area: Rect,
+    response: &egui::Response,
+    is_on: bool,
+    is_enabled: bool,
+    colors: &dyn Colors,
+) {
+    let style = settings_toggle_style(is_enabled && response.hovered(), colors);
+    let size = Toggle::toggle_size(&style);
+    let right = area.right() - st::power_saving_button.toggle_skip.scaled() as f32;
+    let place = Rect::from_min_size(
+        Pos2::new(right - size.x, area.center().y - size.y / 2.0),
+        size,
+    );
+    let secs = if ui.style().animation_time <= 0.0 {
+        0.0
+    } else {
+        style.duration_ms as f32 / 1000.0
+    };
+    let toggled = f64::from(ui.ctx().animate_bool_with_time(response.id, is_on, secs));
+    let opacity = if is_enabled { 1.0 } else { 0.45 };
+    paint_toggle_view(ui.painter(), place, &style, toggled, opacity);
+}
+
+/// One switch of the page (`st::powerSavingButton`); `true` when it was changed.
+fn power_saving_row(
+    ui: &mut Ui,
+    label: &str,
+    icon: Option<SettingsIconKind>,
+    is_on: &mut bool,
+    is_enabled: bool,
+    colors: &dyn Colors,
+) -> bool {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let row = allocate_power_row(ui, icon, colors);
+    let sense = if is_enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(row.rect, ui.scope_id().with(("ps_row", label)), sense);
+    if is_enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let over =
+            egui::Shape::rect_filled(row.rect, CornerRadius::ZERO, colors.color("windowBgOver"));
+        ui.painter().set(background, over);
+    }
+    let is_changed = is_enabled && response.clicked();
+    if is_changed {
+        *is_on = !*is_on;
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, is_enabled, *is_on, label)
+    });
+    ui.painter().text(
+        Pos2::new(
+            row.text_left,
+            row.rect.top() + st::power_saving_button.padding.top.scaled() as f32,
+        ),
+        Align2::LEFT_TOP,
+        label,
+        font_id_from_style(st::power_saving_button.style.font),
+        colors.color("windowBoldFg"),
+    );
+    paint_power_toggle(ui, row.rect, &response, *is_on, is_enabled, colors);
+    is_changed
+}
+
+/// A group of switches that opens under its row (`AddInnerToggle`).
 #[allow(clippy::too_many_arguments)]
 fn render_power_saving_group(
     ui: &mut Ui,
     title: &str,
     group_mask: CorePowerSavingFlags,
+    icon: SettingsIconKind,
     items: &[(CorePowerSavingFlags, String)],
     expanded: &mut bool,
     core: &mut CoreSettings,
@@ -2712,155 +2624,135 @@ fn render_power_saving_group(
         .iter()
         .filter(|(flag, _)| !effective.contains(*flag))
         .count();
-    let total_count = items.len();
+    let count = format!("{enabled_count}/{}", items.len());
     let mut group_enabled = enabled_count > 0;
 
-    let w = ui.available_width().max(200.0);
-    let toggle_zone_w = 56.0;
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::hover());
-    let left_rect = Rect::from_min_max(
-        full_rect.min,
-        Pos2::new(full_rect.right() - toggle_zone_w, full_rect.bottom()),
-    );
-    let right_rect = Rect::from_min_max(
-        Pos2::new(full_rect.right() - toggle_zone_w, full_rect.top()),
-        full_rect.max,
-    );
-
-    let left_resp = ui.interact(
-        left_rect,
-        ui.scope_id().with(("ps_group_hdr", title)),
-        Sense::click(),
-    );
+    let background = ui.painter().add(egui::Shape::Noop);
+    let row = allocate_power_row(ui, Some(icon), colors);
+    let toggle_width = st::rights_button_toggle_width.scaled() as f32;
+    let (left_rect, right_rect) = row
+        .rect
+        .split_left_right_at_x(row.rect.right() - toggle_width);
+    let id = ui.scope_id();
+    let left_resp = ui.interact(left_rect, id.with(("ps_group_hdr", title)), Sense::click());
     let right_sense = if editable {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let right_resp = ui.interact(
-        right_rect,
-        ui.scope_id().with(("ps_group_tgl", title)),
-        right_sense,
-    );
-
-    if left_resp.hovered() {
+    let right_resp = ui.interact(right_rect, id.with(("ps_group_tgl", title)), right_sense);
+    let over = [
+        (&left_resp, left_rect, true),
+        (&right_resp, right_rect, editable),
+    ]
+    .into_iter()
+    .find(|(response, _, is_enabled)| *is_enabled && response.hovered());
+    if let Some((_, rect, _)) = over {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(left_rect, CornerRadius::same(4), colors.color("windowBg"));
+        let color = colors.color("windowBgOver");
+        let over = egui::Shape::rect_filled(rect, CornerRadius::ZERO, color);
+        ui.painter().set(background, over);
     }
     if left_resp.clicked() {
         *expanded = !*expanded;
     }
 
-    let chev_rect = Rect::from_center_size(
-        Pos2::new(full_rect.left() + 12.0, full_rect.center().y),
-        Vec2::splat(16.0),
-    );
-    paint_tinted_icon(
-        ui.painter(),
-        chev_rect,
-        if *expanded {
-            st::menu_icon_collapse
-        } else {
-            st::menu_icon_expand
-        },
-        colors,
-        Some(colors.color("windowSubTextFg")),
-    );
+    // The title, the count in bold two spaces after it, and the arrow.
+    let fg = colors.color("windowFg");
+    let bold = font_id_from_style(st::semibold_font);
+    let painter = ui.painter();
+    let space = painter
+        .layout_no_wrap(" ".to_owned(), bold.clone(), fg)
+        .size()
+        .x;
+    let counter = painter.layout_no_wrap(count.clone(), bold, fg);
+    let arrow = st::permissions_expand_icon.scaled_size();
+    let arrow_size = arrow.map_or(Vec2::splat(12.0), |size| {
+        Vec2::new(size.width as f32, size.height as f32)
+    });
+    let arrow_skip = st::rights_button_arrow_skip.scaled() as f32;
+    let free = left_rect.right() - row.text_left - arrow_size.x - arrow_skip;
+    let title_font = font_id_from_style(st::rights_button_name_label.style.font);
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), title_font, fg);
+    job.wrap.max_width = (free - 2.0 * space - counter.size().x).max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let label = painter.layout_job(job);
+    let middle = row.rect.center().y;
+    let top = |height: f32| (middle - height / 2.0).round();
+    let counter_left = row.text_left + label.size().x + 2.0 * space;
+    let arrow_left = counter_left + counter.size().x + arrow_skip;
+    painter.galley(Pos2::new(row.text_left, top(label.size().y)), label, fg);
+    painter.galley(Pos2::new(counter_left, top(counter.size().y)), counter, fg);
+    let arrow_center = Pos2::new(arrow_left + arrow_size.x / 2.0, middle);
+    let turned = ui.ctx().animate_bool(left_resp.id, *expanded);
+    paint_expand_arrow(ui.painter(), arrow_center, arrow_size, turned, colors);
+    left_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title}  {count}"))
+    });
 
-    let header_text = format!("{title}  {enabled_count}/{total_count}");
-    let text_x = full_rect.left() + 28.0;
-    let text_max_w = (right_rect.left() - 8.0 - text_x).max(40.0);
-    let header_fg = if editable {
-        colors.color("windowBoldFg")
-    } else {
-        colors.color("windowSubTextFg")
-    };
-    let mut header_job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping {
-            max_width: text_max_w,
-            max_rows: 1,
-            break_anywhere: true,
-            overflow_character: Some('…'),
-        },
-        ..Default::default()
-    };
-    header_job.append(
-        &header_text,
-        0.0,
-        egui::text::TextFormat {
-            font_id: font_id_from_style(st::semibold_font),
-            color: header_fg,
-            ..Default::default()
-        },
+    // The line before the switch.
+    let style = settings_toggle_style(false, colors);
+    let line_height = 2.0 * style.border + style.diameter;
+    let line = Rect::from_min_size(
+        Pos2::new(right_rect.left() - 1.0, middle - line_height / 2.0),
+        Vec2::new(1.0, line_height),
     );
-    let header_galley = ui.painter().layout_job(header_job);
-    let header_elided = header_galley.elided;
-    let text_clip = Rect::from_min_max(
-        Pos2::new(text_x, full_rect.top()),
-        Pos2::new(right_rect.left() - 4.0, full_rect.bottom()),
-    );
-    ui.painter().with_clip_rect(text_clip).galley(
-        Pos2::new(text_x, full_rect.center().y - header_galley.size().y * 0.5),
-        header_galley,
-        header_fg,
-    );
-    left_resp
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, header_text.clone()));
-    if header_elided {
-        let _ = left_resp.on_hover_text(header_text);
-    }
+    ui.painter()
+        .rect_filled(line, CornerRadius::ZERO, colors.color("windowBgOver"));
 
-    if editable && right_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
     if editable && right_resp.clicked() {
         group_enabled = !group_enabled;
         set_power_saving_group_enabled(core, group_mask, group_enabled);
     }
     right_resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::CheckBox,
-            editable,
-            group_enabled,
-            format!("Toggle {title}"),
-        )
+        let name = format!("Toggle {title}");
+        egui::WidgetInfo::selected(egui::Role::CheckBox, editable, group_enabled, name)
     });
-
-    let toggle_st = ToggleStyle::default_toggle(colors);
-    let tsize = Toggle::toggle_size(&toggle_st);
-    let toggle_rect = Rect::from_center_size(right_rect.center(), tsize);
-    let anim_secs = if ui.style().animation_time <= 0.0 {
-        0.0
-    } else {
-        (toggle_st.duration_ms as f32 / 1000.0).min(0.20)
-    };
-    let toggled_val = f64::from(ui.ctx().animate_bool_with_time(
-        right_resp.id,
-        group_enabled,
-        anim_secs,
-    ));
-    paint_toggle_view(
-        ui.painter(),
-        toggle_rect,
-        &toggle_st,
-        toggled_val,
-        if editable { 1.0 } else { 0.45 },
-    );
+    paint_power_toggle(ui, right_rect, &right_resp, group_enabled, editable, colors);
 
     if *expanded {
-        let latest_effective = power_saving_effective_flags(core);
+        let effective = power_saving_effective_flags(core);
+        let shift =
+            row.text_left - row.rect.left() - st::settings_checkbox_padding.left.scaled() as f32;
         for (flag, label) in items {
-            let mut anim_on = !latest_effective.contains(*flag);
+            let mut is_on = !effective.contains(*flag);
             ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                if settings_checkbox_row(ui, &mut anim_on, label, editable, colors).changed() {
-                    set_power_saving_flag_enabled(core, *flag, anim_on);
+                ui.add_space(shift);
+                if settings_checkbox_row(ui, &mut is_on, label, editable, colors).changed() {
+                    set_power_saving_flag_enabled(core, *flag, is_on);
                 }
             });
         }
-        ui.add_space(4.0);
     }
+}
+
+/// `permissionsExpandIcon`, turned over when the group is open.
+fn paint_expand_arrow(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: Vec2,
+    turned: f32,
+    colors: &dyn Colors,
+) {
+    let place = Rect::from_center_size(center, size);
+    if turned <= 0.0 {
+        paint_tinted_icon(painter, place, st::permissions_expand_icon, colors, None);
+        return;
+    }
+    let half = size / 4.0;
+    let turn = egui::emath::Rot2::from_angle(turned * std::f32::consts::PI);
+    let points = [
+        Vec2::new(-half.x, -half.y / 2.0),
+        Vec2::new(0.0, half.y / 2.0),
+        Vec2::new(half.x, -half.y / 2.0),
+    ]
+    .map(|point| center + turn * point);
+    let color = colors.color("windowBoldFg");
+    painter.add(egui::Shape::line(
+        points.to_vec(),
+        egui::Stroke::new(1.5, color),
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -46,8 +46,8 @@ const NOTE_PADDING: Vec2 = Vec2::new(19.0, 13.0);
 const NOTE_MARGIN: f32 = 13.0;
 const NOTE_WIDTH: f32 = 380.0;
 /// `toastBg`, `mediaviewTextLinkFg`.
-const NOTE_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 0xb2);
-const UNDO_FG: Color32 = Color32::from_rgb(0x91, 0xd9, 0xff);
+const NOTE_BG: Color32 = Color32::from_rgba_premultiplied(40, 43, 46, 0xe5);
+const UNDO_FG: Color32 = Color32::from_rgb(0x4d, 0xb8, 0xff);
 
 /// So long a click waits for the balance, in seconds: later nobody expects Stars to be sent.
 const ASK_FOR: f64 = 5.0;
@@ -459,7 +459,7 @@ impl StarBox {
             .show(ui.ctx(), |ui| {
                 let around = ui.interact(screen, Id::unique("tg_star_box_around"), Sense::click());
                 let painter = ui.painter().clone();
-                painter.rect_filled(screen, 0, Color32::from_black_alpha(0x7f));
+                tg_ui::dim::dim(&painter, screen, 1.0);
                 if over.beside(around.clicked()) {
                     event = Some(BoxEvent::Close);
                 }

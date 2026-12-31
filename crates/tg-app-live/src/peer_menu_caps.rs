@@ -14,10 +14,14 @@ pub fn peer_menu_caps(session: &Session, peer_id: PeerId) -> Option<PeerMenuCaps
     let peer = session.peer(data_peer)?;
     let ctx = session.send_context();
     let history = session.history(data_peer);
+    let notifications = peer.as_user().is_some_and(|user| user.is_service_user());
+    let archived = history.is_some_and(tg_data::History::is_archived);
     let has_messages = history.is_some_and(|h| h.top_message_id.is_some());
     let mut caps = PeerMenuCaps {
         peer_id,
         am_in: true,
+        archived,
+        can_archive: archived || !(notifications || data_peer == session.self_peer_id()),
         ..PeerMenuCaps::default()
     };
     // `Data::CanSend(peer, ChatRestriction::SendPolls)`.
@@ -103,6 +107,9 @@ pub fn peer_menu_caps(session: &Session, peer_id: PeerId) -> Option<PeerMenuCaps
                 && can_send_polls;
             caps.can_post_stories = channel.can_post_stories();
             caps.can_edit_stories = channel.can_edit_stories();
+            caps.in_news = channel.flags.contains(ChannelFlags::IN_NEWS);
+            caps.gifts_available =
+                channel.is_broadcast() && channel.flags.contains(ChannelFlags::STARGIFTS_AVAILABLE);
             if channel.is_broadcast() {
                 caps.discussion = channel
                     .discussion_link

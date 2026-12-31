@@ -865,6 +865,8 @@ pub struct IconButtonStyle {
     pub icon_fg: Color32,
     pub icon_fg_over: Color32,
     pub icon_size: f32,
+    /// A negative part stands for the middle.
+    pub icon_position: Point,
     pub duration_ms: u32,
     pub ripple_area_position: Point,
     pub ripple_area_size: f32,
@@ -872,6 +874,29 @@ pub struct IconButtonStyle {
 }
 
 impl IconButtonStyle {
+    /// Where `icon` stands in a button at `rect` (`IconButton::paintEvent`).
+    #[must_use]
+    pub fn icon_place(&self, rect: egui::Rect, icon: TgIcon) -> egui::Rect {
+        let size = icon
+            .scaled_size()
+            .map_or(egui::Vec2::splat(self.icon_size), |size| {
+                egui::Vec2::new(size.width as f32, size.height as f32)
+            });
+        let at = |position: f32, free: f32| {
+            if position < 0.0 {
+                (free / 2.0).trunc()
+            } else {
+                position
+            }
+        };
+        let free = rect.size() - size;
+        let shift = egui::Vec2::new(
+            at(self.icon_position.x, free.x),
+            at(self.icon_position.y, free.y),
+        );
+        egui::Rect::from_min_size(rect.min + shift, size)
+    }
+
     /// Resolve from any generated `tg_style::structs::IconButton`.
     #[must_use]
     pub fn from_tg(s: &tg::IconButton, c: &dyn Colors) -> Self {
@@ -908,6 +933,7 @@ impl IconButtonStyle {
             icon_fg,
             icon_fg_over,
             icon_size,
+            icon_position: Point::from_tg(s.icon_position),
             duration_ms,
             ripple_area_position: Point::from_tg(s.ripple_area_position),
             ripple_area_size,
@@ -1056,18 +1082,10 @@ impl ToggleStyle {
         Self::from_tg(&st::default_toggle, c)
     }
 
-    /// Variant with tdesktop's X -> checkmark morph inside the circular thumb.
+    /// `st::rights_toggle`: a cross in the knob that becomes a check mark.
     #[must_use]
     pub fn with_xv(c: &dyn Colors) -> Self {
-        Self {
-            diameter: px(Pixels::new(20)),
-            width: px(Pixels::new(16)),
-            xsize: px(Pixels::new(8)),
-            vsize: px(Pixels::new(4)),
-            vshift: px(Pixels::new(1)),
-            stroke: 1.8,
-            ..Self::default_toggle(c)
-        }
+        Self::from_tg(&st::rights_toggle, c)
     }
 }
 
@@ -1489,8 +1507,9 @@ impl MenuStyle {
             item_fg_shortcut: resolve_color(s.item_fg_shortcut, c),
             item_fg_shortcut_over: resolve_color(s.item_fg_shortcut_over, c),
             item_fg_shortcut_disabled: resolve_color(s.item_fg_shortcut_disabled, c),
-            item_icon_fg: c.color("menuIconFg"),
-            item_icon_fg_over: c.color("menuIconFgOver"),
+            // `menuIconColor` (`ui/menu_icons.style`): a row under the pointer keeps it.
+            item_icon_fg: resolve_color(st::menu_icon_color, c),
+            item_icon_fg_over: resolve_color(st::menu_icon_color, c),
             item_padding: Margins::from_tg(s.item_padding),
             item_right_skip: px(s.item_right_skip),
             item_style: TextStyle::from_tg(&s.item_style),

@@ -228,8 +228,7 @@ pub fn show_waiting_story_modal(
         .fixed_pos(viewport.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(viewport.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 145));
+            tg_ui::dim::dim(ui.painter(), rect, 1.0);
             if over.beside(resp.clicked()) {
                 outcome = StoryModalOutcome::Close;
             }

@@ -44,6 +44,7 @@ use tg_app_core::stand_in::types::{
     AuthUser, CodeSentInfo, CodeVerifyOutcome, ConnectionStatus, DialogEntry, FilterId,
     FolderFilter, MessageItem, MsgId, PeerId, PeerKind, PeerSummary,
 };
+use tg_app_core::user_error::{LimitBoxKind, PinsLimit, PinsPlace};
 use tg_app_history::bots::backend::{
     BotChatMessage, BotChatSnapshot, BotMessageAttachment, BotPeerCandidate, BotsBackend,
     SubmittedPoll,
@@ -340,7 +341,17 @@ impl PeerRecord {
 
 /// Shared mutable state locked behind `Arc<VersionedState<...>>` so every screen and backend handle sees
 /// identical live state.
+/// Chats before some of them were deleted or cleared.
+struct ChatsBefore {
+    peers: Vec<PeerRecord>,
+    histories: HashMap<PeerId, Vec<HistoryMessage>>,
+    pinned_messages: HashMap<PeerId, Vec<MsgId>>,
+    pinned_dialog_orders: HashMap<DialogListQuery, Vec<PeerId>>,
+}
+
 struct MockSessionState {
+    /// What "Undo" brings back.
+    before_removal: Option<ChatsBefore>,
     /// Stars under posts.
     stars: DemoStars,
     signed_in: bool,
@@ -373,6 +384,7 @@ struct MockSessionState {
     folders: Vec<SettingsChatFolder>,
     pinned_dialog_orders: HashMap<DialogListQuery, Vec<PeerId>>,
     archive_collapsed: bool,
+    archive_in_main_menu: bool,
     top_peers: Vec<PeerId>,
     recent_search_peers: Vec<PeerId>,
     recent_hashtags: Vec<String>,
@@ -910,6 +922,7 @@ impl MockSessionState {
         };
 
         Self {
+            before_removal: None,
             stars: DemoStars::default(),
             signed_in: start_signed_in,
             user,
@@ -935,6 +948,7 @@ impl MockSessionState {
             folders,
             pinned_dialog_orders,
             archive_collapsed: false,
+            archive_in_main_menu: false,
             top_peers,
             recent_search_peers,
             recent_hashtags,
@@ -1227,6 +1241,7 @@ impl MockSessionState {
                     }
                     Some(HistoryMedia::Document(_)) => counts.files += 1,
                     Some(HistoryMedia::Voice(_)) => counts.voice += 1,
+                    Some(HistoryMedia::Poll(_)) => counts.polls += 1,
                     _ => {}
                 }
                 if m.text
@@ -1296,6 +1311,18 @@ impl MockSessionState {
                     }
                     _ => {}
                 },
+                SharedMediaTab::Polls => {
+                    if let Some(HistoryMedia::Poll(poll)) = &m.media {
+                        let votes = i64::from(poll.total_voters);
+                        out.push(InfoMediaItem::Poll {
+                            id: m.id.0,
+                            date_group: "November 2026".to_owned(),
+                            question: poll.question.clone(),
+                            about: tg_lang::tr::lng_polls_votes_count(votes),
+                            date_label: tg_app_core::dates::day_of_month(m.date_unix),
+                        });
+                    }
+                }
                 SharedMediaTab::Files => {
                     if let Some(HistoryMedia::Document(d)) = &m.media {
                         let ext = d
@@ -2692,12 +2719,18 @@ impl DialogsBackend for SharedSessionHandle {
             .iter()
             .filter(|p| p.unread_count > 0 || p.unread_mark)
             .all(|p| p.muted);
-        let preview_titles = archived.iter().take(3).map(|p| p.title.clone()).collect();
+        let preview_titles = archived.iter().take(8).map(|p| p.title.clone()).collect();
+        let preview_unread = archived
+            .iter()
+            .take(8)
+            .map(|p| p.unread_count > 0 || p.unread_mark)
+            .collect();
         Some(ArchiveSummary {
             chat_count: archived.len(),
             unread_count,
             all_muted,
             preview_titles,
+            preview_unread,
             collapsed: st.archive_collapsed,
         })
     }
@@ -2709,6 +2742,16 @@ impl DialogsBackend for SharedSessionHandle {
     fn set_archive_collapsed(&mut self, collapsed: bool) {
         if let Ok(mut st) = self.state.lock() {
             st.archive_collapsed = collapsed;
+        }
+    }
+
+    fn archive_in_main_menu(&self) -> bool {
+        self.state.lock().is_ok_and(|st| st.archive_in_main_menu)
+    }
+
+    fn set_archive_in_main_menu(&mut self, in_menu: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.archive_in_main_menu = in_menu;
         }
     }
 
@@ -2921,6 +2964,36 @@ impl DialogsBackend for SharedSessionHandle {
             DialogsBackend::delete_dialog(self, peer_id);
         }
         Ok(())
+    }
+
+    fn remove_chats_with_undo(
+        &mut self,
+        removal: &tg_app_core::dialogs::removal::ChatsRemoval,
+        _hold: std::time::Duration,
+    ) -> Result<(), String> {
+        if let Ok(mut st) = self.state.lock() {
+            st.before_removal = Some(ChatsBefore {
+                peers: st.peers.clone(),
+                histories: st.histories.clone(),
+                pinned_messages: st.pinned_messages.clone(),
+                pinned_dialog_orders: st.pinned_dialog_orders.clone(),
+            });
+        }
+        removal.now(self)
+    }
+
+    fn finish_removal(&mut self, undo: bool) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if let Some(before) = st.before_removal.take()
+            && undo
+        {
+            st.peers = before.peers;
+            st.histories = before.histories;
+            st.pinned_messages = before.pinned_messages;
+            st.pinned_dialog_orders = before.pinned_dialog_orders;
+        }
     }
 
     fn delete_chat(&mut self, peer_id: PeerId, _revoke: bool) -> Result<(), String> {
@@ -3309,6 +3382,19 @@ impl DialogsBackend for MockSession {
     fn dialog_by_peer(&self, peer_id: PeerId) -> Option<DialogItem> {
         self.handle.dialog_by_peer(peer_id)
     }
+    fn pin_refusal(&self, chats: &[PeerId], list: DialogListQuery) -> Option<LimitBoxKind> {
+        let state = self.handle.state.lock().ok()?;
+        let place = match list {
+            DialogListQuery::Archive => PinsPlace::Archive,
+            DialogListQuery::Filter(FilterId::ALL) => PinsPlace::Main,
+            DialogListQuery::Filter(_) => PinsPlace::ChatFolder,
+        };
+        let order = state.pinned_dialog_orders.get(&list);
+        let is_new = |peer: &&PeerId| order.is_none_or(|order| !order.contains(peer));
+        let more = chats.iter().filter(is_new).count();
+        PinsLimit::new(place, order.map_or(0, Vec::len), |_, default| default)
+            .refusal(more, self.chat_helpers.is_premium())
+    }
     fn is_peer_blocked(&self, peer_id: PeerId) -> bool {
         self.handle.is_peer_blocked(peer_id)
     }
@@ -3338,6 +3424,12 @@ impl DialogsBackend for MockSession {
     }
     fn set_archive_collapsed(&mut self, collapsed: bool) {
         self.handle.set_archive_collapsed(collapsed);
+    }
+    fn archive_in_main_menu(&self) -> bool {
+        self.handle.archive_in_main_menu()
+    }
+    fn set_archive_in_main_menu(&mut self, in_menu: bool) {
+        self.handle.set_archive_in_main_menu(in_menu);
     }
     fn toggle_archive(&mut self, peer_id: PeerId) -> bool {
         self.handle.toggle_archive(peer_id)
@@ -3401,6 +3493,16 @@ impl DialogsBackend for MockSession {
     ) -> Result<(), String> {
         self.handle
             .report_spam_and_block(peer_id, report_spam, delete_chat)
+    }
+    fn remove_chats_with_undo(
+        &mut self,
+        removal: &tg_app_core::dialogs::removal::ChatsRemoval,
+        hold: std::time::Duration,
+    ) -> Result<(), String> {
+        self.handle.remove_chats_with_undo(removal, hold)
+    }
+    fn finish_removal(&mut self, undo: bool) {
+        self.handle.finish_removal(undo);
     }
     fn delete_chat(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
         self.handle.delete_chat(peer_id, revoke)
@@ -4395,6 +4497,10 @@ impl HistoryBackend for SharedSessionHandle {
             is_sending: false,
             is_pinned: false,
             extra: MessageExtra {
+                edited_date: None,
+                service_links: Vec::new(),
+                menu_edit_date: None,
+                forward_date: None,
                 reply_link: None,
                 service_name: None,
                 caption_above: false,
@@ -5617,6 +5723,13 @@ impl HistoryBackend for MockSession {
     }
     fn load_draft(&self, peer_id: PeerId) -> Option<DraftMessage> {
         self.handle.load_draft(peer_id)
+    }
+    fn move_channel(
+        &mut self,
+        peer_id: PeerId,
+        to: tg_app_core::history::peer_menu::ChannelMove,
+    ) -> Result<(), String> {
+        self.handle.move_channel(peer_id, to)
     }
     fn dismiss_contact_status(&mut self, peer_id: PeerId) {
         self.handle.dismiss_contact_status(peer_id);
@@ -7292,6 +7405,7 @@ impl BotsBackend for SharedSessionHandle {
             total_voters: 0,
             explanation: None,
             sending: Vec::new(),
+            ..Default::default()
         };
         let sent = HistoryBackend::send_message_extended(
             self,
@@ -9681,6 +9795,103 @@ impl InfoBackend for SharedSessionHandle {
         st.peer_mgmt.import_no_paid_messages_token(peer_id, token)
     }
 
+    fn contact_to_edit(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::info::backend::ContactToEdit> {
+        let peer = self.peer_profile(peer_id)?;
+        let note = self.contact_note(peer_id);
+        (peer.kind == InfoPeerKind::User)
+            .then(|| tg_app_core::info::backend::ContactToEdit::of_profile(&peer, note))
+    }
+
+    fn save_contact(
+        &mut self,
+        peer_id: PeerId,
+        edit: &tg_app_core::info::backend::ContactEdit,
+    ) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        let peer = st
+            .peer_mut(peer_id)
+            .ok_or_else(|| "Peer not found.".to_owned())?;
+        peer.title = edit.full_name();
+        peer.is_contact = true;
+        peer.contact_status = None;
+        if let Some(note) = edit.note.clone() {
+            st.peer_mgmt.update_contact_note(peer_id, note);
+        }
+        Ok(())
+    }
+
+    fn share_contact(
+        &mut self,
+        person: PeerId,
+        targets: &[PeerId],
+        comment: &str,
+    ) -> Result<(), String> {
+        let contact = self
+            .contact_to_edit(person)
+            .ok_or_else(|| "Peer not found.".to_owned())?;
+        for &target in targets {
+            let request = SendMessageExtended {
+                text: TextWithEntities::simple(comment.trim()),
+                media: Some(HistoryMedia::Contact(
+                    tg_app_core::history::sections_model::ContactAttachment {
+                        user_id: Some(person),
+                        first_name: contact.first_name.clone(),
+                        last_name: contact.last_name.clone(),
+                        phone_number: contact.phone.clone(),
+                    },
+                )),
+                ..SendMessageExtended::default()
+            };
+            HistoryBackend::send_message_extended(self, target, request)?;
+        }
+        Ok(())
+    }
+
+    fn share_inside(&self, peer: PeerId) -> Option<tg_app_core::info::share_inside::ShareInside> {
+        use tg_app_core::info::share_inside::{ShareInside, share_topics};
+        if InfoBackend::is_community(self, peer) {
+            let community = self.community_details(peer)?;
+            let joined = community
+                .linked_peers
+                .iter()
+                .filter(|p| p.joined && !p.is_bot);
+            let joined = joined.map(|linked| linked.peer_id).collect();
+            return Some(ShareInside::Community(
+                joined,
+                tg_app_core::history::backend::ListState::Ready,
+            ));
+        }
+        let is_forum = self.peer_profile(peer).is_some_and(|peer| peer.is_forum);
+        is_forum.then(|| share_topics(self, peer))
+    }
+
+    fn is_community(&self, peer: PeerId) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| st.communities.community_details(peer).is_some())
+    }
+
+    fn share_into_topic(
+        &mut self,
+        peer: PeerId,
+        topic: MsgId,
+        content: &tg_app_core::info::share_inside::ShareContent,
+    ) -> Result<usize, String> {
+        tg_app_core::info::share_inside::share_into_topic(self, peer, topic, content)
+    }
+
+    fn can_share_into(&self, peer_id: PeerId) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| st.peers.iter().any(|p| p.id == peer_id && p.can_send))
+    }
+
     fn contact_note(&self, peer_id: PeerId) -> Option<TextWithEntities> {
         self.state.lock().ok()?.peer_mgmt.contact_note(peer_id)
     }
@@ -10562,6 +10773,47 @@ impl InfoBackend for MockSession {
         String,
     > {
         self.handle.import_no_paid_messages_token(peer_id, token)
+    }
+    fn contact_to_edit(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::info::backend::ContactToEdit> {
+        self.handle.contact_to_edit(peer_id)
+    }
+    fn save_contact(
+        &mut self,
+        peer_id: PeerId,
+        edit: &tg_app_core::info::backend::ContactEdit,
+    ) -> Result<(), String> {
+        self.handle.save_contact(peer_id, edit)
+    }
+    fn share_contact(
+        &mut self,
+        person: PeerId,
+        targets: &[PeerId],
+        comment: &str,
+    ) -> Result<(), String> {
+        self.handle.share_contact(person, targets, comment)
+    }
+    fn share_inside(&self, peer: PeerId) -> Option<tg_app_core::info::share_inside::ShareInside> {
+        self.handle.share_inside(peer)
+    }
+
+    fn is_community(&self, peer: PeerId) -> bool {
+        InfoBackend::is_community(&self.handle, peer)
+    }
+
+    fn share_into_topic(
+        &mut self,
+        peer: PeerId,
+        topic: MsgId,
+        content: &tg_app_core::info::share_inside::ShareContent,
+    ) -> Result<usize, String> {
+        self.handle.share_into_topic(peer, topic, content)
+    }
+
+    fn can_share_into(&self, peer_id: PeerId) -> bool {
+        self.handle.can_share_into(peer_id)
     }
     fn contact_note(&self, peer_id: PeerId) -> Option<TextWithEntities> {
         self.handle.contact_note(peer_id)
@@ -14221,6 +14473,7 @@ fn build_initial_histories() -> (
                     ],
                     total_voters: 27,
                     sending: Vec::new(),
+                    ..Default::default()
                 })),
                 service: None,
                 reply: None,
@@ -14358,6 +14611,7 @@ fn build_initial_histories() -> (
                     ],
                     total_voters: 9,
                     sending: Vec::new(),
+                    ..Default::default()
                 })),
                 service: None,
                 reply: None,

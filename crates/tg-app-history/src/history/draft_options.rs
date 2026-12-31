@@ -568,8 +568,7 @@ impl DraftOptionsBox {
             .fixed_pos(screen.min)
             .show(&ctx, |ui| {
                 let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
-                let dim = egui::Color32::from_black_alpha(110);
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, dim);
+                tg_ui::dim::dim(ui.painter(), rect, 1.0);
                 if over.beside(response.clicked()) {
                     action = Some(DraftOptionsAction::Cancelled);
                 }

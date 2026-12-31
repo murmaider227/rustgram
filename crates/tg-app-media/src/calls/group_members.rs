@@ -418,7 +418,7 @@ impl GroupMembersPanelState {
         }
 
         let scaled_r = base_r * indicator.userpic_scale();
-        paint_peer_avatar(painter, avatar_center, scaled_r, &member.peer, 13.0);
+        paint_peer_avatar(painter, avatar_center, scaled_r, &member.peer);
 
         // Name + self badge + media badges.
         let text_left = rect.left() + 56.0;

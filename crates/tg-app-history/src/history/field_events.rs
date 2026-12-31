@@ -4,6 +4,7 @@
 
 use egui::Ui;
 use tg_app_core::history::backend::SendPlace;
+use tg_app_core::history::peer_menu::ChannelMove;
 use tg_app_core::history::pending_sends::SendAction;
 use tg_app_core::history::sections_model::{CreatePollRequest, PollMessageExtras};
 use tg_app_core::info::backend::SavedMusicTrack;
@@ -928,6 +929,21 @@ impl HistoryWidget {
                 }
                 ComposeEvent::ToggleMute => {
                     let _ = backend.toggle_mute(peer_id);
+                }
+                ComposeEvent::GiftToChannel => {
+                    action = Some(HistoryAction::PeerMenu {
+                        peer_id,
+                        command: peer_menu::PeerMenuCommand::SendGift,
+                    });
+                }
+                ComposeEvent::ToggleArchive => {
+                    action = Some(HistoryAction::ToggleArchive(peer_id));
+                }
+                ComposeEvent::MoveChannel(ChannelMove::OutOfNews) => {
+                    action = Some(HistoryAction::LeaveNews(peer_id));
+                }
+                ComposeEvent::MoveChannel(to) => {
+                    self.move_channel(backend, peer_id, to, now_secs);
                 }
                 ComposeEvent::JoinChat => match backend.join_chat(peer_id) {
                     // On its way (`ApiWrap::joinChannel`): the reader stays where they are.

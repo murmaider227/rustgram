@@ -14,9 +14,11 @@ use tg_core::CoreSettings;
 use tg_core::settings::ChatsFiltersTabsMode;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
+use tg_ui::stand_in::{Colors, IconButtonStyle, InputFieldStyle, RoundButtonStyle};
+use tg_ui::text::RichText;
 use tg_ui::tg_style::{Icon, st};
-use tg_ui::widgets::buttons::RoundButton;
+use tg_ui::theme::resolve_color_ref;
+use tg_ui::widgets::buttons::{IconButton, RoundButton, compute_round_button_width};
 use tg_ui::widgets::input_field::InputField;
 
 use super::folder_links::{
@@ -33,8 +35,9 @@ use super::people::{PeoplePicker, Picked, PickerLook, RowMark, person_row, visib
 use super::privacy_box::link_row;
 use super::strings;
 use super::widgets::{
-    paint_tinted_icon, settings_checkbox_row, settings_divider, settings_divider_text,
-    settings_radio_row, settings_row, settings_row_pad_x, settings_toggle_row, subsection_title,
+    SETTINGS_LIST_SKIP, paint_tinted_icon, settings_checkbox_row, settings_divider_text,
+    settings_locked_toggle_row, settings_radio_row, settings_row, settings_row_pad_x,
+    settings_section_divider, settings_toggle_row, subsection_title,
 };
 use super::work::{self, CARD, Page, PageWork, Task};
 
@@ -479,6 +482,8 @@ impl FoldersState {
 pub struct FoldersOutput {
     /// Vertical sidebar vs horizontal tabs layout toggled.
     pub toggled_folders_sidebar: bool,
+    /// A switch of Telegram Premium was clicked without it.
+    pub open_premium: bool,
     /// Optional toast message.
     pub toast: Option<String>,
 }
@@ -537,9 +542,29 @@ pub fn render_folders_section(
         ui.ctx().copy_text(link);
     }
 
-    // Intro banner + Create Folder button.
-    ui.add_space(10.0);
-    if link_row(ui, &tr::lng_filters_create(), colors) {
+    show_edit_box(ui.ctx(), state, backend, colors);
+    show_delete_question(ui.ctx(), state, backend, colors);
+    show_leaving(ui.ctx(), state, backend, colors);
+
+    show_top_picture(ui, colors);
+
+    // 1. My folders (`BuildFoldersListSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
+    subsection_title(ui, &tr::lng_filters_subtitle(), colors);
+    if let Some(missing) = &missing
+        && folders.is_empty()
+    {
+        ui.horizontal(|ui| {
+            ui.add_space(pad_x);
+            ui.label(
+                egui::RichText::new(missing)
+                    .font(font_id_from_style(st::normal_font))
+                    .color(colors.color("windowSubTextFg")),
+            );
+        });
+    }
+    show_folder_rows(ui, state, &folders, backend, colors);
+    if create_folder_row(ui, &tr::lng_filters_create(), colors) {
         state.edit(ChatFolder::default());
     }
     if let Some(deleted) = state.last_deleted.clone() {
@@ -552,401 +577,93 @@ pub fn render_folders_section(
             }
         });
     }
-    ui.add_space(6.0);
-    settings_divider_text(ui, &tr::lng_filters_about(), colors);
-
-    show_edit_box(ui.ctx(), state, backend, colors);
-    show_delete_question(ui.ctx(), state, backend, colors);
-    show_leaving(ui.ctx(), state, backend, colors);
-
-    // My Folders list with reorder & delete controls.
-    subsection_title(ui, &tr::lng_filters_subtitle(), colors);
-    if folders.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add_space(pad_x);
-            ui.label(
-                egui::RichText::new(missing.as_deref().unwrap_or(strings::FOLDERS_EMPTY))
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowSubTextFg")),
-            );
-        });
-    } else {
-        let mut reorder_swap: Option<(usize, usize)> = None;
-        let mut delete_target: Option<ChatFolder> = None;
-        let mut export_target: Option<ChatFolder> = None;
-        let mut links_target: Option<ChatFolder> = None;
-        let len = folders.len();
-
-        for (idx, folder) in folders.iter().enumerate() {
-            let w = ui.available_width().max(240.0);
-            let h = 56.0;
-            let (rect, row_hover) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-            if row_hover.hovered() {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBgOver"));
-            }
-
-            // Real tdesktop folder icon inside rounded colored tile (reflecting tag color if set).
-            let icon_rect = Rect::from_min_size(
-                Pos2::new(rect.left() + 18.0, rect.center().y - 16.0),
-                Vec2::splat(32.0),
-            );
-            let tile_bg = folder
-                .color_index
-                .map(folder_tag_color32)
-                .unwrap_or_else(|| colors.color("windowBgActive"));
-            ui.painter().rect_filled(
-                icon_rect,
-                CornerRadius::same(st::settings_icon_radius.scaled().clamp(4, 16) as u8),
-                tile_bg,
-            );
-            paint_tinted_icon(
-                ui.painter(),
-                icon_rect.shrink(4.0),
-                folder_style_icon(folder.icon),
-                colors,
-                Some(Color32::WHITE),
-            );
-
-            // Title & summary.
-            let text_x = icon_rect.right() + 12.0;
-            ui.painter().text(
-                Pos2::new(text_x, rect.top() + 10.0),
-                Align2::LEFT_TOP,
-                &folder.title,
-                font_id_from_style(st::semibold_font),
-                colors.color("windowBoldFg"),
-            );
-            ui.painter().text(
-                Pos2::new(text_x, rect.top() + 30.0),
-                Align2::LEFT_TOP,
-                folder.summary(),
-                egui::FontId::new(12.0, tg_ui::fonts::family_regular()),
-                colors.color("windowSubTextFg"),
-            );
-
-            // Inline icon action buttons on the right (Links / Export Invite Link / Up / Down / Delete).
-            let mut btn_x = rect.right() - pad_x;
-            let del_rect = Rect::from_min_size(
-                Pos2::new(btn_x - 28.0, rect.center().y - 14.0),
-                Vec2::splat(28.0),
-            );
-            let del_resp = ui.interact(
-                del_rect,
-                ui.scope_id().with(("folder_del", folder.id)),
-                Sense::click(),
-            );
-            if del_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    del_rect.center(),
-                    14.0,
-                    colors.color("attentionButtonBgOver"),
-                );
-            }
-            paint_tinted_icon(
-                ui.painter(),
-                del_rect.shrink(4.0),
-                st::menu_icon_delete_attention,
-                colors,
-                Some(colors.color("attentionButtonFg")),
-            );
-            if del_resp
-                .on_hover_text(tr::lng_filters_remove_yes())
-                .clicked()
-            {
-                delete_target = Some(folder.clone());
-            }
-            btn_x -= 34.0;
-
-            let links_rect = Rect::from_min_size(
-                Pos2::new(btn_x - 26.0, rect.center().y - 13.0),
-                Vec2::splat(26.0),
-            );
-            let links_resp = ui.interact(
-                links_rect,
-                ui.scope_id().with(("folder_links", folder.id)),
-                Sense::click(),
-            );
-            let links_a11y = format!("Manage Invite Links: {}", folder.title);
-            links_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, links_a11y.clone())
-            });
-            if links_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    links_rect.center(),
-                    13.0,
-                    colors.color("lightButtonBgOver"),
-                );
-            }
-            paint_tinted_icon(
-                ui.painter(),
-                links_rect.shrink(4.0),
-                st::menu_icon_manage,
-                colors,
-                Some(colors.color("windowActiveTextFg")),
-            );
-            if links_resp.on_hover_text("Manage Invite Links").clicked() {
-                links_target = Some(folder.clone());
-            }
-            btn_x -= 30.0;
-
-            let exp_rect = Rect::from_min_size(
-                Pos2::new(btn_x - 26.0, rect.center().y - 13.0),
-                Vec2::splat(26.0),
-            );
-            let exp_resp = ui.interact(
-                exp_rect,
-                ui.scope_id().with(("folder_export_link", folder.id)),
-                Sense::click(),
-            );
-            let exp_a11y = format!("Export Invite Link: {}", folder.title);
-            exp_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, exp_a11y.clone())
-            });
-            if exp_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter()
-                    .circle_filled(exp_rect.center(), 13.0, colors.color("windowBgOver"));
-            }
-            paint_tinted_icon(
-                ui.painter(),
-                exp_rect.shrink(3.0),
-                st::menu_icon_link,
-                colors,
-                Some(colors.color("windowActiveTextFg")),
-            );
-            if exp_resp.on_hover_text("Export Invite Link").clicked() {
-                export_target = Some(folder.clone());
-            }
-            btn_x -= 30.0;
-
-            if idx + 1 < len {
-                let dn_rect = Rect::from_min_size(
-                    Pos2::new(btn_x - 24.0, rect.center().y - 12.0),
-                    Vec2::splat(24.0),
-                );
-                let dn_resp = ui.interact(
-                    dn_rect,
-                    ui.scope_id().with(("folder_dn", folder.id)),
-                    Sense::click(),
-                );
-                if dn_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                paint_tinted_icon(
-                    ui.painter(),
-                    dn_rect.shrink(3.0),
-                    st::menu_icon_expand,
-                    colors,
-                    Some(colors.color("windowSubTextFg")),
-                );
-                if dn_resp.clicked() {
-                    reorder_swap = Some((idx, idx + 1));
-                }
-                btn_x -= 28.0;
-            }
-            if idx > 0 {
-                let up_rect = Rect::from_min_size(
-                    Pos2::new(btn_x - 24.0, rect.center().y - 12.0),
-                    Vec2::splat(24.0),
-                );
-                let up_resp = ui.interact(
-                    up_rect,
-                    ui.scope_id().with(("folder_up", folder.id)),
-                    Sense::click(),
-                );
-                if up_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                paint_tinted_icon(
-                    ui.painter(),
-                    up_rect.shrink(3.0),
-                    st::menu_icon_collapse,
-                    colors,
-                    Some(colors.color("windowSubTextFg")),
-                );
-                if up_resp.clicked() {
-                    reorder_swap = Some((idx, idx - 1));
-                }
-                btn_x -= 28.0;
-            }
-
-            // Clicking the non-button row body opens EditFilterBox without stealing clicks from inline action buttons.
-            let body_rect = Rect::from_min_max(
-                rect.min,
-                Pos2::new(btn_x.max(rect.left() + 64.0), rect.bottom()),
-            );
-            let body_resp = ui.interact(
-                body_rect,
-                ui.scope_id().with(("folder_body", folder.id)),
-                Sense::click(),
-            );
-            let body_a11y = format!("Edit Folder: {}", folder.title);
-            body_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, body_a11y.clone())
-            });
-            if body_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if body_resp.clicked()
-                && delete_target.is_none()
-                && reorder_swap.is_none()
-                && export_target.is_none()
-                && links_target.is_none()
-            {
-                state.edit(folder.clone());
-            }
-        }
-
-        if let Some(target) = export_target {
-            state.export_link(backend, target);
-        }
-
-        if let Some((_, ref url)) = state.last_exported_link {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(pad_x);
-                ui.label(
-                    egui::RichText::new(format!("Invite link: {url}"))
-                        .font(egui::FontId::new(12.0, tg_ui::fonts::family_regular()))
-                        .color(colors.color("windowActiveTextFg")),
-                );
-            });
-        }
-
-        if let Some(target) = links_target {
-            state.open_links(target);
-        }
-
-        if let Some((a, b)) = reorder_swap {
-            let mut ids: Vec<i32> = folders.iter().map(|f| f.id).collect();
-            ids.swap(a, b);
-            backend.reorder_folders(&ids);
-        }
-        if let Some(target) = delete_target {
-            // `lng_filters_delete_sure`: "Restore" brings the folder back, but not its links.
-            if target.has_own_links {
-                state.asks_delete = Some(target);
-            } else if target.shareable {
-                state.delete_shared(backend, target);
-            } else {
-                state.delete(backend, target);
-            }
-        }
+    if let Some((_, url)) = &state.last_exported_link {
+        settings_divider_text(ui, &format!("Invite link: {url}"), colors);
     }
 
-    // Recommended / Suggested Folders.
+    // 2. Recommended folders (`SetupRecommendedSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
     let suggested = backend.suggested_folders();
     if !suggested.is_empty() {
-        settings_divider(ui, None, colors);
+        settings_section_divider(ui, colors);
+        ui.add_space(SETTINGS_LIST_SKIP);
         subsection_title(ui, &tr::lng_filters_recommended(), colors);
-        let mut accept_idx = None;
-        let add_lbl = tr::lng_filters_recommended_add();
-        for (idx, item) in suggested.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.add_space(pad_x);
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(&item.folder.title)
-                            .font(font_id_from_style(st::semibold_font))
-                            .color(colors.color("windowBoldFg")),
-                    );
-                    ui.label(
-                        egui::RichText::new(&item.description)
-                            .font(egui::FontId::new(12.0, tg_ui::fonts::family_regular()))
-                            .color(colors.color("windowSubTextFg")),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(pad_x);
-                    if RoundButton::new(&add_lbl, RoundButtonStyle::default_active(colors))
-                        .full_radius(true)
-                        .show(ui)
-                        .clicked()
-                    {
-                        accept_idx = Some(idx);
-                    }
-                });
-            });
-            ui.add_space(6.0);
+        let mut accepted = None;
+        for (index, item) in suggested.iter().enumerate() {
+            if suggested_row(ui, &item.folder.title, &item.description, colors) {
+                accepted = Some(index);
+            }
         }
-        if let Some(idx) = accept_idx {
-            state.accept(backend, idx, suggested[idx].folder.title.clone());
+        if let Some(index) = accepted {
+            state.accept(backend, index, suggested[index].folder.title.clone());
         }
+        ui.add_space(SETTINGS_LIST_SKIP);
     }
 
-    settings_divider(ui, None, colors);
-
-    // Folder color tags toggle (`messages.toggleDialogFilterTags`).
-    let mut tags_enabled = backend.folder_tags_enabled();
-    if settings_toggle_row(
-        ui,
-        &tr::lng_filters_enable_tags(),
-        Some(&tr::lng_filters_enable_tags_about()),
-        None,
-        &mut tags_enabled,
-        missing.is_none() && !state.work.is_busy(TAGS),
-        colors,
-    ) {
-        state.show_tags(backend, tags_enabled);
+    // 3. The tags (`BuildTagsSection`).
+    let has_premium = backend.am_premium();
+    if has_premium || tg_ui::premium_sold::premium_sold(ui.ctx()).possible {
+        settings_section_divider(ui, colors);
+        ui.add_space(SETTINGS_LIST_SKIP);
+        let tags = tr::lng_filters_enable_tags();
+        if has_premium {
+            let mut is_on = backend.folder_tags_enabled();
+            let is_known = missing.is_none() && !state.work.is_busy(TAGS);
+            if settings_toggle_row(ui, &tags, None, None, &mut is_on, is_known, colors) {
+                state.show_tags(backend, is_on);
+            }
+        } else if settings_locked_toggle_row(ui, &tags, colors) {
+            out.open_premium = true;
+        }
+        ui.add_space(SETTINGS_LIST_SKIP);
+        if has_premium {
+            settings_divider_text(ui, &tr::lng_filters_enable_tags_about(), colors);
+        } else if premium_about(ui, colors) {
+            out.open_premium = true;
+        }
+    } else {
+        settings_section_divider(ui, colors);
     }
 
-    settings_divider(ui, None, colors);
-
-    // Folder Tabs layout preferences (`CoreSettings::chat_filters_horizontal` & `chat_filters_tabs_mode`).
+    // 4. Where the tabs are (`BuildViewSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
     subsection_title(ui, &tr::lng_filters_view_subtitle(), colors);
-    let mut top_bar = core.chat_filters_horizontal;
-    if settings_toggle_row(
-        ui,
-        &tr::lng_filters_horizontal(),
-        Some(strings::FOLDERS_TABS_ON_TOP_SUBTITLE),
-        None,
-        &mut top_bar,
-        true,
-        colors,
-    ) {
-        core.chat_filters_horizontal = top_bar;
-        out.toggled_folders_sidebar = true;
+    let before = core.chat_filters_horizontal;
+    let places = [
+        (false, tr::lng_filters_vertical()),
+        (true, tr::lng_filters_horizontal()),
+    ];
+    for (is_top, label) in places {
+        let place = &mut core.chat_filters_horizontal;
+        settings_radio_row(ui, place, is_top, &label, true, colors);
     }
+    out.toggled_folders_sidebar = core.chat_filters_horizontal != before;
 
-    ui.add_space(4.0);
     // The tabs always show the name: the styles are not for a signed-in account yet.
     if !backend.is_signed_in_account() {
-        settings_radio_row(
-            ui,
-            &mut core.chat_filters_tabs_mode,
-            ChatsFiltersTabsMode::Default,
-            &tr::lng_filters_tabs_default(),
-            true,
-            colors,
-        );
-        settings_radio_row(
-            ui,
-            &mut core.chat_filters_tabs_mode,
-            ChatsFiltersTabsMode::TextAndIcons,
-            &tr::lng_filters_tabs_text_icons(),
-            true,
-            colors,
-        );
-        settings_radio_row(
-            ui,
-            &mut core.chat_filters_tabs_mode,
-            ChatsFiltersTabsMode::IconsOnly,
-            &tr::lng_filters_tabs_icons(),
-            true,
-            colors,
-        );
-        settings_radio_row(
-            ui,
-            &mut core.chat_filters_tabs_mode,
-            ChatsFiltersTabsMode::TextOnly,
-            &tr::lng_filters_tabs_text(),
-            true,
-            colors,
-        );
+        ui.add_space(SETTINGS_LIST_SKIP);
+        subsection_title(ui, &tr::lng_filters_tabs_subtitle(), colors);
+        let modes = [
+            (
+                ChatsFiltersTabsMode::Default,
+                tr::lng_filters_tabs_default(),
+            ),
+            (ChatsFiltersTabsMode::TextOnly, tr::lng_filters_tabs_text()),
+            (
+                ChatsFiltersTabsMode::TextAndIcons,
+                tr::lng_filters_tabs_text_icons(),
+            ),
+            (
+                ChatsFiltersTabsMode::IconsOnly,
+                tr::lng_filters_tabs_icons(),
+            ),
+        ];
+        for (mode, label) in modes {
+            let current = &mut core.chat_filters_tabs_mode;
+            settings_radio_row(ui, current, mode, &label, true, colors);
+        }
     }
+    ui.add_space(SETTINGS_LIST_SKIP * 2.0);
 
     // Multi-link invite manager modal overlay (`boxes/folder_links.rs`).
     if let Some(links_box) = state.links_box.as_mut() {
@@ -967,8 +684,297 @@ pub fn render_folders_section(
         }
     }
 
-    ui.add_space(16.0);
     out
+}
+
+/// `BuildTopContent`: the picture of folders and what they are for, on gray.
+fn show_top_picture(ui: &mut Ui, colors: &dyn Colors) {
+    let picture = st::settings_filter_icon_padding;
+    let text = st::settings_filter_divider_label_padding;
+    let side = st::settings_filter_icon_size.scaled() as f32;
+    let font = font_id_from_style(st::settings_filter_divider_label.style.font);
+    let color = resolve_color_ref(st::settings_filter_divider_label.text_fg, colors);
+    let width = ui.available_width();
+    let about = tr::lng_filters_about();
+    let lay = |max: f32| {
+        let mut job =
+            egui::text::LayoutJob::simple(about.clone(), font.clone(), color, max.max(1.0));
+        job.halign = egui::Align::Center;
+        ui.painter().layout_job(job)
+    };
+    // `setTryMakeSimilarLines`: the narrowest text with as many lines as the widest one.
+    let widest = lay(width - 2.0 * settings_row_pad_x());
+    let lines = widest.rows.len();
+    let (mut low, mut high) = (0.0, widest.size().x.ceil());
+    while high - low > 1.0 {
+        let middle = (low + high) / 2.0;
+        if lay(middle).rows.len() > lines {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let label = lay(high);
+    let picture_top = picture.top.scaled() as f32;
+    let label_top = picture_top + side + picture.bottom.scaled() as f32 + text.top.scaled() as f32;
+    let height = label_top + label.size().y + text.bottom.scaled() as f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    tg_ui::widgets::labels::paint_box_divider(ui.painter(), rect, colors);
+    let center = rect.center().x.round();
+    let place = Rect::from_min_size(
+        Pos2::new(center - side / 2.0, rect.top() + picture_top),
+        Vec2::splat(side),
+    );
+    super::animation::show(ui, place, "settings_folders", super::animation::FOLDERS);
+    let at = Pos2::new(center, rect.top() + label_top);
+    ui.painter().galley(at, label, color);
+}
+
+/// "Create new folder" (`st::settingsButtonActive` with `st::settingsIconAdd` on a disk).
+fn create_folder_row(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
+    let style = &st::settings_button_active;
+    let padding = style.padding;
+    let height = (padding.top.scaled() + style.height.scaled() + padding.bottom.scaled()) as f32;
+    let size = Vec2::new(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let over = resolve_color_ref(style.text_bg_over, colors);
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, over);
+    }
+    let icon = folder_icon_rect(rect);
+    ui.painter().circle_filled(
+        icon.center(),
+        icon.width() / 2.0,
+        colors.color("windowBgActive"),
+    );
+    paint_tinted_icon(ui.painter(), icon, st::settings_icon_add, colors, None);
+    ui.painter().text(
+        Pos2::new(
+            rect.left() + padding.left.scaled() as f32,
+            rect.top() + padding.top.scaled() as f32,
+        ),
+        Align2::LEFT_TOP,
+        label,
+        font_id_from_style(style.style.font),
+        resolve_color_ref(style.text_fg, colors),
+    );
+    response.clicked()
+}
+
+/// Where the icon of a row of this page is: `st::settingsIconAdd` at the left of the row.
+fn folder_icon_rect(row: Rect) -> Rect {
+    let size = st::settings_icon_add
+        .scaled_size()
+        .map_or(Vec2::splat(24.0), |size| {
+            Vec2::new(size.width as f32, size.height as f32)
+        });
+    let left = row.left() + st::settings_button_active.icon_left.scaled() as f32;
+    let top = row.top() + ((row.height() - size.y) / 2.0).floor();
+    Rect::from_min_size(Pos2::new(left, top), size)
+}
+
+/// The two lines of a folder (`FilterRowButton::paintEvent`), up to `right`.
+fn paint_folder_lines(
+    ui: &Ui,
+    corner: Pos2,
+    right: f32,
+    title: &str,
+    status: &str,
+    colors: &dyn Colors,
+) {
+    let top = st::contacts_padding.top.scaled();
+    let lines = [
+        (
+            title,
+            st::contacts_name_style.font,
+            colors.color("contactsNameFg"),
+            top + st::contacts_name_top.scaled(),
+        ),
+        (
+            status,
+            st::contacts_status_font,
+            colors.color("contactsStatusFg"),
+            top + st::contacts_status_top.scaled(),
+        ),
+    ];
+    for (text, font, color, y) in lines {
+        let font = font_id_from_style(font);
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right - corner.x).max(1.0));
+        let galley = ui.painter().layout_job(job);
+        let place = corner + Vec2::new(0.0, y as f32);
+        ui.painter().galley(place, galley, color);
+    }
+}
+
+/// A recommended folder with its "Add" button; `true` when that was clicked.
+fn suggested_row(ui: &mut Ui, title: &str, about: &str, colors: &dyn Colors) -> bool {
+    let height = st::default_peer_list_item.height.scaled() as f32;
+    let size = Vec2::new(ui.available_width(), height);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let style = RoundButtonStyle::from_tg(&st::settings_filter_add_recommended, colors);
+    let label = tr::lng_filters_recommended_add();
+    let font = style.style.font.font_id();
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.clone(), font, style.text_fg);
+    let width = compute_round_button_width(text.size().x, &style, None);
+    let right = st::contacts_padding.right.scaled() + st::contacts_check_position.x.scaled();
+    let corner = Pos2::new(
+        (rect.right() - right as f32 - width).round(),
+        rect.top() + ((height - style.height) / 2.0).floor(),
+    );
+    let place = Rect::from_min_size(corner, Vec2::new(width, style.height));
+    let left = rect.left() + st::default_subsection_title_padding.left.scaled() as f32;
+    let lines = Pos2::new(left, rect.top());
+    paint_folder_lines(ui, lines, corner.x, title, about, colors);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(title));
+    RoundButton::new(&label, style)
+        .full_radius(true)
+        .show(&mut child)
+        .clicked()
+}
+
+/// The folders themselves: a click edits one, the bin deletes it, a drag moves it
+/// (`Ui::VerticalLayoutReorder`), the right button has its links.
+fn show_folder_rows(
+    ui: &mut Ui,
+    state: &mut FoldersState,
+    folders: &[ChatFolder],
+    backend: &mut dyn SettingsBackend,
+    colors: &dyn Colors,
+) {
+    let height = st::default_peer_list_item.height.scaled() as f32;
+    let has_tags = backend.folder_tags_enabled() && backend.am_premium();
+    let mut deleted = None;
+    let mut moved = None;
+    for (index, folder) in folders.iter().enumerate() {
+        let size = Vec2::new(ui.available_width(), height);
+        let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+        let id = ui.scope_id().with(("folder_body", folder.id));
+        let row = ui
+            .interact(place, id, Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let name = format!("Edit Folder: {}", folder.title);
+        row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+
+        // While it is dragged the row follows the pointer.
+        let is_dragged = row.dragged() && folders.len() > 1;
+        let origin = ui.input(|i| i.pointer.press_origin());
+        let shift = match (origin, row.interact_pointer_pos()) {
+            (Some(from), Some(now)) if is_dragged || row.drag_stopped() => now.y - from.y,
+            _ => 0.0,
+        };
+        if row.drag_stopped() && folders.len() > 1 {
+            let steps = (shift / height).round() as isize;
+            let last = folders.len() as isize - 1;
+            let to = (index as isize + steps).clamp(0, last) as usize;
+            if to != index {
+                moved = Some((index, to));
+            }
+        }
+        let rect = place.translate(Vec2::new(0.0, if is_dragged { shift } else { 0.0 }));
+        let mut builder = egui::UiBuilder::new().max_rect(rect);
+        if is_dragged {
+            builder = builder.layer_id(egui::LayerId::new(egui::Order::Tooltip, id));
+        }
+        let mut look = ui.new_child(builder);
+
+        let bin_style = IconButtonStyle::from_tg(&st::filters_remove, colors);
+        let skipped = st::contacts_padding.right.scaled() + st::contacts_check_position.x.scaled()
+            - st::stickers_remove_skip.scaled();
+        let bin = Rect::from_min_size(
+            Pos2::new(
+                rect.right() - skipped as f32 - bin_style.width,
+                rect.top() + ((height - bin_style.height) / 2.0).floor(),
+            ),
+            Vec2::new(bin_style.width, bin_style.height),
+        );
+        let is_over = row.hovered() || is_dragged || row.has_focus();
+        let fill = colors.color(if is_over { "windowBgOver" } else { "windowBg" });
+        look.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+
+        let icon = folder_style_icon(folder.icon);
+        let icon_rect = folder_icon_rect(rect);
+        if let Ok(natural) = icon.scaled_size() {
+            // The picture without the space for the counter of the side bar.
+            let natural = Vec2::new(natural.width as f32, natural.height as f32);
+            let scale = icon_rect.width() / (natural.x - 9.0).max(1.0);
+            let center = Pos2::new(icon_rect.center().x, rect.center().y);
+            let scaled = Rect::from_center_size(center, natural * scale);
+            let color = colors.color(if is_over {
+                "activeButtonBgOver"
+            } else {
+                "activeButtonBg"
+            });
+            paint_tinted_icon(look.painter(), scaled, icon, colors, Some(color));
+        }
+        let mut right = bin.left();
+        if let Some(color) = folder.color_index.filter(|_| has_tags) {
+            let side = (height / 3.0).floor();
+            let skip = st::contacts_check_position.x.scaled() as f32;
+            let center = Pos2::new(bin.left() - skip - side / 2.0, rect.center().y);
+            let color = folder_tag_color32(color);
+            look.painter().circle_filled(center, side / 2.0, color);
+            right = center.x - side / 2.0;
+        }
+        let left = rect.left() + st::settings_button_active.padding.left.scaled() as f32;
+        let status = folder.summary();
+        let lines = Pos2::new(left, rect.top());
+        paint_folder_lines(&look, lines, right, &folder.title, &status, colors);
+
+        let mut bin_ui = look.new_child(egui::UiBuilder::new().max_rect(bin).id_salt(folder.id));
+        let bin = IconButton::from_tg_style(&st::filters_remove, colors)
+            .accessible_name(format!("Delete Folder: {}", folder.title))
+            .show(&mut bin_ui);
+        if bin.clicked() {
+            deleted = Some(folder.clone());
+        } else if row.clicked() {
+            state.edit(folder.clone());
+        }
+        row.context_menu(|ui| {
+            if ui.button(tr::lng_group_invite_copy()).clicked() {
+                state.export_link(backend, folder.clone());
+                ui.close();
+            }
+            if ui.button("Manage Invite Links").clicked() {
+                state.open_links(folder.clone());
+                ui.close();
+            }
+        });
+    }
+    if let Some((from, to)) = moved {
+        let mut ids: Vec<i32> = folders.iter().map(|folder| folder.id).collect();
+        let id = ids.remove(from);
+        ids.insert(to, id);
+        backend.reorder_folders(&ids);
+    }
+    if let Some(folder) = deleted {
+        // `lng_filters_delete_sure`: "Restore" brings the folder back, but not its links.
+        if folder.has_own_links {
+            state.asks_delete = Some(folder);
+        } else if folder.shareable {
+            state.delete_shared(backend, folder);
+        } else {
+            state.delete(backend, folder);
+        }
+    }
+}
+
+/// `lng_filters_enable_tags_about_premium`; `true` when the link was clicked.
+fn premium_about(ui: &mut Ui, colors: &dyn Colors) -> bool {
+    let link = tr::lng_effect_premium_link();
+    let text = tr::lng_filters_enable_tags_about_premium(&link).replace("**", "");
+    let text = match text.split_once(&link) {
+        Some((before, after)) => RichText::new()
+            .push_plain(before)
+            .push_link(&link, "internal:premium")
+            .push_plain(after),
+        None => RichText::plain(text),
+    };
+    super::widgets::settings_divider_rich_text(ui, text, colors)
 }
 
 /// `FilterRowButton`, `markForRemoval`: a folder that is shared is deleted after a question.
@@ -1062,6 +1068,49 @@ fn show_leaving(
     } else if pressed.closes(1) {
         state.work.forget(LEAVE);
         state.leaving = None;
+    }
+}
+
+/// The box of a new folder outside of the settings (`AddCreateFilterAction`).
+#[derive(Debug, Default)]
+pub struct NewFolderBox {
+    state: FoldersState,
+}
+
+/// What [`NewFolderBox::show`] tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownFolderBox {
+    /// Whether the box stays.
+    pub is_open: bool,
+    /// A note to show.
+    pub note: Option<String>,
+}
+
+impl NewFolderBox {
+    /// A folder that begins with `chats`.
+    #[must_use]
+    pub fn new(chats: Vec<i64>) -> Self {
+        let mut state = FoldersState::default();
+        state.edit(ChatFolder {
+            included_peers: chats,
+            ..ChatFolder::default()
+        });
+        Self { state }
+    }
+
+    /// Draws the box over the window.
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        backend: &mut dyn SettingsBackend,
+        colors: &dyn Colors,
+    ) -> ShownFolderBox {
+        let note = work::take_note(&mut self.state, backend);
+        show_edit_box(ctx, &mut self.state, backend, colors);
+        ShownFolderBox {
+            is_open: self.state.editing.is_some(),
+            note,
+        }
     }
 }
 

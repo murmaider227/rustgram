@@ -7,12 +7,14 @@
 use egui::{
     Area, Color32, CursorIcon, Frame, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
+use tg_app_info::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::Colors;
 use tg_ui::stand_in::{PopupMenuStyle, ToggleStyle};
 use tg_ui::tg_style::{DefaultPaletteResolver, Icon, st};
-use tg_ui::userpic::{UserpicBgColors, paint_vertical_gradient_circle, userpic_colors};
+use tg_ui::theme::ColorsResolver;
+use tg_ui::userpic::{EmptyUserpic, UserpicBgColors, userpic_colors};
 use tg_ui::userpic_images::paint_userpic_image;
 use tg_ui::widgets::checkbox::paint_toggle_view;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
@@ -131,8 +133,21 @@ pub enum MainMenuAction {
     OpenMenuBot(PeerId),
     /// "Remove from menu" on a side-menu bot (`AttachWebView::removeFromMenu`).
     RemoveMenuBot(PeerId),
+    /// "Archived chats", when the archive is in the menu (`MainMenu::setupArchive`).
+    OpenArchive,
+    /// A row of its menu, see [`MainMenu::take_archive_choice`].
+    ArchiveMenu,
     /// Dismiss the menu drawer.
     Close,
+}
+
+/// The row of the archive in the menu.
+#[derive(Debug, Clone)]
+pub struct MainMenuArchive {
+    /// Unread chats in it.
+    pub unread: u32,
+    /// The rows of its menu.
+    pub rows: Vec<EntryMenuRow>,
 }
 
 /// Returns `(title, subtitle)` for the highlighted main-menu update row when a verified update is
@@ -155,6 +170,9 @@ pub struct MainMenu {
     menu_bots: Vec<MainMenuBot>,
     theme: Option<MenuTheme>,
     bot_menu: Option<(PeerId, PopupMenuState)>,
+    archive: Option<MainMenuArchive>,
+    archive_menu: EntryMenu,
+    archive_choice: Option<String>,
 }
 
 /// The embedded palette and the cover userpic gradient for one theme and avatar colour.
@@ -236,6 +254,16 @@ impl MainMenu {
         self.menu_bots = bots;
     }
 
+    /// Shows the archive as the first row, or not.
+    pub fn set_archive(&mut self, archive: Option<MainMenuArchive>) {
+        self.archive = archive;
+    }
+
+    /// The row of the archive's menu that was chosen, once.
+    pub fn take_archive_choice(&mut self) -> Option<String> {
+        self.archive_choice.take()
+    }
+
     /// Configures whether the drawer renders live-session copy rather than demo/mock copy.
     pub fn set_live_mode(&mut self, live_mode: bool) {
         self.live_mode = live_mode;
@@ -277,7 +305,6 @@ impl MainMenu {
             user,
             &single,
             self.live_mode,
-            3,
             theme_mode,
             has_passcode,
             update_snapshot,
@@ -295,7 +322,6 @@ impl MainMenu {
         user: &AuthUser,
         accounts: &[MainMenuAccountItem],
         can_add_account: bool,
-        max_accounts: usize,
         theme_mode: ThemeMode,
         has_passcode: bool,
         update_snapshot: &UpdateSnapshot,
@@ -340,17 +366,18 @@ impl MainMenu {
             .fold(0u32, |acc, item| acc.saturating_add(item.unread_count));
 
         let over = tg_ui::over::Over::page(ctx, "tg_main_menu");
-        let bot_menu_open = self
-            .bot_menu
-            .as_ref()
-            .is_some_and(|(_, state)| state.is_open());
+        let bot_menu_open = self.archive_menu.is_open()
+            || self
+                .bot_menu
+                .as_ref()
+                .is_some_and(|(_, state)| state.is_open());
         // Backdrop scrim covering everything to the right of the drawer.
         Area::new(Id::unique("tg_main_menu_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), rect, 1.0);
                 if over.beside(resp.clicked()) {
                     action = Some(MainMenuAction::Close);
                 }
@@ -439,9 +466,18 @@ impl MainMenu {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 // Expandable accounts switcher (`MainMenu::setupAccounts` / `Settings::SetupAccounts`).
                                 if self.accounts_expanded {
-                                    ui.add_space(4.0);
-                                    for acc in accounts {
-                                        if account_row(ui, drawer_width, acc, palette) {
+                                    // `MainMenu::setupAccounts`, `AccountsList::rebuild`: an
+                                    // account that is alone has no row.
+                                    ui.add_space(MAIN_MENU_SKIP);
+                                    let several = accounts.len() > 1;
+                                    for acc in accounts.iter().filter(|_| several) {
+                                        if account_row(
+                                            ui,
+                                            drawer_width,
+                                            acc,
+                                            palette,
+                                            &theme.colors,
+                                        ) {
                                             if acc.is_active {
                                                 action = Some(MainMenuAction::Close);
                                             } else {
@@ -453,22 +489,48 @@ impl MainMenu {
                                     }
 
                                     let add_label = tg_lang::tr::lng_menu_add_account();
-                                    if add_account_row(
-                                        ui,
-                                        drawer_width,
-                                        &add_label,
-                                        can_add_account,
-                                        max_accounts,
-                                        palette,
-                                    ) {
+                                    if accounts.len() < tg_core::PREMIUM_MAX_ACCOUNTS
+                                        && add_account_row(
+                                            ui,
+                                            drawer_width,
+                                            &add_label,
+                                            can_add_account,
+                                            palette,
+                                        )
+                                    {
                                         action = Some(MainMenuAction::AddAccount);
                                     }
-                                    ui.add_space(4.0);
+                                    menu_separator(ui, drawer_width, palette);
+                                } else {
+                                    ui.add_space(MAIN_MENU_SKIP);
+                                }
+
+                                if let Some(archive) = &self.archive {
+                                    let (rect, resp) = menu_row_base(
+                                        ui,
+                                        drawer_width,
+                                        st::menu_icon_archive_open,
+                                        &tg_lang::tr::lng_archived_name(),
+                                        palette,
+                                    );
+                                    if archive.unread > 0 {
+                                        let button = &st::main_menu_button;
+                                        let right = button.padding.right.0 as f32;
+                                        let at = Pos2::new(rect.right() - right, rect.center().y);
+                                        let unread = archive.unread;
+                                        paint_unread_pill(ui.painter(), at, unread, true, palette);
+                                    }
+                                    if resp.clicked() {
+                                        action = Some(MainMenuAction::OpenArchive);
+                                    } else if resp.secondary_clicked() {
+                                        let at = resp.interact_pointer_pos();
+                                        self.archive_menu
+                                            .open_at(ui.ctx(), at.unwrap_or(rect.center()));
+                                    }
                                     menu_separator(ui, drawer_width, palette);
                                 }
 
                                 // Rows and order of `MainMenu::setupMenu` (7.4.6).
-                                ui.add_space(MAIN_MENU_SKIP);
                                 if menu_row(
                                     ui,
                                     drawer_width,
@@ -665,6 +727,18 @@ impl MainMenu {
                 self.bot_menu = None;
             }
         }
+        if self.archive_menu.is_open()
+            && let Some(archive) = &self.archive
+        {
+            let style = PopupMenuStyle::from_tg(&st::popup_menu_with_icons, &theme.colors);
+            let id = Id::unique("tg_main_menu_archive_popup");
+            let colors = ColorsResolver(&theme.colors);
+            let rows = &archive.rows;
+            self.archive_choice = self.archive_menu.show(ctx, id, rows, &style, &colors);
+            if self.archive_choice.is_some() {
+                return Some(MainMenuAction::ArchiveMenu);
+            }
+        }
         // While the popup is open it takes the click (`Ui::PopupMenu` grabs the mouse): a click
         // outside only dismisses the popup.
         if bot_menu_open && !matches!(action, Some(MainMenuAction::RemoveMenuBot(_))) {
@@ -697,23 +771,21 @@ fn paint_cover(
         Vec2::splat(MAIN_MENU_USERPIC_SIZE),
     );
     if !paint_userpic_image(painter, userpic_rect, user.id.0) {
-        paint_vertical_gradient_circle(painter, userpic_rect, userpic.color1, userpic.color2);
-        let mut initials_font = font_id_from_style(st::semibold_font);
-        initials_font.size = ((MAIN_MENU_USERPIC_SIZE as i32 * 13) / 33) as f32;
-        painter.text(
-            userpic_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &user.initials,
-            initials_font,
-            Color32::WHITE,
-        );
+        EmptyUserpic::with_initials(userpic, &user.initials, Color32::WHITE)
+            .paint_circle(painter, userpic_rect);
     }
 
     let semibold = font_id_from_style(st::semibold_font);
     let normal = font_id_from_style(st::normal_font);
     let text_left = rect.left() + 26.0;
-    let chevron_x = rect.right() - 25.0;
-    let name_max_w = (chevron_x - 16.0 - text_left).max(40.0);
+    // `ToggleAccountsButton::paintEvent`, `validateUnreadBadge`.
+    let toggle_size = st::main_menu_toggle_size.0 as f32;
+    let toggle = rect.right_bottom()
+        - Vec2::new(
+            st::main_menu_toggle_position.x.0 as f32,
+            st::main_menu_toggle_position.y.0 as f32,
+        );
+    let name_max_w = (toggle.x - 2.0 * toggle_size - text_left).max(40.0);
     let name_galley = painter.layout(
         user.name.clone(),
         semibold,
@@ -741,36 +813,45 @@ fn paint_cover(
     if !accounts_expanded && other_accounts_unmuted_unread > 0 {
         paint_unread_pill(
             painter,
-            Pos2::new(chevron_x - 14.0, rect.top() + 102.0),
+            Pos2::new(toggle.x - 3.0 * toggle_size, toggle.y),
             other_accounts_unmuted_unread,
             false,
             palette,
         );
     }
 
-    // `MainMenu::ToggleAccountsButton::paintEvent`: a thin chevron that flips when expanded.
-    let c = Pos2::new(chevron_x, rect.top() + 102.0);
-    let (dy_tip, dy_ends) = if accounts_expanded {
-        (-2.5, 2.5)
-    } else {
-        (2.5, -2.5)
-    };
-    let stroke = Stroke::new(1.5, palette.window_sub_text_fg);
-    painter.line_segment(
-        [
-            Pos2::new(c.x - 5.0, c.y + dy_ends),
-            Pos2::new(c.x, c.y + dy_tip),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(c.x, c.y + dy_tip),
-            Pos2::new(c.x + 5.0, c.y + dy_ends),
-        ],
-        stroke,
+    paint_toggle_accounts_arrow(
+        painter,
+        toggle,
+        if accounts_expanded { 1.0 } else { 0.0 },
+        palette.window_sub_text_fg,
     );
     status_rect
+}
+
+/// The arrow that opens the accounts (`Ui::ToggleUpDownArrowPath`): down at `progress` `0`, up
+/// at `1`.
+fn paint_toggle_accounts_arrow(
+    painter: &egui::Painter,
+    center: Pos2,
+    progress: f32,
+    color: Color32,
+) {
+    let size = st::main_menu_toggle_size.0 as f32;
+    let width = st::main_menu_toggle_four_strokes.0 as f32 / 4.0;
+    let turn = egui::emath::Rot2::from_angle((progress - 1.0) * std::f32::consts::PI);
+    // The middle of the band that the original fills.
+    let points = [
+        Vec2::new(-size, size / 2.0),
+        Vec2::new(0.0, -size / 2.0),
+        Vec2::new(size, size / 2.0),
+    ]
+    .map(|point| center + turn * point);
+    painter.add(egui::Shape::line(
+        points.to_vec(),
+        // Both edges are `width / sqrt(2)` away along each axis.
+        Stroke::new(2.0 * width, color),
+    ));
 }
 
 /// `currentVersionShortText()`: the version followed by the build architecture.
@@ -797,31 +878,59 @@ fn paint_unread_pill(
     muted: bool,
     palette: &Palette,
 ) {
+    // `Settings::Badge::Style`.
     let text = format_unread_badge_short(count);
-    let pill_h = 20.0;
-    let pill_w = (text.len() as f32 * 7.5 + 12.0).max(pill_h);
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(right_center.x - pill_w, right_center.y - pill_h * 0.5),
-        Vec2::new(pill_w, pill_h),
-    );
     let bg = if muted {
         palette.unread_badge_muted_bg
     } else {
         palette.unread_badge_bg
     };
-    painter.rect_filled(pill_rect, pill_h * 0.5, bg);
-    painter.text(
-        pill_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(11.0),
-        Color32::WHITE,
+    let font = font_id_from_style(st::main_menu_badge_font);
+    let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
+    let height = st::main_menu_badge_size.0 as f32;
+    let width = (galley.size().x.ceil() + 2.0 * st::dialogs_unread_padding.0 as f32).max(height);
+    let pill = Rect::from_min_size(
+        Pos2::new(right_center.x - width, right_center.y - height / 2.0),
+        Vec2::new(width, height),
+    );
+    painter.rect_filled(pill, height / 2.0, bg);
+    painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
+/// The round sign of an account row (`st::mainMenuAddAccountButton`).
+fn account_icon(row: Rect) -> Rect {
+    let size = st::settings_icon_add
+        .scaled_size()
+        .map_or(0.0, |size| size.width as f32);
+    let left = st::main_menu_add_account_button.icon_left.0 as f32;
+    Rect::from_center_size(
+        Pos2::new(row.left() + left + size / 2.0, row.center().y),
+        Vec2::splat(size),
+    )
+}
+
+/// The name in a row of an account, at the place of the labels of the menu.
+fn paint_account_label(ui: &Ui, row: Rect, label: &str, color: Color32) {
+    ui.painter().text(
+        Pos2::new(row.left() + MAIN_MENU_TEXT_LEFT, row.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_id_from_style(st::semibold_font),
+        color,
     );
 }
 
-fn account_row(ui: &mut Ui, width: f32, acc: &MainMenuAccountItem, palette: &Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
-    // `MakeAccountButton`: no number beside the account that is on screen, its chats have them.
+/// `MakeAccountButton` in `settings/sections/settings_information.cpp`.
+fn account_row(
+    ui: &mut Ui,
+    width: f32,
+    acc: &MainMenuAccountItem,
+    palette: &Palette,
+    colors: &dyn Colors,
+) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, MAIN_MENU_ROW_HEIGHT), Sense::click());
+    // No number beside the account that is on screen, its chats have them.
     let has_unread = acc.unread_count > 0 && !acc.is_active;
     let accessible_label = if has_unread {
         format!("{} ({} unread)", acc.name, acc.unread_count)
@@ -836,42 +945,31 @@ fn account_row(ui: &mut Ui, width: f32, acc: &MainMenuAccountItem, palette: &Pal
         ui.painter().rect_filled(rect, 0.0, palette.window_bg_over);
     }
 
-    let avatar_center = Pos2::new(rect.left() + 31.0, rect.center().y);
-    let [r, g, b] = acc.avatar_rgb;
-    ui.painter()
-        .circle_filled(avatar_center, 12.0, Color32::from_rgb(r, g, b));
+    let center = account_icon(rect).center();
+    let size = st::main_menu_account_size.0 as f32;
+    let userpic = Rect::from_center_size(center, Vec2::splat(size));
+    EmptyUserpic::with_initials(
+        cover_userpic_colors(acc.avatar_rgb, colors),
+        &acc.initials,
+        Color32::WHITE,
+    )
+    .paint_circle(ui.painter(), userpic);
     if acc.is_active {
+        let line = st::main_menu_account_line.0 as f32;
         ui.painter().circle_stroke(
-            avatar_center,
-            15.0,
-            Stroke::new(2.0, palette.window_bg_active),
+            center,
+            size / 2.0 + 1.5 * line,
+            Stroke::new(line, palette.window_bg_active),
         );
     }
-    ui.painter().text(
-        avatar_center,
-        egui::Align2::CENTER_CENTER,
-        &acc.initials,
-        egui::FontId::proportional(10.0),
-        Color32::WHITE,
-    );
-
-    let name_color = if acc.is_active {
-        palette.window_bold_fg
-    } else {
-        palette.window_fg
-    };
-    ui.painter().text(
-        Pos2::new(rect.left() + 58.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        &acc.name,
-        egui::FontId::proportional(13.5),
-        name_color,
-    );
+    paint_account_label(ui, rect, &acc.name, palette.window_bold_fg);
 
     if has_unread {
+        // `Badge::AddRight`.
+        let right = st::main_menu_add_account_button.padding.right.0 + st::main_menu_account_line.0;
         paint_unread_pill(
             ui.painter(),
-            Pos2::new(rect.right() - 16.0, rect.center().y),
+            Pos2::new(rect.right() - right as f32, rect.center().y),
             acc.unread_count,
             acc.unread_muted,
             palette,
@@ -881,60 +979,45 @@ fn account_row(ui: &mut Ui, width: f32, acc: &MainMenuAccountItem, palette: &Pal
     resp.clicked()
 }
 
+/// `AccountsList::setupAdd`: a plus on a round `windowBgActive`.
 fn add_account_row(
     ui: &mut Ui,
     width: f32,
     label: &str,
     can_add_account: bool,
-    max_accounts: usize,
     palette: &Palette,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, MAIN_MENU_ROW_HEIGHT), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter().rect_filled(rect, 0.0, palette.window_bg_over);
     }
-    let badge_center = Pos2::new(rect.left() + 31.0, rect.center().y);
-    let badge_bg = if can_add_account {
-        palette.window_bg_active
+    let (badge_bg, plus_fg, text_fg) = if can_add_account {
+        (
+            palette.window_bg_active,
+            palette.window_fg_active,
+            palette.window_bold_fg,
+        )
     } else {
-        palette.input_bg
-    };
-    let plus_fg = if can_add_account {
-        palette.window_fg_active
-    } else {
-        palette.window_sub_text_fg
-    };
-    ui.painter().circle_filled(badge_center, 12.0, badge_bg);
-    ui.painter().text(
-        badge_center,
-        egui::Align2::CENTER_CENTER,
-        "+",
-        egui::FontId::proportional(15.0),
-        plus_fg,
-    );
-    let text_color = if can_add_account {
-        palette.window_bold_fg
-    } else {
-        palette.window_sub_text_fg
-    };
-    ui.painter().text(
-        Pos2::new(rect.left() + 58.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.5),
-        text_color,
-    );
-    if !can_add_account {
-        ui.painter().text(
-            Pos2::new(rect.right() - 16.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            format!("max {max_accounts}"),
-            egui::FontId::proportional(11.0),
+        (
+            palette.input_bg,
             palette.window_sub_text_fg,
-        );
-    }
+            palette.window_sub_text_fg,
+        )
+    };
+    let icon = account_icon(rect);
+    ui.painter()
+        .circle_filled(icon.center(), icon.width() / 2.0, badge_bg);
+    paint_style_icon(
+        ui.painter(),
+        icon,
+        st::settings_icon_add,
+        &DefaultPaletteResolver,
+        Some(plus_fg),
+    );
+    paint_account_label(ui, rect, label, text_fg);
     resp.clicked()
 }
 

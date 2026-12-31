@@ -2303,9 +2303,23 @@ fn enqueue_panel_catalog(fake: &FakeRpcClient) {
             })],
         }),
     );
+    fake.enqueue_ok(
+        tl_fns::messages::GetEmojiStickerGroups::CONSTRUCTOR_ID,
+        &tl_enums::messages::EmojiGroups::EmojiGroups(tl_types::messages::EmojiGroups {
+            hash: 32,
+            groups: vec![tl_enums::EmojiGroup::Greeting(
+                tl_types::EmojiGroupGreeting {
+                    title: "Hello".to_owned(),
+                    icon_emoji_id: 2,
+                    emoticons: vec!["👋".to_owned()],
+                },
+            )],
+        }),
+    );
 }
 
-const PANEL_REFRESH_CTORS: [u32; 6] = [
+const PANEL_REFRESH_CTORS: [u32; 7] = [
+    tl_fns::messages::GetEmojiStickerGroups::CONSTRUCTOR_ID,
     tl_fns::messages::GetFavedStickers::CONSTRUCTOR_ID,
     tl_fns::messages::GetRecentStickers::CONSTRUCTOR_ID,
     tl_fns::messages::GetAllStickers::CONSTRUCTOR_ID,
@@ -2329,6 +2343,7 @@ fn panel_getters_never_wait_for_the_server() {
         assert!(live.featured_sticker_sections().is_empty());
         assert!(live.saved_gifs().is_empty());
         assert!(live.emoji_groups().expect("cached groups").is_empty());
+        assert!(live.sticker_groups().expect("cached groups").is_empty());
     }
     let held = started.elapsed();
     println!(
@@ -2350,6 +2365,12 @@ fn panel_getters_never_wait_for_the_server() {
     let groups = live.emoji_groups().expect("groups");
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].title, "Calm");
+    let groups = live.sticker_groups().expect("groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        (groups[0].title.as_str(), groups[0].is_greeting),
+        ("Hello", true)
+    );
     for ctor in PANEL_REFRESH_CTORS {
         assert_eq!(
             fake.recorded_requests_of(ctor).len(),

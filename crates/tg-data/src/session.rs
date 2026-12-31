@@ -53,6 +53,7 @@ pub const DEFAULT_FOLDER_PINNED_LIMIT: usize = 100;
 mod direct_messages;
 mod history_pages;
 mod indices;
+mod joined;
 mod notify_defaults;
 mod restrictions;
 mod service_changes;
@@ -134,6 +135,8 @@ pub struct Session {
     ignored_restriction_reasons: Vec<String>,
     /// `forum_upgrade_participants_min` of the app config, once it is here.
     topics_min_members: Option<i32>,
+    /// The time under an edited message is that of the edit (`message_primary_edited_date`).
+    shows_edit_dates: bool,
     /// `premium_purchase_blocked`, `None` until the server said it.
     premium_blocked: Option<bool>,
     /// Bumped by every accessor that can change a peer (usernames, loaded state).
@@ -172,6 +175,14 @@ fn message_media_keys(message: &Message) -> Vec<u64> {
         .filter_map(|media| match media {
             MessageMedia::Photo(photo) => Some(photo.id.0),
             MessageMedia::Document(document) => Some(document.id.0),
+            // The viewer shows the picture of a web page too.
+            MessageMedia::WebPage(page) => page.photo.as_ref().map(|photo| photo.id.0),
+            // And the one above the question of a poll.
+            MessageMedia::Poll(poll) => {
+                let media = poll.attached_media.as_deref()?;
+                let photo = media.photo.as_ref().map(|photo| photo.id.0);
+                photo.or_else(|| media.document.as_ref().map(|document| document.id.0))
+            }
             _ => None,
         })
         .collect()
@@ -235,6 +246,7 @@ impl Session {
             ttl_viewed: FxHashSet::default(),
             ignored_restriction_reasons: Vec::new(),
             topics_min_members: None,
+            shows_edit_dates: false,
             premium_blocked: None,
             peers_generation: 0,
             username_index: Mutex::new(UsernameIndex::default()),
@@ -875,6 +887,19 @@ impl Session {
     #[must_use]
     pub const fn topics_min_members(&self) -> Option<i32> {
         self.topics_min_members
+    }
+
+    /// Whether an edited message shows when it was edited (`messagePrimaryEditedDate`).
+    #[must_use]
+    pub const fn shows_edit_dates(&self) -> bool {
+        self.shows_edit_dates
+    }
+
+    /// Takes over `message_primary_edited_date` of the app config; whether it changed.
+    pub const fn set_shows_edit_dates(&mut self, shows: bool) -> bool {
+        let changed = self.shows_edit_dates != shows;
+        self.shows_edit_dates = shows;
+        changed
     }
 
     /// Takes over `forum_upgrade_participants_min` of the app config.
@@ -2206,29 +2231,33 @@ impl Session {
     }
 
     /// Takes [`Self::unpin_everywhere`] back: the chat could not be left.
-    pub fn pin_back(&mut self, peer_id: PeerId, places: &[(FilterId, usize)]) {
+    pub fn pin_back(&mut self, peer_id: PeerId, places: &[(FilterId, Vec<DialogKey>)]) {
         let key = DialogKey::History(peer_id);
         let archived = self.is_in_archive(peer_id);
-        for &(filter_id, place) in places {
+        for (filter_id, above) in places {
+            let filter_id = *filter_id;
             let mut order = self.pinned_beside(peer_id, filter_id);
             if !order.contains(&key) {
-                order.insert(place.min(order.len()), key);
+                // Several chats may come back, in any order.
+                let last = order.iter().rposition(|pinned| above.contains(pinned));
+                order.insert(last.map_or(0, |last| last + 1), key);
                 self.apply_pinned_list(filter_id, archived && filter_id == 0, order);
             }
         }
     }
 
-    /// Where the chat is pinned: the lists and its places in them.
+    /// Where the chat is pinned: the lists, and what is over it in them.
     #[must_use]
-    pub fn pinned_places(&self, peer_id: PeerId) -> Vec<(FilterId, usize)> {
+    pub fn pinned_places(&self, peer_id: PeerId) -> Vec<(FilterId, Vec<DialogKey>)> {
         let key = DialogKey::History(peer_id);
         let folders = self.filters.list().iter().map(|filter| filter.id);
         std::iter::once(0)
             .chain(folders.filter(|id| *id != 0))
             .filter_map(|filter_id| {
-                let order = self.pinned_beside(peer_id, filter_id);
+                let mut order = self.pinned_beside(peer_id, filter_id);
                 let place = order.iter().position(|pinned| *pinned == key)?;
-                Some((filter_id, place))
+                order.truncate(place);
+                Some((filter_id, order))
             })
             .collect()
     }

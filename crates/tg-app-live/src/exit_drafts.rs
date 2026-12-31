@@ -62,6 +62,8 @@ impl LiveSession {
         let live = self.clone();
         // Stars that could still be undone are sent, beside everything else.
         self.hurry_paid_reactions();
+        // Chats that could still come back stay (`CommitLater` does nothing while quitting).
+        self.finish_held_removal(true);
         let mut started = Instant::now();
         let idle = || live.sends_in_flight() == 0 && !live.submits.are_waiting();
         if !wait_until(idle, QUIT_WAIT) {

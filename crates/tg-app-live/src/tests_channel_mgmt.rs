@@ -20,7 +20,7 @@ use tg_tl::{
 use tokio::sync::broadcast;
 
 use crate::LiveSession;
-use crate::convert::from_data_peer;
+use crate::convert::{from_data_peer, to_data_peer};
 use tg_app_core::info::backend::{ChannelStickerSetRef, InfoBackend};
 use tg_app_core::info::values::UsernameAvailability;
 use tg_app_core::stand_in::types::PeerId;
@@ -1195,6 +1195,24 @@ fn only_an_unusual_choice_of_admin_rights_needs_a_supergroup() {
     assert_eq!(migrations(&f), 0);
     assert_eq!(f.rpc.calls_of::<tl_fns::messages::EditChatAdmin>().len(), 1);
 
+    // Who is no member is added, and becomes an administrator then (`SaveChatAdmin`).
+    let edit = tl_fns::messages::EditChatAdmin::CONSTRUCTOR_ID;
+    f.rpc.enqueue_rpc_err(edit, 400, "USER_NOT_PARTICIPANT");
+    let invited = tl_types::messages::InvitedUsers {
+        updates: empty_updates(),
+        missing_invitees: Vec::new(),
+    };
+    f.rpc.enqueue_ok(
+        tl_fns::messages::AddChatUser::CONSTRUCTOR_ID,
+        &tl_enums::messages::InvitedUsers::InvitedUsers(invited),
+    );
+    f.rpc.enqueue_ok(edit, &true);
+    f.live
+        .update_admin_rights(group, member, ChatAdminRights::BASIC_GROUP, String::new())
+        .expect("administrator");
+    assert_eq!(f.rpc.calls_of::<tl_fns::messages::AddChatUser>().len(), 1);
+    assert_eq!(f.rpc.calls_of::<tl_fns::messages::EditChatAdmin>().len(), 3);
+
     answer_migration(&f);
     f.rpc.enqueue_ok(
         tl_fns::channels::EditAdmin::CONSTRUCTOR_ID,
@@ -1244,4 +1262,208 @@ fn a_refused_migration_keeps_its_error_type() {
         tg_app_core::user_error::channels_limit_box()
     );
     assert!(f.rpc.calls_of::<tl_fns::channels::ToggleForum>().is_empty());
+}
+
+#[test]
+fn a_channel_moves_between_chats_and_news() {
+    use tg_app_core::history::backend::HistoryBackend;
+    use tg_app_core::history::peer_menu::ChannelMove;
+
+    let _background = crate::window_waits::as_background();
+    let mut f = make_fixture();
+    let channel = f.broadcast_pid;
+    let answer = |left: bool, in_news: bool| {
+        let tl_enums::Chat::Channel(mut chat) =
+            synthetic_tl_channel(to_data_peer(channel).bare() as i64, 1, "News", false)
+        else {
+            unreachable!("a channel");
+        };
+        (chat.creator, chat.left, chat.in_news) = (false, left, in_news);
+        tl_enums::Updates::Updates(tl_types::Updates {
+            updates: Vec::new(),
+            users: Vec::new(),
+            chats: vec![tl_enums::Chat::Channel(chat)],
+            date: 1_700_000_000,
+            seq: 0,
+        })
+    };
+    let state = |f: &TestFixture| {
+        let caps = f.live.peer_menu_caps(channel).expect("known");
+        (caps.uses_news, caps.am_in, caps.in_news)
+    };
+    let ctor = tl_fns::channels::EditChannelNews::CONSTRUCTOR_ID;
+    f.rpc.enqueue_ok(ctor, &answer(true, true));
+    HistoryBackend::move_channel(&mut f.live, channel, ChannelMove::OutOfChats).expect("moved");
+    let calls = f.rpc.calls_of::<tl_fns::channels::EditChannelNews>();
+    let sent = tl_fns::channels::EditChannelNews::from_bytes(&calls[0].1).expect("decode");
+    assert!(sent.news && calls.len() == 1);
+    assert_eq!(state(&f), (true, false, true));
+
+    let joined =
+        tl_enums::messages::ChatInviteJoinResult::Ok(tl_types::messages::ChatInviteJoinResultOk {
+            updates: answer(false, false),
+        });
+    let ctor = tl_fns::channels::JoinChannel::CONSTRUCTOR_ID;
+    f.rpc.enqueue_ok(ctor, &joined);
+    HistoryBackend::move_channel(&mut f.live, channel, ChannelMove::IntoChats).expect("back");
+    assert_eq!(state(&f), (true, true, false));
+
+    let ctor = tl_fns::channels::EditChannelNews::CONSTRUCTOR_ID;
+    f.rpc.enqueue_rpc_err(ctor, 400, "CHANNEL_PRIVATE");
+    let error = HistoryBackend::move_channel(&mut f.live, channel, ChannelMove::OutOfChats)
+        .expect_err("refused");
+    assert!(error.contains("CHANNEL_PRIVATE"), "{error}");
+    assert_eq!(state(&f), (true, true, false), "nothing moved");
+}
+
+#[test]
+fn the_line_about_who_added_the_account_is_made_from_the_answer() {
+    use tg_app_core::dialogs::backend::{DialogListQuery, DialogsBackend};
+    use tg_app_core::history::backend::HistoryBackend;
+    use tg_app_core::session_api::AppSession;
+    use tg_app_core::stand_in::types::{FilterId, MsgId};
+
+    let _background = crate::window_waits::as_background();
+    let f = make_fixture();
+    let channel = f.broadcast_pid;
+    let peer = to_data_peer(channel);
+    let id = peer.to_channel().expect("a channel");
+    f.live.write_session(|s| {
+        let friend = tg_data::UserId(77);
+        let mut user = User::new(friend, false);
+        user.set_name("Robin", "Lee", "", "");
+        s.upsert_user(user, PeerUpdateFlags::empty());
+        let known = s.channel_mut(id).expect("known");
+        known.flags.remove(ChannelFlags::CREATOR);
+        known.date = 2000;
+        let post = tg_data::Message::new_service(
+            peer,
+            tg_data::MsgId(5),
+            None,
+            1500,
+            tg_data::ServiceAction::CustomAction {
+                message: "A post".to_owned(),
+            },
+        );
+        s.insert_message(post);
+        s.set_history_folder(peer, None);
+    });
+    let row = |f: &TestFixture| {
+        let list = DialogListQuery::Filter(FilterId::ALL);
+        let slice = f.live.dialog_slice(list, 0, 50);
+        let row = slice.entries.into_iter().find(|row| row.peer_id == channel);
+        row.expect("the channel is in the list")
+    };
+    assert!(
+        f.live.joined_line(channel).is_none(),
+        "nothing is known yet"
+    );
+    let own = tl_enums::ChannelParticipant::Self_(tl_types::ChannelParticipantSelf {
+        via_request: false,
+        user_id: 100,
+        inviter_id: 77,
+        date: 2000,
+        subscription_until_date: None,
+        rank: None,
+    });
+    let answer = tl_enums::channels::ChannelParticipant::ChannelParticipant(
+        tl_types::channels::ChannelParticipant {
+            participant: own,
+            chats: Vec::new(),
+            users: Vec::new(),
+        },
+    );
+    let ctor = tl_fns::channels::GetParticipant::CONSTRUCTOR_ID;
+    f.rpc.enqueue_ok(ctor, &answer);
+    f.live.prepare_open_chat(channel);
+    assert!(
+        f.live
+            .flush_background_rpcs(std::time::Duration::from_secs(5))
+    );
+
+    let text = tg_lang::tr::lng_action_add_you("Robin Lee");
+    let line = f.live.joined_line(channel).expect("the line");
+    assert_eq!((line.id, line.date_unix), (MsgId::JOINED_LINE, 2000));
+    let service = line.service.expect("a service message");
+    assert_eq!(service.display_text(""), text);
+    // It is newer than the last post, so the list of chats shows it.
+    let shown = row(&f);
+    assert_eq!(shown.last_message, text);
+    assert_eq!(shown.last_message_id, MsgId::JOINED_LINE);
+
+    // Asked once; an account that leaves has no line, and one that is back is asked about anew.
+    f.live.prepare_open_chat(channel);
+    assert!(
+        f.live
+            .flush_background_rpcs(std::time::Duration::from_secs(5))
+    );
+    assert_eq!(
+        f.rpc.calls_of::<tl_fns::channels::GetParticipant>().len(),
+        1
+    );
+    f.live.write_session(|s| {
+        let known = s.channel_mut(id).expect("known");
+        known.flags.insert(ChannelFlags::LEFT);
+    });
+    assert!(f.live.joined_line(channel).is_none());
+}
+
+#[test]
+fn the_picture_of_a_web_page_opens_alone() {
+    use tg_app_core::media::backend::{MediaBackend, MediaItemId, MediaRef};
+    use tg_app_core::session_api::AppSession;
+    use tg_app_core::stand_in::types::MsgId;
+    use tg_data::{MessageContent, MessageMedia, PhotoData, PhotoId, WebPageData};
+
+    let f = make_fixture();
+    let chat = f.megagroup_pid;
+    let picture = |id: u64| PhotoData {
+        id: PhotoId(id),
+        ..PhotoData::default()
+    };
+    let said = |id: i64, media: MessageMedia| {
+        let text = tg_data::TextWithEntities::default();
+        let mut message = tg_data::Message::new_service(
+            to_data_peer(chat),
+            tg_data::MsgId(id),
+            None,
+            1000,
+            tg_data::ServiceAction::ScreenshotTaken,
+        );
+        message.content = MessageContent::Regular { text, media };
+        message
+    };
+    let page = WebPageData {
+        photo: Some(picture(900)),
+        ..WebPageData::default()
+    };
+    f.live.write_session(|s| {
+        s.insert_message(said(1, MessageMedia::Photo(Box::new(picture(800)))));
+        s.insert_message(said(2, MessageMedia::WebPage(Box::new(page))));
+    });
+    let item = f.live.resolve_media_item_id(chat, MsgId(2), None);
+    assert_eq!(item, Some(MediaItemId(900)));
+    let neighbours = f.live.siblings_in_chat(chat.0, MediaItemId(900));
+    assert!(neighbours.is_empty(), "it is no media of the chat");
+    let shown = f.live.get_item(MediaRef::new(chat.0, 2, MediaItemId(900)));
+    assert!(shown.is_some_and(|item| item.caption.text.is_empty()));
+    // And it does not come up beside the photos of the chat.
+    let photos = f.live.siblings_in_chat(chat.0, MediaItemId(800));
+    let ids: Vec<_> = photos.iter().map(|item| item.id).collect();
+    assert_eq!(ids, [MediaItemId(800)]);
+}
+
+#[test]
+fn the_quick_reaction_is_the_one_of_the_server_config() {
+    use tg_app_core::history::backend::HistoryBackend;
+
+    let f = make_fixture();
+    let heart = tl_enums::Reaction::Emoji(tl_types::ReactionEmoji {
+        emoticon: "\u{2764}".to_owned(),
+    });
+    crate::compose_extras::take_default_reaction(f.live.bridge_state(), Some(&heart));
+    assert_eq!(HistoryBackend::default_reaction(&f.live), "\u{2764}");
+    // A config without one changes nothing.
+    crate::compose_extras::take_default_reaction(f.live.bridge_state(), None);
+    assert_eq!(HistoryBackend::default_reaction(&f.live), "\u{2764}");
 }

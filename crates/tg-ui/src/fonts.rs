@@ -17,9 +17,10 @@
 //! never ships it. Hack stays as the bundled stand-in for systems without any of them and for
 //! deterministic test renders.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId, Id, TextStyle as EguiTextStyle};
 use tg_style::{Font, FontFlags, Scale, scale as current_scale, st};
@@ -58,11 +59,35 @@ pub fn enable_system_monospace() {
     SYSTEM_MONOSPACE_ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// The font chosen in "Font family" (`Core::Settings::customFontFamily`): it stands before Open Sans,
+/// which still draws the letters it lacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceFont {
+    /// Texts.
+    pub regular: FontData,
+    /// Names and titles.
+    pub semibold: FontData,
+    /// Italic texts.
+    pub italic: FontData,
+    /// Italic names.
+    pub semibold_italic: FontData,
+}
+
+static INTERFACE_FONT: RwLock<Option<InterfaceFont>> = RwLock::new(None);
+
+/// `style::SetCustomFont`: the font of [`build_tdesktop_font_definitions`]. The app calls it once,
+/// before the window opens; another choice takes a restart, as in Telegram Desktop.
+pub fn set_interface_font(font: Option<InterfaceFont>) {
+    *INTERFACE_FONT
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = font;
+}
+
 /// A monospace face read from the system font directory.
 #[derive(Debug, Clone)]
 pub struct SystemMonospace {
-    /// Family name from [`MONOSPACE_TRY_FIRST`].
-    pub family: &'static str,
+    /// Family name: from [`MONOSPACE_TRY_FIRST`], or the one of fontconfig on Linux.
+    pub family: Cow<'static, str>,
     /// File the face was read from.
     pub path: PathBuf,
     /// Face index inside the file (`.ttc` collections).
@@ -73,7 +98,7 @@ pub struct SystemMonospace {
 
 /// Candidate files for [`MONOSPACE_TRY_FIRST`] on this platform, in try order.
 #[must_use]
-pub fn monospace_candidate_files() -> Vec<(&'static str, PathBuf, u32)> {
+pub fn monospace_candidate_files() -> Vec<(Cow<'static, str>, PathBuf, u32)> {
     let mut out = Vec::new();
     if cfg!(windows) {
         let mut dirs = Vec::new();
@@ -96,20 +121,42 @@ pub fn monospace_candidate_files() -> Vec<(&'static str, PathBuf, u32)> {
         ];
         for (family, file) in files {
             for dir in &dirs {
-                out.push((family, dir.join(file), 0));
+                out.push((family.into(), dir.join(file), 0));
             }
         }
     } else if cfg!(target_os = "macos") {
-        out.push(("Menlo", PathBuf::from("/System/Library/Fonts/Menlo.ttc"), 0));
         out.push((
-            "Courier",
+            "Menlo".into(),
+            PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
+            0,
+        ));
+        out.push((
+            "Courier".into(),
             PathBuf::from("/System/Library/Fonts/Courier.ttc"),
             0,
         ));
     }
     // Linux: tdesktop prefers the fontconfig monospace font there; without fontconfig the
     // bundled Hack (a DejaVu Sans Mono derivative, the usual Linux default) stands in.
+    if cfg!(target_os = "linux") {
+        out.extend(fontconfig_monospace());
+    }
     out
+}
+
+/// `QFontDatabase::systemFont(QFontDatabase::FixedFont)`: the answer of fontconfig.
+fn fontconfig_monospace() -> Option<(Cow<'static, str>, PathBuf, u32)> {
+    let asked = std::process::Command::new("fc-match")
+        .args(["--format=%{family[0]}\n%{index}\n%{file}", "monospace"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let answer = String::from_utf8(asked.stdout).ok()?;
+    let mut lines = answer.splitn(3, '\n');
+    let (family, index, file) = (lines.next()?, lines.next()?, lines.next()?);
+    // The number of a named instance of a variable font is in the upper half.
+    let index = index.parse::<u32>().ok()? & 0xffff;
+    (!file.is_empty()).then(|| (family.to_owned().into(), PathBuf::from(file), index))
 }
 
 /// `true` if `bytes` starts like a TrueType / OpenType font or collection.
@@ -142,6 +189,26 @@ pub fn resolve_system_monospace() -> Option<SystemMonospace> {
                 })
         })
         .clone()
+}
+
+/// `egui` font families of the bundled Open Sans, whatever font is chosen for the interface.
+const FAMILY_NAMES_OPEN_SANS: [&str; 2] = ["tg_open_sans", "tg_open_sans_semibold"];
+
+/// Open Sans itself: the row "Default" of the fonts.
+#[must_use]
+pub fn family_open_sans(is_bold: bool) -> FontFamily {
+    FontFamily::Name(Arc::from(FAMILY_NAMES_OPEN_SANS[usize::from(is_bold)]))
+}
+
+/// Name and file of the bundled Open Sans, for a font family of its own.
+#[must_use]
+pub fn open_sans_data(is_bold: bool) -> (String, FontData) {
+    let (name, bytes) = if is_bold {
+        ("open_sans_semibold", OPEN_SANS_SEMIBOLD_BYTES)
+    } else {
+        ("open_sans_regular", OPEN_SANS_REGULAR_BYTES)
+    };
+    (name.to_owned(), FontData::from_static(bytes))
 }
 
 /// Custom `egui` font family name for `OpenSans-SemiBold` (bold/semibold).
@@ -251,12 +318,24 @@ pub fn build_tdesktop_font_definitions() -> FontDefinitions {
     } else {
         None
     };
-    build_font_definitions_with(system_mono.as_ref())
+    let chosen = INTERFACE_FONT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    build_font_definitions_of(system_mono.as_ref(), chosen.as_ref())
 }
 
-/// [`build_tdesktop_font_definitions`] with an explicit system monospace face.
+/// [`build_tdesktop_font_definitions`] with an explicit system monospace face and Open Sans.
 #[must_use]
 pub fn build_font_definitions_with(system_mono: Option<&SystemMonospace>) -> FontDefinitions {
+    build_font_definitions_of(system_mono, None)
+}
+
+/// [`build_tdesktop_font_definitions`] with exactly these fonts.
+#[must_use]
+pub fn build_font_definitions_of(
+    system_mono: Option<&SystemMonospace>,
+    chosen: Option<&InterfaceFont>,
+) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
 
     defs.font_data.insert(
@@ -320,6 +399,30 @@ pub fn build_font_definitions_with(system_mono: Option<&SystemMonospace>) -> Fon
             "open_sans_regular".to_owned(),
         ]),
     );
+    for is_bold in [false, true] {
+        let name = open_sans_data(is_bold).0;
+        defs.families
+            .insert(family_open_sans(is_bold), with_fallbacks(vec![name]));
+    }
+    if let Some(chosen) = chosen {
+        let faces = [
+            ("chosen_regular", family_regular(), &chosen.regular),
+            ("chosen_semibold", family_semibold(), &chosen.semibold),
+            ("chosen_italic", family_italic(), &chosen.italic),
+            (
+                "chosen_semibold_italic",
+                family_semibold_italic(),
+                &chosen.semibold_italic,
+            ),
+        ];
+        for (name, family, data) in faces {
+            defs.font_data
+                .insert(name.to_owned(), Arc::new(data.clone()));
+            if let Some(names) = defs.families.get_mut(&family) {
+                names.insert(0, name.to_owned());
+            }
+        }
+    }
     // Include OpenSans-Regular after the monospace faces so Cyrillic and extended Unicode
     // render cleanly inside inline code and `<pre>` blocks.
     let mut mono = Vec::new();

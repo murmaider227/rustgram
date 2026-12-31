@@ -158,7 +158,7 @@ impl ChatHelpersShowcase {
                 self.panel
                     .selector_mut()
                     .gifs_list_mut()
-                    .select_category("trending", "trending");
+                    .select_category("\u{1f602}", "\u{1f602}");
             }
             ShowcaseScene::FieldAutocomplete => {
                 self.panel.hide_fast();

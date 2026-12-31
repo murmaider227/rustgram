@@ -380,6 +380,13 @@ impl MediaListWidget {
                         }
                     }
                 }
+                SharedMediaTab::Polls => {
+                    for item in section.items {
+                        if let Some(a) = render_poll_row(ui, item, selected_ids, colors) {
+                            action = Some(a);
+                        }
+                    }
+                }
                 SharedMediaTab::Voice => {
                     for item in section.items {
                         if let Some(a) = self.render_voice_row(ui, item, selected_ids, colors) {
@@ -576,6 +583,7 @@ fn tab_icon(tab: SharedMediaTab) -> &'static Icon {
         SharedMediaTab::Voice => &st::info_icon_media_voice,
         SharedMediaTab::Music => &st::info_icon_media_audio,
         SharedMediaTab::Gifs => &st::info_icon_media_gif,
+        SharedMediaTab::Polls => &st::info_icon_media_poll,
     }
 }
 
@@ -591,6 +599,7 @@ fn tab_short_label(tab: SharedMediaTab) -> String {
             .to_owned(),
         SharedMediaTab::Music => tr::lng_rights_chat_music(),
         SharedMediaTab::Gifs => tr::lng_media_type_gifs(),
+        SharedMediaTab::Polls => tr::lng_media_type_polls(),
     }
 }
 
@@ -909,6 +918,80 @@ fn render_file_row(
         Some(MediaListAction::OpenItem(*id))
     } else {
         None
+    }
+}
+
+/// A poll: the question, what kind of poll it is and how many voted. A click goes to it.
+fn render_poll_row(
+    ui: &mut Ui,
+    item: &MediaItem,
+    selected_ids: &HashSet<i32>,
+    colors: &dyn Colors,
+) -> Option<MediaListAction> {
+    let MediaItem::Poll {
+        id,
+        question,
+        about,
+        date_label,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let size = Vec2::new(ui.available_width().max(200.0), 54.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        let name = format!("{question}, {about}");
+        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+    });
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
+    let back = if selected_ids.contains(id) {
+        Some("lightButtonBgOver")
+    } else {
+        resp.hovered().then_some("windowBgOver")
+    };
+    if let Some(back) = back {
+        let back = colors.color(back);
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, back);
+    }
+    let icon = Rect::from_center_size(
+        Pos2::new(rect.left() + 35.0, rect.center().y),
+        Vec2::splat(32.0),
+    );
+    paint_style_icon(
+        ui.painter(),
+        icon,
+        st::info_icon_media_poll,
+        &ColorsResolver(colors),
+        None,
+    );
+    let left = rect.left() + 70.0;
+    let font = font_id_from_style(st::normal_font);
+    let grey = colors.color("windowSubTextFg");
+    let second = rect.top() + 28.0;
+    let date = ui.painter().text(
+        Pos2::new(rect.right() - 16.0, second),
+        Align2::RIGHT_TOP,
+        date_label,
+        font.clone(),
+        grey,
+    );
+    let line = |top: f32, right: f32, text: &str, font: FontId, ink: Color32| {
+        let text = tg_ui::elide::elide_end(ui.painter(), text, &font, right - left);
+        let at = Pos2::new(left, top);
+        ui.painter().text(at, Align2::LEFT_TOP, text, font, ink);
+    };
+    let bold = font_id_from_style(st::semibold_font);
+    let ink = colors.color("windowBoldFg");
+    line(rect.top() + 8.0, rect.right() - 16.0, question, bold, ink);
+    line(second, date.left() - 10.0, about, font, grey);
+    if resp.secondary_clicked() {
+        Some(MediaListAction::ToggleSelect(*id))
+    } else {
+        resp.clicked().then_some(MediaListAction::OpenItem(*id))
     }
 }
 

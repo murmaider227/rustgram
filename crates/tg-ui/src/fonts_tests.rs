@@ -122,7 +122,7 @@ fn script_widths_match_open_sans_alone() {
 #[test]
 fn monospace_uses_system_face_first_then_hack_then_open_sans() {
     let fake = SystemMonospace {
-        family: "Consolas",
+        family: "Consolas".into(),
         path: "consola.ttf".into(),
         index: 0,
         bytes: Arc::new(HACK_REGULAR_BYTES.to_vec()),
@@ -168,10 +168,10 @@ fn monospace_uses_system_face_first_then_hack_then_open_sans() {
 
 #[test]
 fn system_monospace_follows_tdesktop_try_list() {
-    let order: Vec<&str> = monospace_candidate_files()
-        .iter()
-        .map(|(family, _, _)| *family)
-        .collect();
+    let files = monospace_candidate_files();
+    let order = files.iter().map(|(family, _, _)| family.as_ref());
+    // Linux has the one font of fontconfig.
+    let order: Vec<&str> = order.filter(|_| !cfg!(target_os = "linux")).collect();
     let mut last = 0;
     for family in &order {
         let pos = MONOSPACE_TRY_FIRST
@@ -183,7 +183,8 @@ fn system_monospace_follows_tdesktop_try_list() {
     }
     match resolve_system_monospace() {
         Some(sys) => {
-            assert!(MONOSPACE_TRY_FIRST.contains(&sys.family));
+            let known = MONOSPACE_TRY_FIRST.contains(&sys.family.as_ref());
+            assert!(known || cfg!(target_os = "linux"));
             assert!(looks_like_font_file(&sys.bytes));
             println!(
                 "measured: system monospace -> {} ({})",

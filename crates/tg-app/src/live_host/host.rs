@@ -617,14 +617,11 @@ impl LiveActiveWorkspace {
 
         // 3b. Feed freshly decoded live RTMP/HLS stream frames into the viewer before painting.
         let pre_stream_now_ms = self.controller.elapsed_ms();
-        {
-            let live_handle = self.live_session.clone();
-            crate::live::video_stream_loop::sync_live_video_stream(
-                &live_handle,
-                self.controller.media_overlay_mut(),
-                pre_stream_now_ms,
-            );
-        }
+        crate::live::video_stream_loop::sync_live_video_stream(
+            &self.live_session,
+            self.controller.media_overlay_mut(),
+            pre_stream_now_ms,
+        );
 
         // 4. Render the unified WindowController + MainWidget + embedded StoriesStrip. Nothing is
         //    marked read while a host overlay covers the chat (SEC3-A A2).
@@ -742,14 +739,11 @@ impl LiveActiveWorkspace {
         // 9b. Ensure any live video stream opened during this frame starts polling immediately
         //     (or stops immediately if the overlay was closed).
         let post_stream_now_ms = self.controller.elapsed_ms();
-        {
-            let live_handle = self.live_session.clone();
-            crate::live::video_stream_loop::sync_live_video_stream(
-                &live_handle,
-                self.controller.media_overlay_mut(),
-                post_stream_now_ms,
-            );
-        }
+        crate::live::video_stream_loop::sync_live_video_stream(
+            &self.live_session,
+            self.controller.media_overlay_mut(),
+            post_stream_now_ms,
+        );
 
         request_logout
     }
@@ -956,6 +950,10 @@ impl LiveActiveWorkspace {
                 }
                 crate::window::deep_links::DeepLinkOverlayRequest::ComposeStory => {
                     self.stories_host.open_composer();
+                }
+                crate::window::deep_links::DeepLinkOverlayRequest::ComposeStoryAs(peer_id) => {
+                    let peer = crate::live::convert::to_data_peer(peer_id);
+                    self.stories_host.open_composer_as(peer);
                 }
                 crate::window::deep_links::DeepLinkOverlayRequest::JoinCall {
                     peer_id,
@@ -2110,8 +2108,7 @@ pub struct LiveAppHost {
     strings: TgLangStrings,
     settings: ShellSettings,
     settings_path: PathBuf,
-    working_dir: PathBuf,
-    data_name: String,
+    profile: LiveProfile,
     phase: LivePhase,
     update_snapshot: UpdateSnapshot,
     widget_helper_path: Option<PathBuf>,
@@ -2123,6 +2120,17 @@ pub struct LiveAppHost {
     logs_out_everyone: bool,
 }
 
+/// Which profile live mode opens, and on which servers its new accounts start.
+#[derive(Debug, Clone)]
+pub struct LiveProfile {
+    /// Folder that holds `tdata`.
+    pub working_dir: PathBuf,
+    /// Name of the key file (`-key`, normally `data`).
+    pub data_name: String,
+    /// Servers of an account that has none stored yet: the test servers with `-testmode`.
+    pub environment: Environment,
+}
+
 impl LiveAppHost {
     /// Bootstraps live mode with `RUSTGRAM_API_ID` / `RUSTGRAM_API_HASH` from the process
     /// environment, falling back to the credentials compiled into this build.
@@ -2131,16 +2139,14 @@ impl LiveAppHost {
         egui_ctx: Option<egui::Context>,
         settings: ShellSettings,
         settings_path: PathBuf,
-        working_dir: PathBuf,
-        data_name: String,
+        profile: LiveProfile,
     ) -> Self {
         let creds_res = load_api_credentials();
         Self::bootstrap_with_credentials_result(
             egui_ctx,
             settings,
             settings_path,
-            working_dir,
-            data_name,
+            profile,
             creds_res,
         )
     }
@@ -2152,19 +2158,17 @@ impl LiveAppHost {
         egui_ctx: Option<egui::Context>,
         settings: ShellSettings,
         settings_path: PathBuf,
-        working_dir: PathBuf,
-        data_name: String,
+        profile: LiveProfile,
         prefetch: LiveBootstrapPrefetch,
     ) -> Self {
         let Some((creds_res, prepared)) = prefetch.wait() else {
-            return Self::bootstrap(egui_ctx, settings, settings_path, working_dir, data_name);
+            return Self::bootstrap(egui_ctx, settings, settings_path, profile);
         };
         Self::bootstrap_with_parts(
             egui_ctx,
             settings,
             settings_path,
-            working_dir,
-            data_name,
+            profile,
             creds_res,
             prepared,
         )
@@ -2186,8 +2190,11 @@ impl LiveAppHost {
             egui_ctx,
             settings,
             settings_path,
-            working_dir,
-            data_name,
+            LiveProfile {
+                working_dir,
+                data_name,
+                environment: Environment::Production,
+            },
             creds_res,
         )
     }
@@ -2196,27 +2203,17 @@ impl LiveAppHost {
         egui_ctx: Option<egui::Context>,
         settings: ShellSettings,
         settings_path: PathBuf,
-        working_dir: PathBuf,
-        data_name: String,
+        profile: LiveProfile,
         creds_res: tg_session::Result<ApiCredentials>,
     ) -> Self {
-        Self::bootstrap_with_parts(
-            egui_ctx,
-            settings,
-            settings_path,
-            working_dir,
-            data_name,
-            creds_res,
-            None,
-        )
+        Self::bootstrap_with_parts(egui_ctx, settings, settings_path, profile, creds_res, None)
     }
 
     fn bootstrap_with_parts(
         egui_ctx: Option<egui::Context>,
         settings: ShellSettings,
         settings_path: PathBuf,
-        working_dir: PathBuf,
-        data_name: String,
+        profile: LiveProfile,
         creds_res: tg_session::Result<ApiCredentials>,
         prepared: Option<PreparedAccountManager>,
     ) -> Self {
@@ -2242,8 +2239,7 @@ impl LiveAppHost {
                     egui_ctx.clone(),
                     &settings,
                     settings_path.clone(),
-                    working_dir.clone(),
-                    data_name.clone(),
+                    profile.clone(),
                     credentials,
                 ),
             },
@@ -2256,8 +2252,7 @@ impl LiveAppHost {
             strings: TgLangStrings::new(),
             settings,
             settings_path,
-            working_dir,
-            data_name,
+            profile,
             phase,
             update_snapshot: UpdateSnapshot::default(),
             widget_helper_path: None,
@@ -2719,8 +2714,7 @@ impl LiveAppHost {
                     self.egui_ctx.clone(),
                     &self.settings,
                     self.settings_path.clone(),
-                    self.working_dir.clone(),
-                    self.data_name.clone(),
+                    self.profile.clone(),
                     credentials,
                 ),
             };
@@ -2908,17 +2902,19 @@ impl LiveAppHost {
         });
         let return_slot = active.host.active_slot();
         let add_result = with_manager(&active.manager, |mgr| {
-            let new_index = mgr.add_account(Environment::Production)?;
+            let new_index = mgr.add_account(mgr.default_environment())?;
             let rpc = mgr.account(new_index).map(|a| a.rpc.clone());
             let credentials = mgr.credentials().clone();
-            Ok::<_, tg_session::SessionError>((new_index, rpc, credentials))
+            let is_test_mode = mgr.default_environment() == Environment::Test;
+            Ok::<_, tg_session::SessionError>((new_index, rpc, credentials, is_test_mode))
         });
 
         match add_result {
-            Some(Ok((new_index, Some(rpc), credentials))) => {
+            Some(Ok((new_index, Some(rpc), credentials, is_test_mode))) => {
                 let bridged_rpc = RuntimeBridgedRpc::new(rpc, active.rt.handle().clone());
                 let mut intro = IntroWidget::with_rpc_client(credentials, bridged_rpc);
                 intro.set_passkey_window_hwnd(self.window_hwnd);
+                intro.set_test_mode(is_test_mode);
                 intro.disable_language_link();
                 intro.begin_second_login();
                 let mut shim = IntroStatusShim::default();
@@ -2939,7 +2935,7 @@ impl LiveAppHost {
                     auto_lock: AutoLockController::new(),
                 }));
             }
-            Some(Ok((_, None, _))) | None => {
+            Some(Ok((_, None, _, _))) | None => {
                 self.phase = LivePhase::Active(active);
             }
             Some(Err(err)) => {
@@ -3108,7 +3104,7 @@ impl LiveAppHost {
         runtime.seed_self_user(user);
 
         let tdata_dir = with_manager(&intro_phase.manager, |mgr| mgr.working_dir().join("tdata"))
-            .unwrap_or_else(|| self.working_dir.join("tdata"));
+            .unwrap_or_else(|| self.profile.working_dir.join("tdata"));
         let mut host = intro_phase.background_host.map(|b| *b).unwrap_or_else(|| {
             let mut effective_shell = self.settings.clone();
             if let Some(restored_pos) = core_window_position_to_shell(core_settings.window_position)
@@ -3340,11 +3336,10 @@ fn init_account_manager_phase(
     egui_ctx: Option<egui::Context>,
     settings: &ShellSettings,
     settings_path: PathBuf,
-    working_dir: PathBuf,
-    data_name: String,
+    profile: LiveProfile,
     credentials: ApiCredentials,
 ) -> LivePhase {
-    let prepared = prepare_account_manager(working_dir, data_name, credentials);
+    let prepared = prepare_account_manager(profile, credentials);
     finish_account_manager_phase(egui_ctx, settings, settings_path, prepared)
 }
 
@@ -3368,8 +3363,7 @@ enum PreparedAccountManager {
 }
 
 fn prepare_account_manager(
-    working_dir: PathBuf,
-    data_name: String,
+    profile: LiveProfile,
     credentials: ApiCredentials,
 ) -> PreparedAccountManager {
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -3385,7 +3379,9 @@ fn prepare_account_manager(
     };
     crate::startup::profiler::mark("live_tokio_rt");
 
-    let opts = WorkingDirOpenOptions::new(working_dir, credentials).with_data_name(data_name);
+    let opts = WorkingDirOpenOptions::new(profile.working_dir, credentials)
+        .with_data_name(profile.data_name)
+        .with_environment(profile.environment);
     let mut manager = match AccountManager::open(opts) {
         Ok(m) => m,
         Err(err) => {
@@ -3519,10 +3515,10 @@ pub struct LiveBootstrapPrefetch {
 }
 
 impl LiveBootstrapPrefetch {
-    /// Starts the prefetch thread for `working_dir` / `data_name` with the API credentials from
+    /// Starts the prefetch thread for `profile` with the API credentials from
     /// the environment. Returns `None` if the thread cannot be spawned.
     #[must_use]
-    pub fn spawn(working_dir: PathBuf, data_name: String) -> Option<Self> {
+    pub fn spawn(profile: LiveProfile) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("live-bootstrap".to_owned())
@@ -3531,7 +3527,7 @@ impl LiveBootstrapPrefetch {
                 let prepared = creds_res
                     .as_ref()
                     .ok()
-                    .map(|c| prepare_account_manager(working_dir, data_name, c.clone()));
+                    .map(|c| prepare_account_manager(profile, c.clone()));
                 let _ = tx.send((creds_res, prepared));
             })
             .ok()
@@ -3724,7 +3720,8 @@ fn build_phase_after_unlock_with(
 
     let credentials = manager.credentials().clone();
     let bridged_rpc = RuntimeBridgedRpc::new(account.rpc.clone(), rt.handle().clone());
-    let intro = IntroWidget::with_rpc_client(credentials, bridged_rpc);
+    let mut intro = IntroWidget::with_rpc_client(credentials, bridged_rpc);
+    intro.set_test_mode(account.environment == Environment::Test);
     let mut shim = IntroStatusShim::default();
     let initial_proxy_enabled = manager.proxy_settings().is_enabled();
     shim.set_proxy_enabled(initial_proxy_enabled);

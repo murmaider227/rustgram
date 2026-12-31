@@ -19,7 +19,6 @@ pub(super) enum Card {
     Birthday,
     ReportPhoto,
     Note,
-    DeleteContact,
     DeleteOwnPhoto,
     ContactPhoto,
     AlbumName,
@@ -82,6 +81,20 @@ impl InfoWrapWidget {
             Box::new(move |_| vec![toast(site, answer)])
         });
         self.start(later);
+    }
+
+    /// Suggests a date of birth to `peer`; what came of it is told (`ShowEditBirthday`).
+    pub fn suggest_birthday(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        peer: PeerId,
+        date: tg_app_core::info::values::Birthday,
+    ) {
+        let name = backend.peer_profile(peer).map(|peer| peer.title);
+        let done = tg_lang::tr::lng_settings_birthday_suggested(&name.unwrap_or_default());
+        self.ask(backend, peer, "suggest birthday", move |backend| {
+            backend.suggest_user_birthday(peer, date).map(|()| done)
+        });
     }
 
     /// Asks for a new order that is shown already; `refused` shows the one of the server again.

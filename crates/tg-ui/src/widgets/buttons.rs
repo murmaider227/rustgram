@@ -703,15 +703,6 @@ impl IconButton {
                 ),
                 Vec2::splat(self.style.ripple_area_size),
             );
-            // Subtle hover circle behind icon like tdesktop hover fade.
-            if over > 0.01 {
-                ui.painter().circle_filled(
-                    ripple_rect.center(),
-                    ripple_rect.width() * 0.5,
-                    crate::anim::with_alpha(self.style.ripple.color, over * 0.55),
-                );
-            }
-
             update_and_paint_ripple(
                 ui.painter(),
                 response.id,
@@ -726,14 +717,15 @@ impl IconButton {
             let icon_rect =
                 Rect::from_center_size(rect.center(), Vec2::splat(self.style.icon_size));
             if let Some(tg_ic) = self.style_icon {
-                let chosen = if over > 0.5 {
+                let chosen = if over >= 1.0 {
                     self.style_icon_over.unwrap_or(tg_ic)
                 } else {
                     tg_ic
                 };
+                let place = self.style.icon_place(rect, chosen);
                 if !paint_style_icon(
                     ui.painter(),
-                    icon_rect,
+                    place,
                     chosen,
                     &tg_style::DefaultPaletteResolver,
                     Some(fg),
@@ -812,4 +804,21 @@ impl<'a> LinkButton<'a> {
         }
         response
     }
+}
+
+/// The cross of a `Ui::CrossButton` at `rect` (`CrossAnimation::paint` when it is all shown).
+pub fn paint_cross(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: &tg_style::structs::CrossAnimation,
+    color: Color32,
+) {
+    let side = Vec2::splat(style.size.scaled() as f32);
+    let place = Rect::from_min_size(rect.min, side).shrink(style.skip.scaled() as f32);
+    // The original fills two bars that end square to them inside `place`.
+    let shift = style.stroke as f32 / std::f32::consts::SQRT_2 / 2.0;
+    let place = place.shrink(shift);
+    let stroke = Stroke::new(style.stroke as f32, color);
+    painter.line_segment([place.left_top(), place.right_bottom()], stroke);
+    painter.line_segment([place.right_top(), place.left_bottom()], stroke);
 }

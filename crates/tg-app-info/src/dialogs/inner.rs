@@ -12,7 +12,7 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::menu::MenuItem;
 
 use crate::dialogs::backend::{
-    DialogItem, DialogListQuery, DialogPeerKind, DialogsBackend, SpecialRowKind,
+    DialogItem, DialogListQuery, DialogPeerKind, DialogSlice, DialogsBackend, SpecialRowKind,
 };
 use crate::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
 use crate::dialogs::layout::{
@@ -24,9 +24,12 @@ use crate::dialogs::quick_action::{
     DialogHoverQuickAction, DialogSwipeState, QuickDialogActionLabel, paint_quick_action_strip,
     perform_quick_dialog_action, resolve_quick_dialog_label, show_hover_quick_action_pill,
 };
+use crate::dialogs::selection::{CREATE_FOLDER, ChatSelection, can_select, create_folder_row};
 use crate::dialogs::strings;
+use tg_app_core::dialogs::removal::ArchivedChats;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{FilterId, PeerId};
+use tg_app_core::user_error::LimitBoxKind;
 use tg_core::settings::QuickDialogAction;
 
 /// Number of dialogs requested per pagination page.
@@ -45,6 +48,12 @@ pub enum InnerAction {
     OpenBotApp(PeerId),
     /// Informational toast emitted after a context menu operation (e.g. Archive / Delete).
     Toast(String),
+    /// A chat went into the archive: a note with "Undo".
+    Archived(ArchivedChats),
+    /// A chat cannot be pinned: the box that says why.
+    Refused(LimitBoxKind),
+    /// "Create new folder" with a chat.
+    CreateFolder(PeerId),
     /// `"Open in new window"` (`SessionController::showInNewWindow`).
     OpenInNewWindow(PeerId),
     /// `"Block user"` / `"Unblock user"` / `"Block bot"` / `"Restart bot"` (`Filler::addBlockUser`).
@@ -56,6 +65,8 @@ pub enum InnerAction {
     /// "Clear history" (`just_clear`) or "Delete chat" / "Delete and leave" / "Leave": opens
     /// `DeleteMessagesBox` (`ClearHistoryHandler` / `DeleteAndLeaveHandler`); nothing is sent
     /// before the box is confirmed.
+    /// A question or a box of the archive.
+    Archive(ArchiveRequest),
     ConfirmDelete {
         /// Chat to clear, delete or leave.
         peer_id: PeerId,
@@ -140,10 +151,129 @@ pub fn mute_submenu_rows(silent: bool) -> Vec<EntryMenuRow> {
 /// Menu id of the chat-list block / unblock row.
 pub const BLOCK_USER_ACTION: &str = "block_user";
 /// Menu id of "Clear history" (opens the confirmation box).
+const TOGGLE_ARCHIVE_ACTION: &str = "toggle_archive";
+const TOGGLE_PIN_ACTION: &str = "toggle_pin";
 pub const CLEAR_HISTORY_ACTION: &str = "clear_history";
 /// Menu id of "Delete chat" / "Delete and leave" / "Leave group" / "Leave channel" (opens the
 /// confirmation box).
 pub const DELETE_CHAT_ACTION: &str = "delete_chat";
+/// Menu action id: "Select chats".
+pub const SELECT_CHATS_ACTION: &str = "select_chats";
+
+const ARCHIVE_SETTINGS_ACTION: &str = "archive_settings";
+const ARCHIVE_HINT_ACTION: &str = "archive_hint";
+const ARCHIVE_TO_MENU_ACTION: &str = "archive_to_menu";
+const ARCHIVE_MARK_READ_ACTION: &str = "archive_mark_read";
+/// `kMaxUnreadWithoutConfirmation` of `menu/menu_mark_as_read.cpp`.
+const MAX_UNREAD_WITHOUT_QUESTION: u32 = 1000;
+
+/// What the menu of the archive leads to outside of the list (`Filler::fillArchiveActions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveRequest {
+    /// "Archive settings".
+    Settings,
+    /// "How does it work?".
+    Hint,
+    /// "Mark all chats as read" with so much unread that it is asked about.
+    ConfirmRead,
+}
+
+impl ArchiveRequest {
+    /// What the row `action` of the menu asks for.
+    #[must_use]
+    pub fn of(action: &str, backend: &dyn DialogsBackend) -> Option<Self> {
+        match action {
+            ARCHIVE_SETTINGS_ACTION => Some(Self::Settings),
+            ARCHIVE_HINT_ACTION => Some(Self::Hint),
+            ARCHIVE_MARK_READ_ACTION
+                if backend.archive_unread_messages() > MAX_UNREAD_WITHOUT_QUESTION =>
+            {
+                Some(Self::ConfirmRead)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The end of each menu of the archive.
+#[must_use]
+pub fn archive_about_rows() -> [EntryMenuRow; 3] {
+    [
+        EntryMenuRow::ExpandedSeparator,
+        EntryMenuRow::action(
+            ARCHIVE_SETTINGS_ACTION,
+            tg_lang::tr::lng_context_archive_settings(),
+            Some(st::menu_icon_manage),
+        ),
+        EntryMenuRow::action(
+            ARCHIVE_HINT_ACTION,
+            tg_lang::tr::lng_context_archive_how_does_it_work(),
+            Some(st::menu_icon_faq),
+        ),
+    ]
+}
+
+/// The menu of the archive in the list and in the main menu (`Filler::fillArchiveActions`).
+#[must_use]
+pub fn archive_menu_rows(backend: &dyn DialogsBackend) -> Vec<EntryMenuRow> {
+    use tg_lang::tr;
+    let mut rows = Vec::new();
+    let in_menu = backend.archive_in_main_menu();
+    if !in_menu {
+        let collapsed = backend.archive_collapsed();
+        let (label, icon) = if collapsed {
+            (tr::lng_context_archive_expand(), st::menu_icon_expand)
+        } else {
+            (tr::lng_context_archive_collapse(), st::menu_icon_collapse)
+        };
+        let id = "archive_toggle_collapse";
+        rows.push(EntryMenuRow::action(id, label, Some(icon)));
+    }
+    let (label, icon) = if in_menu {
+        (
+            tr::lng_context_archive_to_list(),
+            st::menu_icon_from_main_menu,
+        )
+    } else {
+        (
+            tr::lng_context_archive_to_menu(),
+            st::menu_icon_to_main_menu,
+        )
+    };
+    rows.push(EntryMenuRow::action(
+        ARCHIVE_TO_MENU_ACTION,
+        label,
+        Some(icon),
+    ));
+    if backend
+        .archive_summary()
+        .is_some_and(|a| a.unread_count > 0)
+    {
+        let label = tr::lng_context_mark_read_all();
+        let icon = Some(st::menu_icon_mark_read);
+        rows.push(EntryMenuRow::action(ARCHIVE_MARK_READ_ACTION, label, icon));
+    }
+    rows.extend(archive_about_rows());
+    rows
+}
+
+/// Does what a row of [`archive_menu_rows`] says, unless it is an [`ArchiveRequest`]; a note.
+pub fn run_archive_action(action: &str, backend: &mut dyn DialogsBackend) -> Option<String> {
+    match action {
+        "archive_toggle_collapse" => {
+            let next = !backend.archive_collapsed();
+            backend.set_archive_collapsed(next);
+        }
+        ARCHIVE_TO_MENU_ACTION => {
+            let next = !backend.archive_in_main_menu();
+            backend.set_archive_in_main_menu(next);
+            return next.then(tg_lang::tr::lng_context_archive_to_menu_info);
+        }
+        ARCHIVE_MARK_READ_ACTION => backend.mark_archive_read(),
+        _ => {}
+    }
+    None
+}
 
 /// The chat-list `"Block user"` row (`Filler::fillContextMenuActions` adds it only for users who
 /// are not contacts; `Filler::addBlockUser` skips self, Replies and Verification Codes). The label
@@ -327,6 +457,8 @@ pub struct DialogsInnerWidget {
     /// Largest scroll offset of the last frame (content height minus viewport height).
     scroll_max_y: f32,
     pending_scroll_to_y: Option<f32>,
+    /// Room above the first row, for the suggestion card that lies over the list.
+    top_skip: f32,
     /// Animated video avatars of visible rows (`InnerWidget::_videoUserpics`).
     video_userpics: crate::dialogs::video_userpic::DialogVideoUserpicCache,
     /// Configured swipe / middle-click / hover quick action (`CoreSettings::quick_dialog_action`).
@@ -345,6 +477,10 @@ pub struct DialogsInnerWidget {
     list_cache: ListCache,
     /// Prepared text and geometry of the painted rows.
     row_text: RowTextCache,
+    /// The chosen chats ("Select chats").
+    pub selection: ChatSelection,
+    /// The time of the last frame.
+    last_time: f64,
 }
 
 impl Default for DialogsInnerWidget {
@@ -367,6 +503,7 @@ impl DialogsInnerWidget {
             scroll_offset_y: 0.0,
             scroll_max_y: 0.0,
             pending_scroll_to_y: None,
+            top_skip: 0.0,
             video_userpics: crate::dialogs::video_userpic::DialogVideoUserpicCache::new(),
             hidden_stories: crate::dialogs::list_cache::HiddenStories::default(),
             quick_dialog_action: QuickDialogAction::Disabled,
@@ -376,6 +513,8 @@ impl DialogsInnerWidget {
             reduced_motion: false,
             list_cache: ListCache::default(),
             row_text: RowTextCache::default(),
+            selection: ChatSelection::default(),
+            last_time: 0.0,
         }
     }
 
@@ -427,6 +566,11 @@ impl DialogsInnerWidget {
         self.scroll_offset_y
     }
 
+    /// Keeps `skip` px free above the first row (`placeholder` in `MountTopBarSuggestion`).
+    pub(crate) const fn set_top_skip(&mut self, skip: f32) {
+        self.top_skip = skip;
+    }
+
     /// Largest vertical scroll offset of the list on the last frame (`0` when it all fits).
     #[must_use]
     pub const fn scroll_max_y(&self) -> f32 {
@@ -473,6 +617,7 @@ impl DialogsInnerWidget {
             self.last_list = list;
             self.loaded_limit = DIALOGS_PAGE_SIZE;
             self.pinned_drag = None;
+            self.selection.reset();
             self.pending_scroll_to_y = Some(0.0);
         }
     }
@@ -524,6 +669,7 @@ impl DialogsInnerWidget {
         let colors = DialogColors::new(palette);
         let now = backend.current_time();
         let anim_time = ui.ctx().input(|i| i.time);
+        self.last_time = anim_time;
 
         // The archive row, the loaded rows and their heights: read from the backend only when
         // its version moved, the request changed or the last read got old.
@@ -540,6 +686,14 @@ impl DialogsInnerWidget {
         );
         self.row_text.begin_frame(ui.painter());
         let slice = &snapshot.slice;
+        let is_there = |peer| {
+            let archived = list == DialogListQuery::Archive;
+            let row = slice.has_more.then(|| backend.dialog_by_peer(peer));
+            row.flatten().is_some_and(|row| row.archived == archived)
+        };
+        self.selection
+            .sync(&slice.entries, slice.pinned_count, is_there);
+        let selects = self.selection.is_active();
         let archive_summary = snapshot.archive_summary.as_ref();
         let chats_loading = snapshot.chats_loading;
         let row_heights = snapshot.row_heights.as_slice();
@@ -560,6 +714,8 @@ impl DialogsInnerWidget {
         }
 
         let width = ui.available_width();
+        let top_skip = self.top_skip;
+        let card_bottom = ui.cursor().top() + top_skip;
         let mut scroll = ScrollArea::vertical()
             .id_salt(("tg_dialogs_inner_scroll", list))
             .auto_shrink([false, false]);
@@ -571,8 +727,11 @@ impl DialogsInnerWidget {
         let mut pending_quick_action: Option<PeerId> = None;
         let mut open_menu: Option<(ContextTarget, Pos2)> = None;
         let mut should_load_more = false;
+        let mut toggled: Option<(PeerId, bool)> = None;
+        let mut selection_menu: Option<Pos2> = None;
+        let mut drags_to: Option<(PeerId, f32)> = None;
         let quick_action_enabled =
-            !narrow && self.quick_dialog_action != QuickDialogAction::Disabled;
+            !narrow && !selects && self.quick_dialog_action != QuickDialogAction::Disabled;
         if let Some(ref mut swipe) = self.swipe_state {
             if !swipe.sample(anim_time) {
                 self.swipe_state = None;
@@ -583,11 +742,14 @@ impl DialogsInnerWidget {
 
         let output = scroll.show_viewport(ui, |ui, viewport| {
             self.scroll_offset_y = viewport.min.y;
+            // From here on `0` is the top of the first row.
+            let viewport = viewport.translate(Vec2::new(0.0, -top_skip));
             if slice.has_more && viewport.max.y + PRELOAD_BOTTOM_MARGIN >= total_content_h {
                 should_load_more = true;
             }
 
             if chats_loading {
+                ui.add_space(top_skip);
                 if !narrow {
                     paint_chats_list_loading(ui, width, &colors);
                 }
@@ -595,7 +757,7 @@ impl DialogsInnerWidget {
             }
             if slice.entries.is_empty() && archive_summary.is_none() {
                 if !narrow {
-                    ui.add_space(36.0);
+                    ui.add_space(top_skip + 36.0);
                     ui.vertical_centered(|ui| {
                         let empty_msg = match list {
                             DialogListQuery::Archive => strings::EMPTY_ARCHIVED_CHATS.to_owned(),
@@ -613,9 +775,11 @@ impl DialogsInnerWidget {
                 return;
             }
 
-            let (content_rect, _) =
-                ui.allocate_exact_size(Vec2::new(width, total_content_h.max(1.0)), Sense::hover());
-            let origin = content_rect.min;
+            let (content_rect, _) = ui.allocate_exact_size(
+                Vec2::new(width, (top_skip + total_content_h).max(1.0)),
+                Sense::hover(),
+            );
+            let origin = content_rect.min + Vec2::new(0.0, top_skip);
 
             // 1. Archive row at top of All Chats if visible in viewport.
             if let Some(summary) = archive_summary
@@ -654,12 +818,16 @@ impl DialogsInnerWidget {
                     palette,
                     &colors,
                 );
-                if resp.clicked() {
+                if resp.clicked() && !selects {
                     action = Some(InnerAction::OpenArchive);
                 }
                 if resp.secondary_clicked() {
                     let pos = resp.interact_pointer_pos().unwrap_or(arch_rect.center());
-                    open_menu = Some((ContextTarget::Archive, pos));
+                    if selects {
+                        selection_menu = Some(pos);
+                    } else {
+                        open_menu = Some((ContextTarget::Archive, pos));
+                    }
                 }
                 if narrow {
                     resp.on_hover_text(tg_lang::tr::lng_archived_name());
@@ -684,7 +852,7 @@ impl DialogsInnerWidget {
                 cursor_y += h;
 
                 let is_pinned_draggable =
-                    item.pinned && slice.pinned_count >= 2 && idx < slice.pinned_count;
+                    !selects && item.pinned && slice.pinned_count >= 2 && idx < slice.pinned_count;
                 let row_quick_label = if quick_action_enabled {
                     resolve_quick_dialog_label(
                         item,
@@ -696,7 +864,7 @@ impl DialogsInnerWidget {
                 };
                 let can_swipe_row =
                     quick_action_enabled && row_quick_label != QuickDialogActionLabel::Disabled;
-                let sense = if is_pinned_draggable || can_swipe_row {
+                let sense = if is_pinned_draggable || can_swipe_row || selects {
                     Sense::click_and_drag()
                 } else {
                     Sense::click()
@@ -723,6 +891,13 @@ impl DialogsInnerWidget {
                 });
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                if selects
+                    && resp.dragged_by(egui::PointerButton::Primary)
+                    && let Some(at) = resp.interact_pointer_pos()
+                {
+                    drags_to = Some((item.peer_id, at.y - origin.y));
                 }
 
                 // Disambiguate horizontal swipe quick-action vs vertical pinned reorder.
@@ -801,7 +976,10 @@ impl DialogsInnerWidget {
                     } else {
                         row_rect
                     };
-                    let row_pointer_over = ui.rect_contains_pointer(row_rect);
+                    let row_pointer_over = ui.rect_contains_pointer(Rect::from_min_max(
+                        Pos2::new(row_rect.left(), row_rect.top().max(card_bottom)),
+                        row_rect.max,
+                    ));
                     let paint_state = RowPaintState {
                         active: item.peer_id == active_peer,
                         selected: resp.hovered()
@@ -841,6 +1019,14 @@ impl DialogsInnerWidget {
                             show_folder_tags,
                         ),
                     );
+
+                    let photo = crate::dialogs::video_userpic::dialog_row_photo_rect(
+                        paint_row_rect,
+                        item,
+                        narrow,
+                        show_folder_tags,
+                    );
+                    self.selection.paint_mark(ui, photo, item.peer_id, &colors);
 
                     // Paint swipe strip when row is swiped left, or floating hover pill when hovered.
                     let mut quick_pill_clicked = false;
@@ -886,7 +1072,10 @@ impl DialogsInnerWidget {
 
                     let was_dragging =
                         self.pinned_drag.as_ref().is_some_and(|d| d.moved) || row_swipe.is_some();
-                    if resp.clicked() && !was_dragging && !quick_pill_clicked {
+                    let range = ui.input(|i| i.modifiers.shift);
+                    if resp.clicked() && (selects || range) && !quick_pill_clicked {
+                        toggled = Some((item.peer_id, range));
+                    } else if resp.clicked() && !was_dragging && !quick_pill_clicked {
                         if let Some(btn_r) = bot_btn_rect
                             && resp
                                 .interact_pointer_pos()
@@ -900,7 +1089,11 @@ impl DialogsInnerWidget {
                     }
                     if resp.secondary_clicked() {
                         let pos = resp.interact_pointer_pos().unwrap_or(row_rect.center());
-                        open_menu = Some((ContextTarget::Dialog(item.peer_id), pos));
+                        if selects {
+                            selection_menu = Some(pos);
+                        } else {
+                            open_menu = Some((ContextTarget::Dialog(item.peer_id), pos));
+                        }
                     }
                 }
 
@@ -948,6 +1141,34 @@ impl DialogsInnerWidget {
         self.scroll_offset_y = output.state.clamped_offset().y;
         self.scroll_max_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
 
+        // The wheel turns meanwhile, and the row can be out of the list then.
+        let (pointer, is_down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        if let Some(from) = self.selection.drag_from().filter(|_| is_down)
+            && let Some(at) = pointer
+        {
+            let top = output.inner_rect.top() - self.scroll_offset_y + top_skip;
+            drags_to = Some((from, at.y - top));
+        }
+        if let Some((from, y)) = drags_to {
+            let mut bottom = archive_h;
+            let under = row_heights.iter().position(|height| {
+                bottom += height;
+                y < bottom
+            });
+            let under = under.or(slice.entries.len().checked_sub(1));
+            if let Some(till) = under.and_then(|row| slice.entries.get(row)) {
+                self.selection.drag_to(from, till.peer_id, anim_time);
+            }
+        } else if self.selection.is_dragging() {
+            self.selection.end_drag();
+        }
+        if let Some((peer_id, range)) = toggled {
+            self.toggle_selected(&*backend, slice, peer_id, range, anim_time);
+        }
+        if let Some(at) = selection_menu {
+            self.selection.open_menu(ui.ctx(), at);
+        }
+
         // Commit any pinned swaps produced during drag.
         for (from, to) in pending_swaps {
             backend.reorder_pinned(list, from, to);
@@ -962,6 +1183,15 @@ impl DialogsInnerWidget {
                     peer_id,
                     just_clear: false,
                 });
+            } else if self.quick_dialog_action == QuickDialogAction::Pin
+                && let Some(refusal) = backend.pin_refusal(&[peer_id], list)
+            {
+                action = Some(InnerAction::Refused(refusal));
+            } else if self.quick_dialog_action == QuickDialogAction::Archive
+                && let Some(chats) = ArchivedChats::archive(backend, &[peer_id])
+            {
+                list_changed = true;
+                action = Some(InnerAction::Archived(chats));
             } else {
                 list_changed = true;
                 if let Some(toast) =
@@ -1009,6 +1239,23 @@ impl DialogsInnerWidget {
                     (target, triggered.as_str())
                 {
                     action = Some(InnerAction::OpenSelectTone(peer_id));
+                } else if let (ContextTarget::Dialog(peer_id), CREATE_FOLDER) =
+                    (target, triggered.as_str())
+                {
+                    action = Some(InnerAction::CreateFolder(peer_id));
+                } else if let (ContextTarget::Dialog(peer_id), TOGGLE_PIN_ACTION) =
+                    (target, triggered.as_str())
+                    && let Some(refusal) = backend.pin_refusal(&[peer_id], list)
+                {
+                    action = Some(InnerAction::Refused(refusal));
+                } else if let (ContextTarget::Dialog(peer_id), SELECT_CHATS_ACTION) =
+                    (target, triggered.as_str())
+                {
+                    self.toggle_selected(&*backend, slice, peer_id, false, anim_time);
+                } else if let (ContextTarget::Archive, Some(request)) =
+                    (target, ArchiveRequest::of(&triggered, &*backend))
+                {
+                    action = Some(InnerAction::Archive(request));
                 } else if let (
                     ContextTarget::Dialog(peer_id),
                     CLEAR_HISTORY_ACTION | DELETE_CHAT_ACTION,
@@ -1018,6 +1265,12 @@ impl DialogsInnerWidget {
                         peer_id,
                         just_clear: triggered == CLEAR_HISTORY_ACTION,
                     });
+                } else if let (ContextTarget::Dialog(peer), TOGGLE_ARCHIVE_ACTION) =
+                    (target, triggered.as_str())
+                    && let Some(chats) = ArchivedChats::archive(backend, &[peer])
+                {
+                    list_changed = true;
+                    action = Some(InnerAction::Archived(chats));
                 } else {
                     list_changed = true;
                     if let Some(toast) = execute_context_action(&triggered, target, backend, list) {
@@ -1035,6 +1288,46 @@ impl DialogsInnerWidget {
         }
 
         action
+    }
+
+    /// Chooses no chat any more (`InnerWidget::clearChatSelection`); `true`: some were chosen.
+    pub fn clear_selection(&mut self) -> bool {
+        let was_active = self.selection.is_active();
+        if was_active {
+            self.selection.clear(self.last_time);
+        }
+        was_active
+    }
+
+    /// Enter on the highlighted row while chats are chosen.
+    pub(super) fn toggle_by_key(
+        &mut self,
+        backend: &dyn DialogsBackend,
+        slice: &DialogSlice,
+        peer_id: PeerId,
+    ) {
+        self.toggle_selected(backend, slice, peer_id, false, self.last_time);
+    }
+
+    /// Something else changed the list.
+    pub fn reread_list(&mut self) {
+        self.list_cache.invalidate();
+    }
+
+    /// Chooses a chat of the list on screen or takes it back.
+    fn toggle_selected(
+        &mut self,
+        backend: &dyn DialogsBackend,
+        slice: &DialogSlice,
+        peer_id: PeerId,
+        range: bool,
+        now: f64,
+    ) {
+        if can_select(backend, peer_id) {
+            let rows = slice.entries.iter().map(|row| row.peer_id);
+            self.selection.begin(rows, slice.pinned_count);
+            self.selection.toggle(peer_id, range, now);
+        }
     }
 }
 
@@ -1116,29 +1409,7 @@ fn build_context_menu_rows(
     list: DialogListQuery,
 ) -> Vec<EntryMenuRow> {
     match target {
-        ContextTarget::Archive => {
-            let collapsed = backend.archive_collapsed();
-            vec![
-                EntryMenuRow::action(
-                    "archive_toggle_collapse",
-                    if collapsed {
-                        tg_lang::tr::lng_context_archive_expand()
-                    } else {
-                        tg_lang::tr::lng_context_archive_collapse()
-                    },
-                    Some(if collapsed {
-                        st::menu_icon_expand
-                    } else {
-                        st::menu_icon_collapse
-                    }),
-                ),
-                EntryMenuRow::action(
-                    "archive_mark_read",
-                    tg_lang::tr::lng_context_mark_read_all(),
-                    Some(st::menu_icon_mark_read),
-                ),
-            ]
-        }
+        ContextTarget::Archive => archive_menu_rows(backend),
         ContextTarget::Dialog(peer_id) => {
             let Some(item) = backend.dialog_by_peer(peer_id) else {
                 return Vec::new();
@@ -1168,7 +1439,7 @@ fn build_context_menu_rows(
             // `addToggleArchive` (`CanArchive`: never Saved Messages).
             if !is_saved {
                 rows.push(EntryMenuRow::action(
-                    "toggle_archive",
+                    TOGGLE_ARCHIVE_ACTION,
                     if item.archived {
                         tg_lang::tr::lng_archived_remove()
                     } else {
@@ -1190,7 +1461,7 @@ fn build_context_menu_rows(
                 .take(slice.pinned_count)
                 .any(|d| d.peer_id == peer_id);
             rows.push(EntryMenuRow::action(
-                "toggle_pin",
+                TOGGLE_PIN_ACTION,
                 if is_pinned_here {
                     tg_lang::tr::lng_context_unpin_from_top()
                 } else {
@@ -1261,6 +1532,7 @@ fn build_context_menu_rows(
                                 .then_some(st::media_player_menu_check),
                         )
                     })
+                    .chain(create_folder_row(backend))
                     .collect();
                 rows.push(EntryMenuRow::submenu(
                     tg_lang::tr::lng_filters_menu_add(),
@@ -1280,6 +1552,13 @@ fn build_context_menu_rows(
                     CLEAR_HISTORY_ACTION,
                     tg_lang::tr::lng_profile_clear_history(),
                     Some(st::menu_icon_clear),
+                ));
+            }
+            if can_select(backend, peer_id) {
+                rows.push(EntryMenuRow::action(
+                    SELECT_CHATS_ACTION,
+                    tg_lang::tr::lng_dialogs_select(),
+                    Some(st::menu_icon_select),
                 ));
             }
             // `addDeleteChat` (users: "Delete chat", basic groups: "Delete and leave") /
@@ -1320,22 +1599,7 @@ fn execute_context_action(
     list: DialogListQuery,
 ) -> Option<String> {
     match target {
-        ContextTarget::Archive => match action_id {
-            "archive_toggle_collapse" => {
-                let next = !backend.archive_collapsed();
-                backend.set_archive_collapsed(next);
-                Some(if next {
-                    strings::TOAST_ARCHIVE_COLLAPSED.to_owned()
-                } else {
-                    strings::TOAST_ARCHIVE_EXPANDED.to_owned()
-                })
-            }
-            "archive_mark_read" => {
-                backend.mark_archive_read();
-                Some(strings::TOAST_ARCHIVE_MARKED_READ.to_owned())
-            }
-            _ => None,
-        },
+        ContextTarget::Archive => run_archive_action(action_id, backend),
         ContextTarget::Dialog(peer_id) => {
             if let Some(fid_str) = action_id.strip_prefix("folder_toggle:")
                 && let Ok(fid_num) = fid_str.parse::<i32>()
@@ -1375,7 +1639,7 @@ fn execute_context_action(
                     Ok(_) => Some("Announcement hidden".to_owned()),
                     Err(err) => Some(tg_app_core::user_error::toast_error("promo", &err)),
                 },
-                "toggle_archive" => {
+                TOGGLE_ARCHIVE_ACTION => {
                     let archived = backend.toggle_archive(peer_id);
                     Some(if archived {
                         tg_lang::tr::lng_archived_added()
@@ -1383,7 +1647,7 @@ fn execute_context_action(
                         tg_lang::tr::lng_archived_removed()
                     })
                 }
-                "toggle_pin" => {
+                TOGGLE_PIN_ACTION => {
                     let pinned = backend.toggle_pin(peer_id, list);
                     Some(if pinned {
                         strings::TOAST_PINNED_TO_TOP.to_owned()

@@ -685,7 +685,7 @@ impl ActiveSession {
         if self.is_current() {
             loc.to_owned()
         } else {
-            format!("{loc}  ·  {}", self.active_time)
+            format!("{loc} \u{2022} {}", self.active_time)
         }
     }
 }
@@ -751,7 +751,7 @@ impl WebAuthorization {
             &self.region
         };
         if self.hash != 0 && !self.active_time.is_empty() {
-            format!("{loc}  ·  {}", self.active_time)
+            format!("{loc} \u{2022} {}", self.active_time)
         } else {
             loc.to_owned()
         }

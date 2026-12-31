@@ -167,6 +167,19 @@ impl LiveSession {
         }
     }
 
+    /// A list of texts of the app config (`AppConfig::get<std::vector<QString>>`).
+    pub(crate) fn config_texts(&self, key: &str) -> Option<Vec<String>> {
+        let Some(AppConfigValue::Array(list)) = self.config_value(key) else {
+            return None;
+        };
+        list.into_iter()
+            .map(|value| match value {
+                AppConfigValue::String(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A number of the app config, or `default`.
     pub(crate) fn config_number(&self, key: &str, default: f64) -> f64 {
         match self.config_value(key) {
@@ -197,7 +210,13 @@ pub fn start(live: &LiveSession) {
                 debug!("app config not loaded: {err}");
             }
             let limits = match rpc.invoke(&tg_tl::functions::help::GetConfig).await {
-                Ok(tl_enums::Config::Config(server)) => Some(revoke_limits(&server)),
+                Ok(tl_enums::Config::Config(server)) => {
+                    if let Some(bridge) = bridge.upgrade() {
+                        let quick = server.reactions_default.as_ref();
+                        crate::compose_extras::take_default_reaction(&bridge, quick);
+                    }
+                    Some(revoke_limits(&server))
+                }
                 Err(err) => {
                     debug!("server config not loaded: {err}");
                     None
@@ -218,6 +237,8 @@ pub fn start(live: &LiveSession) {
                 session.set_topics_min_members(topics_min_members(&config.values));
                 let mut changed = session.set_ignored_restriction_reasons(ignored);
                 changed |= session.set_premium_blocked(premium_blocked(&config.values));
+                changed |= session
+                    .set_shows_edit_dates(yes(&config.values, "message_primary_edited_date"));
                 drop(session);
                 if let Some(cache) = cache.upgrade()
                     && let Ok(mut cache) = cache.lock()

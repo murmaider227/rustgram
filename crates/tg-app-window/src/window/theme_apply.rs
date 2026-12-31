@@ -18,6 +18,7 @@ use tg_theme::{Color as ThemeColor, EmbeddedType, ToggleDecision};
 
 use tg_app_core::stand_in::settings::ShellSettings;
 use tg_app_core::themes::store::ThemeStore;
+use tg_app_settings::settings::theme_bridge::{core_color_to_theme, theme_to_core_embedded};
 use tg_app_settings::themes::{
     BackgroundConfig, ChatBackground, LoadedTheme, embedded_background, embedded_type_of,
 };
@@ -109,6 +110,9 @@ pub(super) struct ThemeFollow {
     source: SystemDarkSource,
     /// Last value read from the platform.
     platform_dark: Option<bool>,
+    platform_accent: Option<ThemeColor>,
+    /// The theme shows the accent color of the desktop and not its own.
+    shows_system_accent: bool,
     platform_read_at: Option<Instant>,
     pending: Option<PendingNightSwitch>,
     /// The chats were told the background of the theme once.
@@ -127,6 +131,8 @@ impl ThemeFollow {
             background_known: false,
             source: SystemDarkSource::Auto,
             platform_dark: None,
+            platform_accent: None,
+            shows_system_accent: false,
             platform_read_at: None,
             pending: None,
             repaint_generation: 0,
@@ -141,11 +147,15 @@ impl ThemeFollow {
                     return None;
                 }
                 let now = tg_app_core::clock::now();
-                let stale = self
-                    .platform_read_at
-                    .is_none_or(|at| now.saturating_duration_since(at) >= SYSTEM_DARK_POLL);
+                // On Linux the answer is in memory, and a change of it draws this frame.
+                let stale = cfg!(target_os = "linux")
+                    || self
+                        .platform_read_at
+                        .is_none_or(|at| now.saturating_duration_since(at) >= SYSTEM_DARK_POLL);
                 if stale {
                     self.platform_dark = tg_platform::system_info::is_dark_mode();
+                    self.platform_accent = tg_platform::system_info::system_accent_color()
+                        .map(|c| ThemeColor::rgb(c.r, c.g, c.b));
                     self.platform_read_at = Some(now);
                 }
                 self.platform_dark
@@ -514,6 +524,42 @@ impl WindowController {
         }
     }
 
+    /// `ColorizerForTheme` with `ChatBackground::applyAccentColor`: while the setting is on and the
+    /// desktop has an accent color, a built-in theme has that color; else its own.
+    pub(super) fn sync_system_accent(&mut self) {
+        let system = self.theme_follow.platform_accent;
+        self.main_widget.system_accent = system;
+        let Some(settings) = self.main_widget.settings() else {
+            return;
+        };
+        let core = &settings.core_settings;
+        let system = system.filter(|_| core.system_accent_color_enabled);
+        let shown = std::mem::replace(&mut self.theme_follow.shows_system_accent, system.is_some());
+        if system.is_none() && !shown {
+            return;
+        }
+        let kind = self.theme_manager.embedded_type();
+        let own = || core.themes_accent_colors.get(theme_to_core_embedded(kind));
+        let accent = system.or_else(|| own().map(core_color_to_theme));
+        let is_built_in = self.theme_follow.file_theme.is_none()
+            && self.theme_follow.trial.is_none()
+            && self.theme_manager.custom_palette().is_none();
+        if !is_built_in || self.theme_manager.accent() == accent {
+            return;
+        }
+        self.theme_manager.set_embedded(kind, accent);
+        self.theme_follow.background_change = Some(BackgroundChange {
+            of_theme: embedded_background(kind, accent),
+            choice: WallpaperChoice::Stay,
+        });
+    }
+
+    /// Sets the accent color of the desktop directly.
+    #[cfg(test)]
+    fn set_system_accent(&mut self, accent: Option<ThemeColor>) {
+        self.theme_follow.platform_accent = accent;
+    }
+
     /// Tells the shared chat wallpaper whether the app's theme is dark. The window owns this
     /// flag: the chat history is not painted while Settings covers it or no chat is open, and
     /// the wallpaper thumbnail in Chat settings must still follow the theme (TGB-2962).
@@ -697,6 +743,53 @@ mod tests {
             EmbeddedType::DayBlue
         );
         assert_eq!(restarted.theme_mode(), ThemeMode::Day);
+    }
+
+    /// "System accent color" of Chat settings: on, changed on the desktop, in the other theme, off.
+    #[test]
+    fn the_accent_color_of_the_desktop_is_followed_while_it_is_enabled() {
+        let (mut ctrl, _dir) = controller();
+        let blue = Some(ThemeColor::rgb(1, 2, 250));
+        let red = Some(ThemeColor::rgb(250, 2, 1));
+        let own_color = ThemeColor::rgb(9, 99, 9);
+        let own = Some(own_color);
+        let backend = ctrl.session_backend.create_settings_backend();
+        ctrl.main_widget.ensure_settings(backend);
+        let kind = ctrl.theme_manager.embedded_type();
+        let set = |ctrl: &mut WindowController, enabled| {
+            let core = &mut ctrl
+                .main_widget
+                .settings_mut()
+                .expect("settings")
+                .core_settings;
+            core.system_accent_color_enabled = enabled;
+            let color = tg_app_settings::settings::theme_bridge::theme_color_to_core;
+            let accents = &mut core.themes_accent_colors;
+            accents.set(theme_to_core_embedded(kind), color(own_color));
+        };
+        ctrl.apply_theme(kind, own);
+        ctrl.set_system_accent(blue);
+        set(&mut ctrl, false);
+        ctrl.sync_system_accent();
+        assert_eq!(ctrl.theme_manager.accent(), own, "off");
+        set(&mut ctrl, true);
+        ctrl.sync_system_accent();
+        assert_eq!(ctrl.theme_manager.accent(), blue);
+        ctrl.set_system_accent(red);
+        ctrl.sync_system_accent();
+        assert_eq!(ctrl.theme_manager.accent(), red);
+        ctrl.set_night_mode_and_keep(true);
+        ctrl.sync_system_accent();
+        assert_eq!(ctrl.theme_manager.accent(), red, "the night theme too");
+        ctrl.set_night_mode_and_keep(false);
+        ctrl.set_system_accent(None);
+        ctrl.sync_system_accent();
+        assert_eq!(ctrl.theme_manager.accent(), own, "the desktop has none");
+        ctrl.set_system_accent(blue);
+        ctrl.sync_system_accent();
+        set(&mut ctrl, false);
+        ctrl.sync_system_accent();
+        assert_eq!(ctrl.theme_manager.accent(), own, "off again");
     }
 
     #[test]

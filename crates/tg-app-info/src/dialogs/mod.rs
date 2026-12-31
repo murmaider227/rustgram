@@ -22,8 +22,11 @@ pub mod mock;
 pub mod mute_label;
 pub mod quick_action;
 pub mod search;
+mod search_empty;
 pub mod search_in_chat;
 pub mod search_snippet;
+pub mod selection;
+mod slider_tabs;
 pub mod strings;
 pub mod suggestions;
 #[cfg(test)]
@@ -32,6 +35,8 @@ mod tests;
 mod tests_bidi;
 #[cfg(test)]
 mod tests_frame_cache;
+#[cfg(test)]
+mod tests_selection;
 #[cfg(test)]
 mod tests_tgb2972_2946;
 pub mod video_userpic;

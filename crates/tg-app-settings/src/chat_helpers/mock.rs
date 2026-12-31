@@ -21,9 +21,10 @@ use tg_text::emoji as tg_emoji_db;
 
 use crate::chat_helpers::backend::{
     CLOUD_SEARCH_PAGE_LIMIT, ChatHelpersBackend, DefaultEmojiCatalog, DefaultEmojiCatalogKind,
-    DefaultTagReaction, DefaultTagReactionsResult, EmojiGroupInfo, GifCategory, GifItem,
-    InlineGifQueryHook, OLD_FEATURED_LOAD_LIMIT, OldFeaturedStickersPage, PaidReactionPrivacy,
-    SearchStickerSetsResult, SearchStickersPage, SearchStickersRequest, StickerMedia,
+    DefaultTagReaction, DefaultTagReactionsResult, EmojiGroupInfo, GIF_SEARCH_EMOJI, GifCategory,
+    GifItem, InlineGifQueryHook, OLD_FEATURED_LOAD_LIMIT, OldFeaturedStickersPage,
+    PaidReactionPrivacy, SearchStickerSetsResult, SearchStickersPage, SearchStickersRequest,
+    StickerMedia,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -1163,44 +1164,9 @@ impl ChatHelpersBackend for MockChatHelpersBackend {
     }
 
     fn gif_categories(&self) -> Vec<GifCategory> {
-        vec![
-            GifCategory {
-                id: "recent".into(),
-                emoji: String::new(),
-                label: "Saved GIFs".into(),
-                query: String::new(),
-            },
-            GifCategory {
-                id: "trending".into(),
-                emoji: "🔥".into(),
-                label: "Trending".into(),
-                query: "trending".into(),
-            },
-            GifCategory {
-                id: "joy".into(),
-                emoji: "😂".into(),
-                label: "Funny".into(),
-                query: "😂".into(),
-            },
-            GifCategory {
-                id: "love".into(),
-                emoji: "❤️".into(),
-                label: "Love".into(),
-                query: "❤️".into(),
-            },
-            GifCategory {
-                id: "thumbs".into(),
-                emoji: "👍".into(),
-                label: "Agree".into(),
-                query: "👍".into(),
-            },
-            GifCategory {
-                id: "party".into(),
-                emoji: "🎉".into(),
-                label: "Celebrate".into(),
-                query: "🎉".into(),
-            },
-        ]
+        std::iter::once(GifCategory::recent())
+            .chain(GIF_SEARCH_EMOJI.map(GifCategory::of_emoji))
+            .collect()
     }
 
     fn search_gifs(&self, query: &str) -> Vec<GifItem> {

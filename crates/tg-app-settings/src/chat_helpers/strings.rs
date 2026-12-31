@@ -2,9 +2,6 @@
 //!
 //! All standard Telegram Desktop labels live in `tg_lang::tr::*`.
 
-/// Short badge text painted on GIF mosaic tiles when not hovered.
-pub const GIF_BADGE: &str = "GIF";
-
 /// Inline-bot prefix badge shown in the GIF search field.
 pub const INLINE_GIF_BOT_PREFIX: &str = "@gif";
 

@@ -1283,6 +1283,7 @@ impl LiveSession {
             total_voters: 0,
             explanation: quiz_explanation(&request),
             sending: Vec::new(),
+            ..Default::default()
         };
         let mut stored_extras = extras.clone();
         stored_extras.option_bytes = (0..request.options.len()).map(|i| vec![i as u8]).collect();
@@ -1400,6 +1401,7 @@ impl LiveSession {
                     total_voters: 0,
                     explanation: None,
                     sending: Vec::new(),
+                    ..Default::default()
                 },
             )),
             service: None,

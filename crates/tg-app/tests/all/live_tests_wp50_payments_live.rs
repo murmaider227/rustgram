@@ -576,6 +576,7 @@ fn wp50_checkout_3ds_webview_handoff_completion_and_cancel() {
     // Render in egui_kittest and verify zero "Placeholder" strings appear.
     let palette = Palette::day();
     let mut harness = Harness::builder()
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .with_size(Vec2::new(720.0, 620.0))
         .build_ui_state(
             move |ui, state: &mut (CheckoutView, LiveSession)| {
@@ -694,6 +695,7 @@ fn wp50_stars_subscription_cancel_and_renew_via_live_rpc() {
 
     let palette = Palette::day();
     let mut harness = Harness::builder()
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .with_size(Vec2::new(720.0, 720.0))
         .build_ui_state(
             move |ui, state: &mut (StarsView, LiveSession)| {
@@ -824,6 +826,7 @@ fn wp50_premium_subscribe_preview_and_boost_channel_confirm() {
 
     let palette = Palette::day();
     let mut prem_harness = Harness::builder()
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .with_size(Vec2::new(760.0, 760.0))
         .allow_missing_glyphs()
         .build_ui_state(
@@ -943,6 +946,7 @@ fn wp50_premium_subscribe_preview_and_boost_channel_confirm() {
     let boosts_view = BoostsGiveawaysView::new(boosts_bundle);
 
     let mut boost_harness = Harness::builder()
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .with_size(Vec2::new(760.0, 760.0))
         .build_ui_state(
             move |ui, state: &mut (BoostsGiveawaysView, LiveSession)| {
@@ -1053,6 +1057,7 @@ fn wp50_auction_bid_giveaway_confirm_and_placeholder_cleanup() {
 
     let palette = Palette::day();
     let mut auction_harness = Harness::builder()
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .with_size(Vec2::new(720.0, 720.0))
         .build_ui_state(
             move |ui, state: &mut (AuctionsView, LiveSession)| {
@@ -1152,6 +1157,7 @@ fn wp50_auction_bid_giveaway_confirm_and_placeholder_cleanup() {
     assert!(draft.validate(now, &Default::default()).is_ok());
 
     let mut gw_harness = Harness::builder()
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .with_size(Vec2::new(720.0, 720.0))
         .build_ui_state(
             move |ui, state: &mut (CreateGiveawayPanel, LiveSession)| {

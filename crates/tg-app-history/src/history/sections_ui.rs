@@ -1551,28 +1551,7 @@ impl ForumTopicsWidget {
     }
 }
 
-/// Paints the emoji `icon` of a topic: an emoji, or the number of a custom one. `false` when it is
-/// not there (yet): the topic keeps its bubble with a letter
-/// (`ForumTopic::validateDefaultIcon`).
-fn paint_topic_emoji(
-    painter: &egui::Painter,
-    ctx: &egui::Context,
-    emoji_cache: &mut EmojiTextureCache,
-    icon: &str,
-    rect: Rect,
-    colors: &HistoryColors,
-) -> bool {
-    if icon.chars().all(|c| c.is_ascii_digit()) {
-        let now = ctx.input(|i| i.time);
-        let look = tg_ui::custom_emoji::CustomEmojiPaintContext::playing(now, colors.text_fg);
-        return tg_ui::custom_emoji::has_registered_custom_emoji(icon)
-            && tg_ui::custom_emoji::paint_registered_custom_emoji(ctx, painter, icon, rect, look);
-    }
-    emoji_cache.paint_emoji_str(painter, ctx, icon, rect, Color32::WHITE)
-}
-
-/// Paints a tdesktop forum topic icon (`#` for General, custom emoji sprite, or colored speech
-/// bubble + first non-emoji letter).
+/// [`tg_app_info::info::topic_icon::paint_forum_topic_icon`] in the colors of a chat.
 pub fn paint_forum_topic_icon(
     painter: &egui::Painter,
     ctx: &egui::Context,
@@ -1581,43 +1560,19 @@ pub fn paint_forum_topic_icon(
     rect: Rect,
     colors: &HistoryColors,
 ) {
-    if topic.is_general {
-        painter.circle_filled(rect.center(), rect.width() * 0.48, colors.bar_bg_over);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "#",
-            FontId::proportional(20.0),
-            colors.sub_text_fg,
-        );
-        return;
-    }
-    if let Some(icon) = &topic.custom_emoji
-        && paint_topic_emoji(painter, ctx, emoji_cache, icon, rect.shrink(2.0), colors)
-    {
-        return;
-    }
-    let [r, g, b] = topic.icon_rgb();
-    let fill = Color32::from_rgb(r, g, b);
-    let body = rect.shrink(2.0);
-    // Speech-bubble style forum topic icon matching `:/gui/topic_icons/*.svg`
-    painter.rect_filled(body, CornerRadius::same(11), fill);
-    let tail = vec![
-        Pos2::new(body.left() + 6.0, body.bottom() - 2.0),
-        Pos2::new(body.left() + 2.0, body.bottom() + 4.0),
-        Pos2::new(body.left() + 13.0, body.bottom() - 1.0),
-    ];
-    painter.add(Shape::convex_polygon(tail, fill, Stroke::NONE));
-
-    if let Some(letter) = extract_non_emoji_letter(&topic.title) {
-        painter.text(
-            body.center(),
-            Align2::CENTER_CENTER,
-            letter,
-            FontId::proportional(15.0),
-            Color32::WHITE,
-        );
-    }
+    let look = tg_app_info::info::topic_icon::TopicIconColors {
+        text: colors.text_fg,
+        general: colors.sub_text_fg,
+        general_bg: colors.bar_bg_over,
+    };
+    tg_app_info::info::topic_icon::paint_forum_topic_icon(
+        painter,
+        ctx,
+        emoji_cache,
+        topic,
+        rect,
+        look,
+    );
 }
 
 /// One forum topic: its messages, closed-topic protection, and the [`SubsectionTabsWidget`]
@@ -2170,11 +2125,7 @@ impl AdminLogSectionWidget {
                 .fixed_pos(screen.min)
                 .show(ui.ctx(), |ui| {
                     let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                    ui.painter().rect_filled(
-                        r,
-                        CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                    );
+                    tg_ui::dim::dim(ui.painter(), r, 1.0);
                 });
 
             egui::Area::new(Id::unique("tg_admin_log_filter_modal"))
@@ -3280,7 +3231,14 @@ impl SubsectionTabsWidget {
             return;
         }
         if let Some(ref em) = item.custom_emoji
-            && paint_topic_emoji(painter, ctx, &mut self.emoji_cache, em, icon_rect, colors)
+            && tg_app_info::info::topic_icon::paint_topic_emoji(
+                painter,
+                ctx,
+                &mut self.emoji_cache,
+                em,
+                icon_rect,
+                colors.text_fg,
+            )
         {
             return;
         }

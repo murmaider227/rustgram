@@ -365,8 +365,7 @@ pub fn show_bot_modal_box(
     let mut outcome = None;
 
     // Dimmed backdrop
-    ui.painter()
-        .rect_filled(bounds, CornerRadius::ZERO, palette.layer_backdrop);
+    tg_ui::dim::dim(ui.painter(), bounds, 1.0);
 
     let box_w: f32 = match modal {
         BotModalBox::ShareGameScore { .. } | BotModalBox::RequestPeer { .. } => 410.0,

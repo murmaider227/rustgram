@@ -8,6 +8,7 @@ use egui::{
     Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, Vec2,
 };
 use image::RgbaImage;
+use tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoMode;
 use tg_editor::{
     CropController, CropCursor, CropMode, CropPreset, CropType, EditorData, EditorError,
     PhotoModifications, PointF, Rect as EdRect, Size as EdSize, SizeF, finalize_profile_photo,
@@ -39,8 +40,17 @@ pub struct PhotoCropBoxState {
     texture: Option<TextureHandle>,
     /// Last applied canvas transform parameters to avoid redundant resets.
     last_canvas_size: Option<(i32, i32, i32, bool)>,
+    /// The photo is for a contact, not of the peer itself.
+    contact: Option<ContactPhoto>,
     /// Error message if crop/export fails.
     pub error: Option<String>,
+}
+
+/// What a photo for a contact is for (`Editor::EditorData::about` and `confirm`).
+#[derive(Debug, Clone)]
+struct ContactPhoto {
+    mode: ContactProfilePhotoMode,
+    about: String,
 }
 
 impl std::fmt::Debug for PhotoCropBoxState {
@@ -86,6 +96,7 @@ impl PhotoCropBoxState {
             preset: CropPreset::Square,
             texture: None,
             last_canvas_size: None,
+            contact: None,
             error: None,
         })
     }
@@ -103,9 +114,15 @@ impl PhotoCropBoxState {
 
     /// Opens the image file `path` for cropping.
     pub fn from_file(title: impl Into<String>, path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|_| tr::lng_bad_photo())?;
+        Self::from_bytes(title, &bytes)
+    }
+
+    /// Opens a picture for cropping, given as the bytes of its file.
+    pub fn from_bytes(title: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
         use image::ImageDecoder;
-        let image = image::ImageReader::open(path)
-            .and_then(image::ImageReader::with_guessed_format)
+        let image = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
             .ok()
             .and_then(|reader| {
                 // Phones store the picture as the sensor saw it and note how to turn it.
@@ -160,10 +177,26 @@ impl PhotoCropBoxState {
                     preset: CropPreset::Square,
                     texture: None,
                     last_canvas_size: None,
+                    contact: None,
                     error: None,
                 }
             }
         }
+    }
+
+    /// Makes it a photo that is suggested to `name`, or one of them only the own account sees.
+    pub fn set_contact(&mut self, mode: ContactProfilePhotoMode, name: &str) {
+        let about = match mode {
+            ContactProfilePhotoMode::Suggest => tr::lng_profile_suggest_sure(name),
+            ContactProfilePhotoMode::Save => tr::lng_profile_set_personal_sure(name),
+        };
+        self.contact = Some(ContactPhoto { mode, about });
+    }
+
+    /// How the photo goes to a contact; `None` when it is of the peer itself.
+    #[must_use]
+    pub fn contact_mode(&self) -> Option<ContactProfilePhotoMode> {
+        self.contact.as_ref().map(|contact| contact.mode)
     }
 
     /// Rotates the photo clockwise by 90 degrees via `PhotoModifications::rotate_90_cw`.
@@ -221,11 +254,26 @@ impl PhotoCropBoxState {
                 tr::lng_profile_photo_reset_button(),
             ))
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-            .add_button(BoxButton::default_btn("save", tr::lng_settings_save()))
+            .add_button(BoxButton::default_btn(
+                "save",
+                match self.contact_mode() {
+                    Some(ContactProfilePhotoMode::Suggest) => tr::lng_profile_suggest_button(),
+                    Some(ContactProfilePhotoMode::Save) => tr::lng_profile_set_photo_button(),
+                    None => tr::lng_settings_save(),
+                },
+            ))
     }
 
     /// Renders the interactive crop canvas, handle dragging, and transform controls.
     pub fn show_body(&mut self, ui: &mut Ui, colors: &dyn Colors) {
+        if let Some(contact) = &self.contact {
+            ui.label(
+                egui::RichText::new(&contact.about)
+                    .font(font_id_from_style(st::box_text_font))
+                    .color(colors.color("boxTextFg")),
+            );
+            ui.add_space(10.0);
+        }
         let canvas_w = ui.available_width().max(260.0);
         let canvas_h = 260.0;
         let (canvas_rect, resp) =

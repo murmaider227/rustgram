@@ -416,6 +416,36 @@ fn a_video_that_waits_for_data_is_paused_by_a_call() {
     assert!(!state(overlay).1, "and goes on after it");
 }
 
+/// A picture that is read in a moment does not flash «Loading…» after the one before it.
+#[test]
+fn the_picture_before_stays_until_the_next_one_is_read() {
+    let items = (1..=2).map(|id| item(id, MediaItemKind::Photo)).collect();
+    let window = Window::new(items, vec![]);
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    harness.step();
+    window.0.open.store(false, Ordering::Release);
+    let says_loading = |harness: &Harness<'_, Viewer>| {
+        let words = tg_lang::tr::lng_contacts_loading();
+        harness.output().shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == words),
+        )
+    };
+    let now = harness.state().now_ms;
+    assert!(harness.state_mut().overlay.navigate(&window, 1, now));
+    harness.step();
+    assert!(harness.state().overlay.is_loading() && !says_loading(&harness));
+    // One that takes long says so.
+    for _ in 0..30 {
+        harness.step();
+    }
+    assert!(harness.state().overlay.is_loading() && says_loading(&harness));
+    window.0.open.store(true, Ordering::Release);
+    step_until(&mut harness, "the next photo", |v| !v.overlay.is_loading());
+    assert!(harness.state().overlay.held.is_none());
+}
+
 /// The small pictures go with the viewer, and one that did not come is asked for the next time.
 #[test]
 fn a_closed_viewer_keeps_no_pictures_of_the_album() {

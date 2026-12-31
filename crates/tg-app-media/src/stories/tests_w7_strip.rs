@@ -211,9 +211,12 @@ fn add_story_button_sits_at_the_right_end_of_the_search_field_and_opens_the_comp
     let mut strip = StoriesStrip::new();
     let frame = run_frame(&ctx, &mut strip, &store, &backend, Vec::new());
     // `updateAddStoryPosition`: 26 x 26, `dialogsAddStoryRight` = 4 px from the field's right
-    // edge, centred vertically.
+    // edge, centred vertically on a whole pixel.
     let expected = Rect::from_min_size(
-        Pos2::new(field().right() - 4.0 - 26.0, field().center().y - 13.0),
+        Pos2::new(
+            field().right() - 4.0 - 26.0,
+            field().top() + ((field().height() - 26.0) / 2.0).floor(),
+        ),
         Vec2::splat(26.0),
     );
     assert_eq!(frame.add_story_rect, Some(expected));
@@ -472,7 +475,8 @@ fn click_tooltip_shows_until_the_strip_is_clicked() {
         frame.pixels[below.y as usize * frame.width + below.x as usize]
     };
     let with_tooltip = shot(&mut strip);
-    assert!(pixel(&with_tooltip)[0] < 120, "{:?}", pixel(&with_tooltip));
+    // It fades in, so the first frame has only some of it.
+    assert_ne!(pixel(&with_tooltip), [255, 255, 255, 255]);
 
     let actions = click(&ctx, &mut strip, &store, &backend, small.center());
     assert!(

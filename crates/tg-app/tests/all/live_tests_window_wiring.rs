@@ -1526,7 +1526,11 @@ fn checklist_channel_dms_and_folder_invite_export_work_in_demo_and_live_mode() {
             std::thread::sleep(Duration::from_millis(15));
         }
         harness.step();
-        harness.get_by_label("Export Invite Link: Work").click();
+        harness.get_by_label("Edit Folder: Work").click_secondary();
+        harness.run_steps(3);
+        harness
+            .get_by_label(&tg_lang::tr::lng_group_invite_copy())
+            .click();
         harness.step();
         harness.step();
         let exported = harness
@@ -1683,7 +1687,11 @@ fn checklist_channel_dms_and_folder_invite_export_work_in_demo_and_live_mode() {
             std::thread::sleep(Duration::from_millis(15));
         }
         harness.step();
-        harness.get_by_label("Export Invite Link: Work").click();
+        harness.get_by_label("Edit Folder: Work").click_secondary();
+        harness.run_steps(3);
+        harness
+            .get_by_label(&tg_lang::tr::lng_group_invite_copy())
+            .click();
         harness.step();
         harness.step();
         assert_eq!(

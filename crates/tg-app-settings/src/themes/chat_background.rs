@@ -43,6 +43,7 @@ use tg_theme::{
     generate_gradient, prepare_blurred_background, prepare_image_for_tiled,
     preprocess_background_image, theme_adjusted_color,
 };
+use tg_ui::tg_style::st;
 use tg_ui::theme::theme_color_to_egui;
 
 /// Default render dimension for cached gradient/pattern chat background textures.
@@ -1287,15 +1288,59 @@ impl ChatBackground {
     /// Paints a scaled-down preview of the global background (as it looks in a chat area of
     /// `area_side` x `area_side` points) into `rect` (`BackgroundRow` thumbnail).
     pub fn paint_thumbnail(&mut self, ui: &mut Ui, rect: Rect, area_side: f32) {
-        let cfg = self.global_config().clone();
-        if cfg.custom_image.is_none() && cfg.wallpaper.is_pattern() && cfg.has_real_pattern() {
-            let side = (area_side.clamp(64.0, MAX_PATTERN_RENDER_SIDE) / 16.0).ceil() as u32 * 16;
-            let (tex, exact) = self.texture_for_config_sized(ui.ctx(), &cfg, side, side);
-            ui.painter()
-                .image(tex.id(), rect, sized_uv(rect, &tex, exact), Color32::WHITE);
-        } else {
-            self.paint_config(ui, rect, &cfg, self.dark_mode);
+        let config = self.global_config().clone();
+        let is_drawn = config.custom_image.is_none()
+            && config.wallpaper.is_pattern()
+            && config.has_real_pattern();
+        let radius = CornerRadius::same(st::round_radius_small.scaled() as u8);
+        if !is_drawn {
+            self.paint_config(ui, rect, &config, self.dark_mode);
+            return;
         }
+        let scale = ui.ctx().pixels_per_point();
+        let side = (rect.width() * scale).round().max(1.0) as u32;
+        let area = (area_side.clamp(64.0, MAX_PATTERN_RENDER_SIDE) * scale).round() as u32;
+        // No wallpaper is turned by this much: the key is of the thumbnail alone.
+        const THUMBNAIL: i32 = i32::MIN;
+        let key = config.cache_key(THUMBNAIL, side, area, self.dark_mode);
+        let texture = self.cached_texture(&key).unwrap_or_else(|| {
+            let image = self.thumbnail_image(&config, side, area);
+            let texture = self.upload_sized(ui.ctx(), rgba_to_color_image(&image));
+            self.insert_texture(key, texture.clone(), true, &config);
+            texture
+        });
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE);
+        ui.painter().add(shape.with_texture(texture.id(), uv));
+    }
+
+    /// `BackgroundRow::updateImage`: all of the gradient in a square of `side` pixels, and over
+    /// it the middle of the pattern, as large as in a chat `area` pixels high.
+    fn thumbnail_image(&mut self, config: &BackgroundConfig, side: u32, area: u32) -> RgbaImage {
+        let area = area.max(side);
+        let colors = if config.wallpaper.background_colors.is_empty() {
+            vec![DEFAULT_BACKGROUND_COLOR]
+        } else {
+            config.wallpaper.background_colors.clone()
+        };
+        let turn = compute_real_rotation(colors.len(), config.wallpaper.rotation, 0);
+        let mut result = generate_gradient(side, side, &colors, turn, 1.0);
+        let chat = self.render_image(config, area, area, 0);
+        let plain = generate_gradient(area, area, &colors, turn, 1.0);
+        let skip = (area - side) / 2;
+        for (x, y, pixel) in result.enumerate_pixels_mut() {
+            let drawn = chat.get_pixel_checked(x + skip, y + skip);
+            let under = plain.get_pixel_checked(x + skip, y + skip);
+            let (Some(drawn), Some(under)) = (drawn, under) else {
+                continue;
+            };
+            for channel in 0..3 {
+                let change = i16::from(drawn[channel]) - i16::from(under[channel]);
+                let value = i16::from(pixel[channel]) + change;
+                pixel[channel] = value.clamp(0, 255) as u8;
+            }
+        }
+        result
     }
 
     /// Paints the active chat background for `peer_id` into `rect`.

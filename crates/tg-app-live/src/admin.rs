@@ -693,14 +693,20 @@ pub(crate) fn update_admin_rights(
         let upd = invoke_rpc(live, req)?;
         let _ = apply_updates_users_chats(live, &upd);
     } else if let Some(chat_id) = to_data_peer(peer_id).to_chat() {
-        let _ = invoke_rpc(
-            live,
-            tl_fns::messages::EditChatAdmin {
-                chat_id: chat_id.0 as i64,
-                user_id: target_user,
-                is_admin: !rights.is_empty(),
-            },
-        )?;
+        let request = || tl_fns::messages::EditChatAdmin {
+            chat_id: chat_id.0 as i64,
+            user_id: target_user.clone(),
+            is_admin: !rights.is_empty(),
+        };
+        // `SaveChatAdmin`: who is no member yet is added, and asked for once more.
+        match invoke_rpc(live, request()) {
+            Ok(_) => {}
+            Err(error) if !rights.is_empty() && error.contains("USER_NOT_PARTICIPANT") => {
+                add_members(live, peer_id, &[user_id])?;
+                let _ = invoke_rpc(live, request())?;
+            }
+            Err(error) => return Err(error),
+        }
         // `SaveMemberRank`, after the server took the administrator.
         let rank = if rights.is_empty() {
             ""

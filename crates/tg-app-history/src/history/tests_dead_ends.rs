@@ -106,22 +106,82 @@ fn a_profile_button_of_a_bot_opens_the_profile() {
 }
 
 #[test]
-fn mute_under_a_channel_is_a_button() {
+fn the_button_under_a_channel_has_the_notifications_in_its_menu() {
     let mut harness = open(CHANNEL);
     let muted = |h: &Harness<'static, Chat>| {
         let info = h.state().store.peer_info(CHANNEL).expect("channel");
         info.summary.muted
     };
     let before = muted(&harness);
-    let label = if before {
-        "UNMUTE CHANNEL"
+    let added = tg_lang::tr::lng_channel_added_to_chats().to_uppercase();
+    harness.get_by_label(&added).click();
+    harness.step();
+    harness.step();
+    assert_eq!(muted(&harness), before, "the button only opens the menu");
+    let row = if before {
+        tg_lang::tr::lng_channel_notify()
     } else {
-        "MUTE CHANNEL"
+        tg_lang::tr::lng_channel_do_not_notify()
     };
-    harness.get_by_label(label).click();
+    harness.get_by_label(&row).click();
     harness.step();
     harness.step();
     assert_eq!(muted(&harness), !before);
+}
+
+fn press(harness: &mut Harness<'static, Chat>, label: &str) {
+    harness.get_by_label(label).click();
+    harness.step();
+    harness.step();
+}
+
+#[test]
+fn a_joined_channel_is_archived_and_removed_from_chats_in_its_menu() {
+    use tg_app_core::history::peer_menu::ChannelMove;
+    use tg_lang::tr;
+
+    let mut harness = open(CHANNEL);
+    let added = tr::lng_channel_added_to_chats().to_uppercase();
+    press(&mut harness, &added);
+    press(&mut harness, &tr::lng_archived_add());
+    let archive = HistoryAction::ToggleArchive(CHANNEL);
+    assert!(harness.state().actions.contains(&archive));
+    harness.state_mut().store.ext.archived.insert(CHANNEL);
+    press(&mut harness, &added);
+    assert!(harness.query_by_label(&tr::lng_archived_add()).is_none());
+    press(&mut harness, &tr::lng_channel_remove_from_chats());
+    let moved = (CHANNEL, ChannelMove::OutOfChats);
+    assert_eq!(harness.state().store.ext.channel_moves, [moved]);
+    // The channel is only in News now, and may come back.
+    press(
+        &mut harness,
+        &tr::lng_channel_added_to_news().to_uppercase(),
+    );
+    press(&mut harness, &tr::lng_channel_add_to_chats());
+    assert!(harness.query_by_label(&added).is_some());
+    // The window asks before a private one is left.
+    press(&mut harness, &added);
+    press(&mut harness, &tr::lng_channel_remove_from_chats());
+    let news = tr::lng_channel_added_to_news().to_uppercase();
+    press(&mut harness, &news);
+    press(&mut harness, &tr::lng_channel_remove_from_news());
+    let leave = HistoryAction::LeaveNews(CHANNEL);
+    assert!(harness.state().actions.contains(&leave));
+}
+
+#[test]
+fn the_gift_beside_the_button_is_only_where_gifts_are_taken() {
+    let gift = tg_lang::tr::lng_gift_channel_title();
+    let mut harness = open(CHANNEL);
+    assert!(harness.query_by_label(&gift).is_none());
+    harness.state_mut().store.ext.takes_gifts = true;
+    harness.step();
+    press(&mut harness, &gift);
+    let wanted = HistoryAction::PeerMenu {
+        peer_id: CHANNEL,
+        command: super::peer_menu::PeerMenuCommand::SendGift,
+    };
+    assert!(harness.state().actions.contains(&wanted));
 }
 
 #[test]

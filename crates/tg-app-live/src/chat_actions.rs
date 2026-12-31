@@ -421,7 +421,7 @@ impl LiveSession {
                 let gone = change
                     .message
                     .is_some_and(|id| self.read_session(|s| s.message(id).is_none()));
-                if !gone {
+                if !gone && error != crate::removal_hold::TAKEN_BACK {
                     self.background_failures.add(BackgroundFailure::Action {
                         action: change.action,
                         error,

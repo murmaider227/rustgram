@@ -98,7 +98,7 @@ fn checklist() -> MessageMedia {
 }
 
 /// A group with a text, polls and a checklist, on a server that takes everything it is asked.
-fn chat() -> (FakeRpcClient, LiveSession) {
+pub(super) fn chat() -> (FakeRpcClient, LiveSession) {
     let peer = tl_enums::Peer::Channel(tl_types::PeerChannel { channel_id: 700 });
     let texts = (TEXT.0..=VOTED.0)
         .map(|id| tl_message(id, peer.clone(), PEER_ID, "text", None))
@@ -124,11 +124,11 @@ fn chat() -> (FakeRpcClient, LiveSession) {
     (rpc, live)
 }
 
-fn person(id: u64) -> DataPeerId {
+pub(super) fn person(id: u64) -> DataPeerId {
     DataPeerId::from_user(tg_data::UserId(id))
 }
 
-fn ui(peer: DataPeerId) -> PeerId {
+pub(super) fn ui(peer: DataPeerId) -> PeerId {
     PeerId(peer.0)
 }
 
@@ -174,7 +174,7 @@ fn set_up_chat_list(live: &LiveSession) {
 }
 
 /// What the chat list shows, and the marks of its chats.
-fn chat_list(live: &LiveSession) -> String {
+pub(super) fn chat_list(live: &LiveSession) -> String {
     live.read_session(|s| {
         let chat = |peer: DataPeerId| {
             let h = s.history(peer).expect("history");
@@ -512,12 +512,12 @@ fn hide(live: &mut LiveSession, hide: bool) {
     assert_eq!(done, Ok(true));
 }
 
-fn asked(rpc: &FakeRpcClient, request: u32) -> usize {
+pub(super) fn asked(rpc: &FakeRpcClient, request: u32) -> usize {
     let all = rpc.constructors();
     all.into_iter().filter(|&ctor| ctor == request).count()
 }
 
-fn failures(live: &mut LiveSession) -> Vec<BackgroundFailure> {
+pub(super) fn failures(live: &mut LiveSession) -> Vec<BackgroundFailure> {
     assert!(live.wait_chat_actions(SOON), "the server answered");
     live.take_background_failures()
 }
@@ -1238,6 +1238,56 @@ fn a_refused_change_of_a_folder_keeps_what_another_device_changed() {
     let all = BTreeSet::from([data_group(), person(5_555), other]);
     assert_eq!((now.always, now.pinned), (all, vec![other]));
     assert!(now.never.is_empty());
+}
+
+/// `PinnedLimitReached`, `Selection::pin` and `FindWastedPin`.
+#[test]
+fn chats_over_the_limit_of_pins_are_refused_before_the_server_is_asked() {
+    use tg_app_core::user_error::{LimitBoxKind, PinsPlace};
+    let (rpc, mut live) = chat();
+    let limit = |live: &LiveSession, key: &str, limit: f64| {
+        let value = tg_api::AppConfigValue::Number(limit);
+        let mut cache = live.cache.lock().expect("cache");
+        cache.app_config.insert(key.to_owned(), value);
+    };
+    let place = |refusal: Option<LimitBoxKind>| match refusal {
+        Some(LimitBoxKind::Pins(pins)) => Some((pins.place, pins.ordinary, pins.taken)),
+        None => None,
+        other => panic!("{other:?}"),
+    };
+    let new = person(9_999);
+    assert_eq!(live.pin_refusal(&[group()], MAIN), None);
+    limit(&live, "dialogs_pinned_limit_default", 2.0);
+    let refusal = live.pin_refusal(&[group()], MAIN);
+    assert_eq!(place(refusal), Some((PinsPlace::Main, 2, 2)));
+    let pinned = [ui(person(5_555))];
+    assert_eq!(live.pin_refusal(&pinned, MAIN), None, "it is pinned");
+    // A chat that is in the folder takes no new place there.
+    limit(&live, "dialog_filters_chats_limit_default", 2.0);
+    assert_eq!(live.pin_refusal(&[group()], FOLDER), None);
+    let refusal = live.pin_refusal(&[ui(new)], FOLDER);
+    assert_eq!(place(refusal), Some((PinsPlace::ChatFolder, 2, 2)));
+    assert!(live.can_create_folder());
+    limit(&live, "dialog_filters_limit_default", 1.0);
+    assert!(!live.can_create_folder());
+
+    // The pin of a group that is a supergroup now is worth nothing.
+    let old = DataPeerId::from_chat(tg_data::ChatId(70));
+    live.write_session(|s| {
+        let mut chat = tg_data::Chat::new(tg_data::ChatId(70));
+        chat.flags |= tg_data::ChatFlags::DEACTIVATED;
+        s.upsert_peer(
+            tg_data::Peer::Chat(Box::new(chat)),
+            tg_data::PeerUpdateFlags::empty(),
+        );
+        let order = [old, person(5_555)].map(DialogKey::History);
+        s.apply_pinned_list(0, false, order.to_vec());
+    });
+    assert_eq!(live.pin_refusal(&[group()], MAIN), None);
+    assert!(live.toggle_pin(group(), MAIN));
+    assert_eq!(live.pinned_chats(), [group(), ui(person(5_555))]);
+    assert_eq!(failures(&mut live), []);
+    drop(rpc);
 }
 
 /// Which chats a `messages.reorderPinnedDialogs` names; the others are unpinned by it.

@@ -589,6 +589,7 @@ fn the_back_arrow_of_a_second_login_leads_to_the_account() {
     let mut h = egui_kittest::Harness::builder()
         .with_size(egui::Vec2::new(900.0, 700.0))
         .with_accessibility_check(false)
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .build_ui_state(
             |ui, app: &mut LiveAppHost| {
                 let ctx = ui.ctx().clone();
@@ -886,4 +887,35 @@ fn capture_start_pages() {
     );
     app.phase = LivePhase::Active(Box::new(run));
     shot(app, "main_menu", None);
+}
+
+/// `-testmode` on a new profile must reach the servers, not only the parsed arguments: such a run once
+/// opened its login on the production servers.
+#[test]
+fn a_new_profile_starts_on_the_servers_it_was_opened_with() {
+    for environment in [Environment::Test, Environment::Production] {
+        let dir = tempfile::tempdir().expect("dir");
+        let profile = LiveProfile {
+            working_dir: dir.path().to_path_buf(),
+            data_name: "data".to_owned(),
+            environment,
+        };
+        let creds = ApiCredentials {
+            api_id: 24_680,
+            api_hash: "0123456789abcdef0123456789abcdef".to_owned(),
+        };
+        let PreparedAccountManager::Unlocked { mut manager, .. } =
+            prepare_account_manager(profile, creds)
+        else {
+            panic!("a new profile has no passcode");
+        };
+        let first = manager.active_account().expect("the first account");
+        assert_eq!(first.environment, environment);
+
+        let added = manager
+            .add_account(manager.default_environment())
+            .expect("a second account");
+        let added = manager.account(added).expect("the second account");
+        assert_eq!(added.environment, environment);
+    }
 }

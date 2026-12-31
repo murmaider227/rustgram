@@ -797,23 +797,6 @@ impl HistoryWidget {
                 }
                 return action;
             }
-            TopBarEvent::CopySelected => {
-                let peer_id = info.summary.id;
-                let refused = self.list().selection_copy_restriction(
-                    backend.peer_allows_forwarding(peer_id),
-                    info.summary.kind,
-                );
-                if let Some(toast) = refused {
-                    self.show_toast(toast, now_secs);
-                } else {
-                    let copied = self.list().extract_selected_text();
-                    if !copied.is_empty() {
-                        ui.ctx().copy_text(copied);
-                        self.show_toast("Copied selected messages", now_secs);
-                    }
-                    self.list_mut().clear_selection();
-                }
-            }
             TopBarEvent::DeleteSelected => {
                 self.delete_box = Some(self.delete_box_for(
                     ids,

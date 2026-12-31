@@ -40,7 +40,7 @@ pub(super) fn centered_note(ui: &mut Ui, text: &str, colors: &dyn Colors) {
     let width = ui.available_width();
     let galley = ui.painter().layout(
         text.to_owned(),
-        font_id_from_style(st::normal_font),
+        font_id_from_style(st::box_text_font),
         colors.color("windowSubTextFg"),
         (width - 24.0).max(60.0),
     );

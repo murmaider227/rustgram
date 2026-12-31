@@ -83,6 +83,7 @@ impl HiddenStories {
             unread_count: 0,
             all_muted: true,
             preview_titles: vec![text],
+            preview_unread: Vec::new(),
             collapsed: false,
         })
     }
@@ -113,7 +114,10 @@ impl ListSnapshot {
         let all_chats = matches!(request.list, DialogListQuery::Filter(FilterId::ALL));
         let archive_summary = if all_chats {
             let hidden = request.hidden_stories;
-            backend.archive_summary().or_else(|| hidden.archive_row())
+            let shown = !backend.archive_in_main_menu();
+            shown
+                .then(|| backend.archive_summary().or_else(|| hidden.archive_row()))
+                .flatten()
         } else {
             None
         };

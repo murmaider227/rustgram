@@ -8,9 +8,10 @@
 use std::f32::consts::TAU;
 
 use egui::epaint::{Vertex, WHITE_UV};
-use egui::{Align2, Color32, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use egui::{Color32, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use crate::anim::color_lerp;
+use crate::fonts::family_semibold;
 use crate::theme::Colors;
 
 /// Number of base peer colors (`kSimpleColorIndexCount` in `chat_style.h`).
@@ -161,6 +162,40 @@ fn is_combining_mark(ch: char) -> bool {
     matches!(ch as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
 
+/// Descent of Open Sans for a font size of `1`.
+const OPEN_SANS_DESCENT: f32 = 0.293;
+
+/// Ascent of Open Sans at `font_size` pixels.
+#[must_use]
+pub fn font_ascent(font_size: f32) -> f32 {
+    font_size * 1.069
+}
+
+/// The letters of a userpic that is `rect` large, whatever is painted under them.
+pub fn paint_initials(painter: &Painter, rect: Rect, initials: &str, fg: Color32) {
+    if initials.is_empty() {
+        return;
+    }
+    let size = rect.width().min(rect.height());
+    // `(size * 13) / 33` in whole pixels of `historyPeerUserpicFont` (`EmptyUserpic::paint`).
+    let font_size = (size * 13.0 / 33.0).floor().max(1.0);
+    let font = FontId::new(font_size, family_semibold());
+    let galley = painter.layout_no_wrap(initials.to_owned(), font, fg);
+    // `QPainter::drawText` with `style::al_center`: whole pixels, from the ascent and the
+    // descent of the font rounded up.
+    let ascent = font_ascent(font_size).ceil();
+    let height = ascent + (font_size * OPEN_SANS_DESCENT).ceil();
+    let baseline = ((rect.height() - height) / 2.0).floor() + ascent;
+    let galley_baseline = galley.rows.first().map_or(0.0, |row| {
+        row.pos.y + row.row.glyphs.first().map_or(0.0, |glyph| glyph.pos.y)
+    });
+    let at = Vec2::new(
+        ((rect.width() - galley.size().x) / 2.0).floor(),
+        baseline - galley_baseline,
+    );
+    painter.galley(rect.min + at, galley, fg);
+}
+
 /// Avatar placeholder with vertical gradient background and centered initials.
 #[derive(Debug, Clone)]
 pub struct EmptyUserpic {
@@ -188,6 +223,16 @@ impl EmptyUserpic {
     /// Create from an explicit `color_index` (`0..64`) and display name.
     pub fn for_color_index(color_index: u8, name: &str, palette: &dyn Colors) -> Self {
         Self::new(userpic_colors(color_index, palette), name, palette)
+    }
+
+    /// Create from gradient colors and initials that are known already.
+    #[must_use]
+    pub fn with_initials(colors: UserpicBgColors, initials: &str, fg: Color32) -> Self {
+        Self {
+            colors,
+            initials: initials.to_owned(),
+            fg,
+        }
     }
 
     /// Computed initials string.
@@ -258,19 +303,7 @@ impl EmptyUserpic {
     }
 
     fn paint_initials(&self, painter: &Painter, rect: Rect) {
-        if self.initials.is_empty() {
-            return;
-        }
-        let size = rect.width().min(rect.height());
-        // Exact tdesktop ratio: `(size * 13) / 33`.
-        let font_size = (size * 13.0 / 33.0).max(8.0);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            &self.initials,
-            FontId::new(font_size, FontFamily::Proportional),
-            self.fg,
-        );
+        paint_initials(painter, rect, &self.initials, self.fg);
     }
 
     /// Paint the Telegram "Saved Messages" bookmark avatar inside `rect`.
@@ -285,9 +318,11 @@ impl EmptyUserpic {
         paint_vertical_gradient_circle(painter, rect, top, bottom);
 
         let size = rect.width().min(rect.height());
-        let thickness = (size * 0.055).round().max(1.5);
-        let width = (size * 0.15).round() * 2.0;
-        let height = (size * 0.19).round() * 2.0;
+        let thickness = (size * 0.055).round().max(1.0);
+        // An odd pen or an odd size makes the sides odd, so that they lie on whole pixels.
+        let increment = thickness % 2.0 + size.round() % 2.0;
+        let width = (size * 0.15).round() * 2.0 + increment;
+        let height = (size * 0.19).round() * 2.0 + increment;
         let add = (size * 0.064).round();
 
         let left = rect.center().x - width * 0.5;

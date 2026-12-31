@@ -164,6 +164,8 @@ fn wp52_e2e_history_quick_action_reply_and_react() {
         .messages()
         .iter()
         .rev()
+        // The button is at messages of others only.
+        .filter(|m| !m.outgoing)
         .find_map(|m| {
             harness
                 .state()
@@ -177,7 +179,8 @@ fn wp52_e2e_history_quick_action_reply_and_react() {
         .expect("at least one painted message bubble");
 
     harness.hover_at(bubble_rect.center());
-    step_frames(&mut harness, 4);
+    // It comes after 300 ms.
+    step_frames(&mut harness, 30);
 
     let reply_label = format!("Quick Reply (message {})", msg_id.0);
     harness.get_by_label(&reply_label).click();

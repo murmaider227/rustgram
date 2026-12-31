@@ -16,6 +16,7 @@ impl Session {
         self.flush_media_dirty();
         let chat = self.peer_unavailable_reason(message.peer_id);
         let _ = message.apply_restrictions(&self.ignored_restriction_reasons, chat);
+        self.note_joined_message(&message);
         let full_id = message.full_id();
         if let Some(stored) = self.messages.get(&full_id) {
             message.keep_ttl_media_viewed(stored);

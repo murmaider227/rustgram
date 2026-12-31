@@ -27,6 +27,7 @@ pub mod chat_helpers {
 }
 pub mod dialogs {
     pub mod backend;
+    pub mod removal;
 }
 pub mod history {
     pub mod backend;
@@ -43,6 +44,7 @@ pub mod info {
     pub mod later;
     pub mod own_profile;
     pub mod peer_gifts;
+    pub mod share_inside;
     pub mod values;
 }
 pub mod media {

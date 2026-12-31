@@ -510,7 +510,14 @@ impl ReplyLayout {
             0
         };
         let name_row_w = preview_skip + input.name_width + input.name_icons_skip;
-        let text_row_w = preview_skip + input.text_width;
+        // `Reply::update`: a one-line text never asks for more than `st::maxSignatureSize`, so a
+        // long quote does not widen a short answer; a quote ends with the right padding.
+        let text_row_w = preview_skip
+            + if input.multiline {
+                input.text_width + HISTORY_REPLY_PADDING.right
+            } else {
+                input.text_width.min(MAX_SIGNATURE_SIZE)
+            };
         let max_width = HISTORY_REPLY_PADDING.horizontal() + name_row_w.max(text_row_w);
 
         let inner_w = (available_width - HISTORY_REPLY_PADDING.horizontal()).max(0);
@@ -608,6 +615,12 @@ pub struct MessageInput {
     pub text_wrapped_height: i32,
     /// Actual longest wrapped line width (`textRealWidth()`), `0` to skip shrinking.
     pub text_real_width: i32,
+    /// Width of the last wrapped line: the skip block of the time goes after it when the bubble
+    /// has room for both (`Ui::Text::String::updateSkipBlock`). `0` when it was not measured.
+    pub text_last_line_width: i32,
+    /// A web page stands under the text: the text keeps no room for the time in its last line,
+    /// and the bubble does not shrink to the wrapped lines (both are for a text without media).
+    pub text_over_web_page: bool,
     /// Monospace code-block max width override (`0` if none).
     pub monospace_max_width: i32,
 
@@ -984,6 +997,7 @@ pub fn layout_message(
     let info_skip = if has_visible_text
         && !input.hides_bottom_info
         && !has_reactions
+        && !input.text_over_web_page
         && probe_media.is_none()
     {
         skip_block_width(bottom_info_opt.optimal_size.width)
@@ -1163,14 +1177,24 @@ pub fn layout_message(
                 content_width = ml.current_size.width;
             }
         }
-    } else if draw_bubble && has_visible_text && input.text_real_width > 0 {
-        // Keep the skip block when the time fits after the text, so a short one-line message
-        // never draws its time over the text.
-        let with_info = input.text_real_width + info_skip + MSG_PADDING.horizontal();
-        let text_only = if with_info <= content_width {
-            with_info
+    } else if draw_bubble
+        && has_visible_text
+        && !input.text_over_web_page
+        && input.text_real_width > 0
+    {
+        // `textRealWidth()`: the longest line, the skip block counted with the last one while it
+        // fits there. Without the width of the last line it is taken for the longest.
+        let last_line = if input.text_last_line_width > 0 {
+            input.text_last_line_width
         } else {
-            input.text_real_width + MSG_PADDING.horizontal()
+            input.text_real_width
+        };
+        let with_info = last_line + info_skip + MSG_PADDING.horizontal();
+        let lines = input.text_real_width + MSG_PADDING.horizontal();
+        let text_only = if with_info <= content_width {
+            lines.max(with_info)
+        } else {
+            lines
         };
         content_width = content_width.min(text_only.max(non_text_max));
     }

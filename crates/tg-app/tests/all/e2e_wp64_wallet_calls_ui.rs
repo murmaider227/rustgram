@@ -108,6 +108,7 @@ fn sample_poll_widget() -> PollVotersWidget {
         total_voters: 92,
         explanation: None,
         sending: Vec::new(),
+        ..Default::default()
     };
     let page = PollVotesPage {
         total_count: 92,

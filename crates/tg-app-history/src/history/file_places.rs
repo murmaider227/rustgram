@@ -129,6 +129,17 @@ impl HistoryWidget {
         }
     }
 
+    /// Tells the message field that the emoji panel is open for it.
+    pub fn set_emoji_panel_open(&mut self, open: bool) {
+        self.compose.emoji_panel_open = open;
+    }
+
+    /// Unread messages of the chats besides the open one, and whether all of them are muted: the
+    /// counter at the back arrow of a one-column window (`TopBarWidget::updateUnreadBadge`).
+    pub fn set_other_unread(&mut self, count: u32, muted: bool) {
+        self.other_unread = (count, muted);
+    }
+
     /// Whether the emoji button of the send files box was pressed.
     pub fn take_files_emoji_pressed(&mut self) -> bool {
         let attach = self.attach_box.as_mut();

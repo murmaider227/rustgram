@@ -3,7 +3,7 @@
 //! Port origin: `Telegram/SourceFiles/chat_helpers/tabbed_selector.h` and
 //! `Telegram/SourceFiles/chat_helpers/tabbed_selector.cpp`.
 
-use egui::{CornerRadius, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{CornerRadius, Key, Pos2, Rect, Sense, Ui, Vec2};
 use tg_chat::{DocumentId, StickerSetId};
 use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
@@ -375,11 +375,13 @@ impl TabbedSelector {
             0.0
         };
 
+        // `TabbedSelector::tabsSliderHeight`: the content starts under the line of the tabs.
+        let content_top = (tab_bar_rect.bottom() - 1.0).max(rect.top());
         let content_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + slide_offset_x, tab_bar_rect.bottom()),
+            Pos2::new(rect.left() + slide_offset_x, content_top),
             Pos2::new(rect.right() + slide_offset_x, rect.bottom()),
         );
-        let clip_rect = Rect::from_min_max(Pos2::new(rect.left(), tab_bar_rect.bottom()), rect.max);
+        let clip_rect = Rect::from_min_max(Pos2::new(rect.left(), content_top), rect.max);
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
             ui.set_clip_rect(clip_rect.intersect(ui.clip_rect()));
@@ -389,11 +391,17 @@ impl TabbedSelector {
                     events.extend(ev.map(map_emoji_event));
                 }
                 SelectorTab::Stickers => {
+                    let now = ui.input(|i| i.time);
+                    self.stickers_list.refresh_mood_groups(backend, now);
                     if let Some(ev) = self.stickers_list.show(ui, backend, palette) {
                         events.push(map_sticker_event(ev));
                     }
                 }
                 SelectorTab::Gifs => {
+                    let now = ui.input(|i| i.time);
+                    self.emoji_list.refresh_mood_groups(backend, now);
+                    self.gifs_list
+                        .set_mood_groups(self.emoji_list.mood_groups());
                     if let Some(GifsListEvent::Chosen { gif_id, title }) =
                         self.gifs_list.show(ui, backend, emoji_cache, palette)
                     {
@@ -454,7 +462,7 @@ impl TabbedSelector {
             label_widths[idx] = galley.size().x;
             ui.painter().galley(
                 Pos2::new(
-                    slot.center().x - galley.size().x / 2.0,
+                    (slot.center().x - galley.size().x / 2.0).floor(),
                     slot.top() + slider.label_top.0 as f32,
                 ),
                 galley,
@@ -470,7 +478,10 @@ impl TabbedSelector {
         let lo = ind_pos.floor() as usize;
         let hi = (lo + 1).min(2);
         let t = ind_pos - lo as f32;
-        let width = label_widths[lo] + (label_widths[hi] - label_widths[lo]) * t;
+        // `SettingsSlider::paintEvent`: half of `barStroke` more on each side of the label.
+        let width = label_widths[lo]
+            + (label_widths[hi] - label_widths[lo]) * t
+            + slider.bar_stroke.0 as f32;
         let center_x = tab_bar_rect.left() + (ind_pos + 0.5) * tab_w;
         let bar_top = tab_bar_rect.top() + slider.bar_top.0 as f32;
         let bar_bottom = (bar_top + slider.bar_stroke.0 as f32).min(tab_bar_rect.bottom());
@@ -482,12 +493,11 @@ impl TabbedSelector {
             CornerRadius::same(slider.bar_radius.0 as u8),
             bar_fg,
         );
-        ui.painter().line_segment(
-            [
-                Pos2::new(tab_bar_rect.left(), tab_bar_rect.bottom()),
-                Pos2::new(tab_bar_rect.right(), tab_bar_rect.bottom()),
-            ],
-            Stroke::new(1.0, theme_color(ui.ctx(), "shadowFg", palette.divider)),
+        // `_topShadow`, the last line of the tabs.
+        ui.painter().rect_filled(
+            tab_bar_rect.with_min_y(tab_bar_rect.bottom() - 1.0),
+            CornerRadius::ZERO,
+            theme_color(ui.ctx(), "shadowFg", palette.divider),
         );
     }
 }

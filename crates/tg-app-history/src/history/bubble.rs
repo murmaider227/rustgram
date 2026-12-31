@@ -12,7 +12,8 @@ use egui::{
     Stroke, Ui, Vec2,
 };
 use tg_history::consts::{
-    HISTORY_REPLY_PADDING, HISTORY_UNREAD_BAR_HEIGHT, MSG_PADDING, MSG_SERVICE_PADDING,
+    HISTORY_REPLY_PADDING, HISTORY_UNREAD_BAR_HEIGHT, LINE_WIDTH, MEDIA_IN_BUBBLE_SKIP,
+    MSG_PADDING, MSG_SERVICE_PADDING,
 };
 use tg_history::{
     BubbleCornerRounding, BubbleRounding, MessageLayout, ServiceLayout, TextSelection,
@@ -146,6 +147,8 @@ pub enum ServiceCardAction {
     NoForwards(crate::history::no_forwards_request::NoForwardsRequestAction),
     /// CTA button on a `SuggestBirthday` or `SuggestProfilePhoto` card.
     Suggestion(crate::history::suggestion_cards::SuggestionCardAction),
+    /// A name or a quoted message in the text.
+    Open(crate::history::backend::ServiceLinkTarget),
 }
 
 /// Whether a click on an entity asks first (`HiddenUrlClickHandler`): the text shows another thing
@@ -288,6 +291,7 @@ pub(super) fn link_preview_size(
     }
     let white = crate::history::link_preview::PreviewColors {
         accent: Color32::WHITE,
+        name: Color32::WHITE,
         text: Color32::WHITE,
     };
     let layout = crate::history::link_preview::layout(painter, lp, width as f32, white);
@@ -413,15 +417,19 @@ pub fn paint_date_separator(
     let radius = (date_rect.height() * 0.5).ceil() as u8;
     painter.rect_filled(date_rect, CornerRadius::same(radius), colors.service_bg);
     painter.text(
-        date_rect.center(),
-        Align2::CENTER_CENTER,
+        Pos2::new(
+            date_rect.left() + MSG_SERVICE_PADDING.left as f32,
+            date_rect.top() + MSG_SERVICE_PADDING.top as f32,
+        ),
+        Align2::LEFT_TOP,
         label,
         service_font(),
         colors.service_fg,
     );
 }
 
-/// Paints the full-width "Unread messages" divider bar (`UnreadBar`, `history_view_element.cpp`).
+/// Paints the full-width "Unread messages" divider bar at the top `top_y` of its room
+/// (`UnreadBar::paint`, `history_view_element.cpp`).
 pub fn paint_unread_bar(
     painter: &Painter,
     row_left: f32,
@@ -429,30 +437,30 @@ pub fn paint_unread_bar(
     top_y: f32,
     colors: &HistoryColors,
 ) {
-    let bar_rect = Rect::from_min_size(
-        Pos2::new(row_left, top_y),
-        Vec2::new(row_width, HISTORY_UNREAD_BAR_HEIGHT as f32),
+    let line = LINE_WIDTH as f32;
+    let top = top_y + tg_history::unread_bar_margin_top() as f32;
+    let bottom = top_y + tg_history::unread_bar_height() as f32;
+    let bar = Rect::from_min_max(
+        Pos2::new(row_left, top),
+        Pos2::new(row_left + row_width, bottom - line),
     );
-    painter.rect_filled(bar_rect, CornerRadius::ZERO, colors.unread_bar_bg);
-    painter.line_segment(
-        [
-            Pos2::new(bar_rect.left(), bar_rect.top()),
-            Pos2::new(bar_rect.right(), bar_rect.top()),
-        ],
-        Stroke::new(1.0, colors.divider),
+    painter.rect_filled(bar, CornerRadius::ZERO, colors.unread_bar_bg);
+    painter.rect_filled(
+        Rect::from_min_max(bar.left_bottom(), Pos2::new(bar.right(), bottom)),
+        CornerRadius::ZERO,
+        crate::history::look::named(colors, "historyUnreadBarBorder"),
     );
-    painter.line_segment(
-        [
-            Pos2::new(bar_rect.left(), bar_rect.bottom()),
-            Pos2::new(bar_rect.right(), bar_rect.bottom()),
-        ],
-        Stroke::new(1.0, colors.divider),
-    );
-    painter.text(
-        bar_rect.center(),
-        Align2::CENTER_CENTER,
+    let galley = painter.layout_no_wrap(
         tg_lang::tr::lng_unread_bar_some(),
-        FontId::proportional(12.5),
+        tg_ui::fonts::font_id_from_style(tg_ui::tg_style::st::history_unread_bar_font),
+        colors.unread_bar_fg,
+    );
+    let font_height = tg_history::consts::FontMetrics::default().unread_bar.height;
+    let skip = HISTORY_UNREAD_BAR_HEIGHT - 2 * LINE_WIDTH - font_height;
+    let left = row_left + ((row_width - galley.size().x.ceil()) / 2.0).trunc();
+    painter.galley(
+        Pos2::new(left, top + (skip / 2) as f32),
+        galley,
         colors.unread_bar_fg,
     );
 }
@@ -564,7 +572,26 @@ pub fn paint_service_message_interactive(
         _ => {}
     }
     paint_service_message(ui.painter(), msg, layout, origin, colors);
-    None
+    crate::history::service_links::follow(ui, msg, layout, origin, colors)
+        .map(ServiceCardAction::Open)
+}
+
+/// The text of a service message as it is painted, and where.
+pub(super) fn service_galley(
+    painter: &Painter,
+    text: String,
+    layout: &ServiceLayout,
+    origin: Pos2,
+    colors: &HistoryColors,
+) -> (std::sync::Arc<egui::Galley>, Pos2) {
+    let bubble_rect = hist_rect_to_egui(layout.text_bubble_rect, origin.x, origin.y);
+    let max_w = (bubble_rect.width() - MSG_SERVICE_PADDING.horizontal() as f32).max(20.0);
+    let galley = painter.layout(text, service_font(), colors.service_fg, max_w);
+    let at = Pos2::new(
+        bubble_rect.center().x - galley.size().x * 0.5,
+        bubble_rect.center().y - galley.size().y * 0.5,
+    );
+    (galley, at)
 }
 
 /// Paints a centered service message (`HistoryView::Service`).
@@ -583,12 +610,7 @@ pub fn paint_service_message(
     if bubble_rect.is_positive() {
         let r = (bubble_rect.height() * 0.5).min(13.0).round() as u8;
         painter.rect_filled(bubble_rect, CornerRadius::same(r), colors.service_bg);
-        let max_w = (bubble_rect.width() - MSG_SERVICE_PADDING.horizontal() as f32).max(20.0);
-        let galley = painter.layout(text, service_font(), colors.service_fg, max_w);
-        let text_pos = Pos2::new(
-            bubble_rect.center().x - galley.size().x * 0.5,
-            bubble_rect.center().y - galley.size().y * 0.5,
-        );
+        let (galley, text_pos) = service_galley(painter, text, layout, origin, colors);
         painter.galley(text_pos, galley, colors.service_fg);
     }
 }
@@ -808,14 +830,16 @@ fn paint_message_element_internal(
         origin.y,
     );
 
+    let bubble_fill = match (layout.has_out_layout, is_selected) {
+        (true, false) => colors.msg_out_bg,
+        (true, true) => colors.msg_out_bg_selected,
+        (false, false) => colors.msg_in_bg,
+        (false, true) => colors.msg_in_bg_selected,
+    };
+
     // 1. Bubble shell (unless unwrapped, e.g. Lottie sticker).
     if layout.has_bubble {
-        let mut fill = match (layout.has_out_layout, is_selected) {
-            (true, false) => colors.msg_out_bg,
-            (true, true) => colors.msg_out_bg_selected,
-            (false, false) => colors.msg_in_bg,
-            (false, true) => colors.msg_in_bg_selected,
-        };
+        let mut fill = bubble_fill;
         if highlight_opacity > 0.01 {
             let hl = colors.highlight_tint;
             fill = tg_ui::anim::color_lerp(
@@ -921,8 +945,10 @@ fn paint_message_element_internal(
             .unwrap_or_else(|| tg_ui::peer_color::PeerAccent::for_peer_id(reply.author_color_id));
         let known = !reply.author_name.is_empty();
         let (name_fg, bar, background) = if layout.has_out_layout {
+            // `MessageStyle::msgServiceFg` for the name.
+            let name = crate::history::look::named(colors, "msgOutServiceFg");
             let bar = colors.msg_out_reply_bar;
-            (bar, bar, colors.msg_out_reply_bg)
+            (name, bar, bar.gamma_multiply(REPLY_BG_OPACITY))
         } else if reply.author_name.is_empty() {
             let bar = colors.msg_in_reply_bar;
             (bar, bar, colors.msg_in_reply_bg)
@@ -1020,6 +1046,74 @@ fn paint_message_element_internal(
             } else {
                 None
             }
+        } else if let HistoryMedia::Poll(poll) = media {
+            let extras = msg.extra.poll_extras.as_ref();
+            let view = crate::history::poll_view::PollView::new(
+                ui.painter(),
+                poll,
+                extras,
+                media_rect.width(),
+                layout.media_rect.y == layout.geometry.y,
+                tg_history::skip_block_width(layout.bottom_info.optimal_size.width) as f32,
+                colors,
+            );
+            let opened = view.media().and_then(|(media, place)| {
+                let place = place.translate(media_rect.min.to_vec2());
+                let place = crate::history::poll_view::media_frame(
+                    ui,
+                    media,
+                    place,
+                    layout.has_out_layout,
+                    colors,
+                );
+                // `Poll::Header::topMediaRounding`.
+                let rounding = BubbleRounding {
+                    bottom_left: BubbleCornerRounding::Small,
+                    bottom_right: BubbleCornerRounding::Small,
+                    ..media_rounding
+                };
+                let overlay = is_selected.then_some(colors.msg_sticker_overlay);
+                match runtime.as_deref_mut() {
+                    Some(rt) => paint_history_media_with_runtime(
+                        ui,
+                        peer_id,
+                        msg.id,
+                        &msg.sender_name,
+                        media,
+                        None,
+                        place,
+                        rounding,
+                        layout.has_out_layout,
+                        colors,
+                        assets,
+                        voice_state,
+                        rt,
+                        overlay,
+                    ),
+                    None => paint_history_media(
+                        ui,
+                        msg.id,
+                        media,
+                        None,
+                        place,
+                        rounding,
+                        layout.has_out_layout,
+                        colors,
+                        assets,
+                        voice_state,
+                    ),
+                }
+            });
+            let pressed = view.show(
+                ui,
+                msg.id,
+                media_rect.min,
+                extras,
+                layout.has_out_layout,
+                bubble_fill,
+                colors,
+            );
+            opened.or(pressed)
         } else if let Some(rt) = runtime.as_deref_mut() {
             paint_history_media_with_runtime(
                 ui,
@@ -1056,65 +1150,6 @@ fn paint_message_element_internal(
         }
         if let Some(ev) = media_ev {
             events.push(MessagePaintEvent::Media(ev));
-        }
-
-        // Layer-233 open-answers poll overlay strip ("+ Add Option" + attachment badges).
-        if let HistoryMedia::Poll(poll) = media
-            && let Some(ref poll_extras) = msg.extra.poll_extras
-        {
-            let has_attachments = poll_extras.option_attachments.iter().any(Option::is_some);
-            if has_attachments {
-                let badge_summary = poll_extras
-                    .option_attachments
-                    .iter()
-                    .flatten()
-                    .map(|a| a.display_badge())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                ui.painter().text(
-                    Pos2::new(media_rect.left() + 12.0, media_rect.top() + 4.0),
-                    Align2::LEFT_TOP,
-                    badge_summary,
-                    FontId::proportional(10.5),
-                    colors.active_text_fg,
-                );
-            }
-            if poll_extras.open_answers && !poll.closed {
-                let btn_rect = Rect::from_min_size(
-                    Pos2::new(media_rect.right() - 104.0, media_rect.bottom() - 22.0),
-                    Vec2::new(94.0, 20.0),
-                );
-                let resp = ui.interact(
-                    btn_rect,
-                    Id::unique(("tg_poll_add_opt_btn", msg.id.0)),
-                    Sense::click(),
-                );
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                ui.painter().rect_filled(
-                    btn_rect,
-                    CornerRadius::same(5),
-                    Color32::from_rgba_unmultiplied(
-                        colors.accent.r(),
-                        colors.accent.g(),
-                        colors.accent.b(),
-                        if resp.hovered() { 42 } else { 22 },
-                    ),
-                );
-                ui.painter().text(
-                    btn_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "+ Add Option",
-                    FontId::proportional(11.0),
-                    colors.active_text_fg,
-                );
-                if resp.clicked() {
-                    events.push(MessagePaintEvent::Media(
-                        crate::history::media::MediaInteraction::OpenAddPollOption(msg.id),
-                    ));
-                }
-            }
         }
     }
 
@@ -1224,7 +1259,7 @@ fn paint_message_element_internal(
     } else if !msg.text.is_empty() && !layout.text_rect.is_empty() {
         let mut full_text_rect = hist_rect_to_egui(layout.text_rect, origin.x, origin.y);
         if preview_above {
-            full_text_rect.min.y += preview_h + 8.0;
+            full_text_rect.min.y += preview_h + 2.0 * MEDIA_IN_BUBBLE_SKIP as f32;
         }
         let summary_h = crate::history::summary_header::summary_reserved_height(
             msg.extra.summary_from_language.as_deref(),
@@ -1296,7 +1331,9 @@ fn paint_message_element_internal(
         let text_pal = selected_text_palette(colors, layout.has_out_layout, is_selected);
         // The body is prepared once per message text (`MessagePaintCache::body`) and painted
         // from that on later frames.
-        let body_wrap = text_rect.width().max(40.0);
+        let body_wrap =
+            crate::history::text_bridge::painted_wrap(active_text, text_rect.width() as i32);
+        let body_wrap = (body_wrap as f32).max(40.0);
         let spoiler_reveal = text_state.map(|s| s.spoiler_reveal(ui.input(|i| i.time)));
         let mut spoilers_clicked = false;
         let page_times = paint_cache.page_times();
@@ -1314,7 +1351,7 @@ fn paint_message_element_internal(
                     };
                     tg_text::TextSelection::new(utf16(selection.from), utf16(selection.to))
                 };
-                let mut opts = RichTextOptions::new(colors.text_fg, text_rect.width().max(40.0))
+                let mut opts = RichTextOptions::new(colors.text_fg, body_wrap)
                     .selectable(true)
                     .external_selection(true)
                     .selection(shown);
@@ -1323,6 +1360,15 @@ fn paint_message_element_internal(
                 } else {
                     SyntaxHighlightPalette::day()
                 });
+                // `Message::paintText`: a quote is in the colours of who wrote the message.
+                let quote = if layout.has_out_layout {
+                    colors.msg_out_reply_bar
+                } else {
+                    crate::history::name_line::sender_name_fg(msg, colors, &ui_colors, is_selected)
+                };
+                opts.quote_outline = Some(quote);
+                opts.quote_bg = Some(quote.gamma_multiply(REPLY_BG_OPACITY));
+                opts.pre_bg = Some(text_pal.mono_fg.gamma_multiply(REPLY_BG_OPACITY));
                 opts.spoiler_reveal = spoiler_reveal;
                 opts.rtl_from_right_edge = true;
                 opts.expanded_blockquotes = text_state.map(|s| s.expanded_quotes.clone());
@@ -1478,12 +1524,19 @@ fn paint_message_element_internal(
         && let Some(ref lp) = msg.extra.link_preview
     {
         let card_h = preview_h;
-        let date_room = if msg.reactions.is_empty() { 20.0 } else { 4.0 };
+        let skip = MEDIA_IN_BUBBLE_SKIP as f32;
+        // The time below the block takes its skip block, unless the reactions carry it.
+        let date_room = if msg.reactions.is_empty() {
+            let fonts = tg_history::consts::FontMetrics::default();
+            tg_history::skip_block_height(&fonts) as f32
+        } else {
+            0.0
+        };
         let card_top = if preview_above {
-            hist_rect_to_egui(layout.text_rect, origin.x, origin.y).top() + 2.0
+            hist_rect_to_egui(layout.text_rect, origin.x, origin.y).top() + skip
         } else if !layout.text_rect.is_empty() {
             let text_rect = hist_rect_to_egui(layout.text_rect, origin.x, origin.y);
-            (text_rect.bottom() - date_room - card_h).max(text_rect.top())
+            (text_rect.bottom() - date_room - skip - card_h).max(text_rect.top())
         } else {
             (bubble_rect.bottom() - 24.0 - card_h).max(bubble_rect.top() + 8.0)
         };
@@ -1662,9 +1715,18 @@ fn paint_message_element_internal(
     let always_out = large_emoji
         .as_ref()
         .is_some_and(crate::history::large_emoji::LargeEmoji::always_show_out_timestamp);
-    let info_hidden = (large_emoji.is_some() || unwrapped_sticker)
+    // `Photo::needInfoDisplay`, `Gif::needInfoDisplay`, `GroupedMedia::needInfoDisplay`: the time
+    // over a picture. A video in a bubble does not keep it for being the last message.
+    let over_media = layout.bottom_info_display == tg_history::InfoDisplayType::Image
+        && matches!(
+            msg.media,
+            Some(HistoryMedia::Photo(_) | HistoryMedia::Video(_) | HistoryMedia::Album(_))
+        );
+    let stays_for_last =
+        !(over_media && layout.has_bubble && matches!(msg.media, Some(HistoryMedia::Video(_))));
+    let info_hidden = (large_emoji.is_some() || unwrapped_sticker || over_media)
         && !(layout.has_right_layout && always_out)
-        && !last_and_self
+        && !(last_and_self && stays_for_last)
         && !msg.is_sending
         && !msg.extra.send_failed
         && !ui.ctx().pointer_hover_pos().is_some_and(|pos| {
@@ -1685,6 +1747,7 @@ fn paint_message_element_internal(
             info_rect,
             layout.bottom_info_display,
             layout.has_out_layout,
+            is_selected,
             colors,
         );
     }
@@ -1764,15 +1827,7 @@ fn paint_reply_block(
     look: ReplyLook,
 ) -> Option<MessagePaintEvent> {
     let holder_id = holder.id;
-    ui.painter()
-        .rect_filled(reply_rect, CornerRadius::same(4), look.background);
-    let accent_bar = Rect::from_min_size(reply_rect.min, Vec2::new(3.0, reply_rect.height()));
-    paint_quote_bar(
-        ui.painter(),
-        accent_bar,
-        CornerRadius::same(2),
-        look.outlines,
-    );
+    paint_quote_box(ui.painter(), reply_rect, look.background, look.outlines);
 
     // `Reply::paint`: the 32x32 media preview, then name and text `previewSkip` further
     // right.
@@ -1785,6 +1840,16 @@ fn paint_reply_block(
     // `defaultTextStyle` (13px) in the bubble's text colour below it.
     let text_max_w = (reply_rect.right() - text_x - HISTORY_REPLY_PADDING.right as f32).max(40.0);
     let name_top = reply_rect.top() + HISTORY_REPLY_PADDING.top as f32;
+    let (name_icon, text_icon) =
+        crate::history::reply_preview::reply_icons(reply, holder.extra.reply_link);
+    // An icon at the start of a line takes its room from the words.
+    let icon = |icon: Option<&tg_ui::tg_style::structs::IconEmoji>, top: f32| {
+        icon.map_or(0.0, |icon| {
+            let at = Pos2::new(text_x, top);
+            crate::history::look::paint_icon_emoji(ui.painter(), at, icon, look.name);
+            crate::history::look::icon_emoji_width(icon)
+        })
+    };
     if reply.author_name.is_empty() {
         // `Reply::paint` without `_displaying`: the "Loading..." / "Deleted message" state in
         // `msgDateFont` and the reply bar colour, half a line below the top padding.
@@ -1794,16 +1859,18 @@ fn paint_reply_block(
         ui.painter()
             .galley(Pos2::new(text_x, state_top), state, look.bar);
     } else {
+        let name_skip = icon(name_icon, name_top);
         let name = elided_line(
             ui,
             &reply.author_name,
             FontId::new(13.0, tg_ui::fonts::family_semibold()),
             look.name,
-            text_max_w,
+            text_max_w - name_skip,
         );
         let name_h = name.size().y.max(18.0);
         ui.painter()
-            .galley(Pos2::new(text_x, name_top), name, look.name);
+            .galley(Pos2::new(text_x + name_skip, name_top), name, look.name);
+        let text_skip = icon(text_icon, name_top + name_h);
         // The media part of the text ("Photo") takes the name colour
         // (`replyTextPalette.linkFg`), the rest the bubble's text colour.
         let (snippet_text, colored_len, spoilers) = if let Some(ref quote) = reply.quote_text {
@@ -1823,9 +1890,9 @@ fn paint_reply_block(
             tg_ui::fonts::italic_if(FontId::proportional(13.0), reply.preview_italic),
             look.name,
             look.text,
-            text_max_w,
+            text_max_w - text_skip,
         );
-        let snippet_pos = Pos2::new(text_x, name_top + name_h);
+        let snippet_pos = Pos2::new(text_x + text_skip, name_top + name_h);
         ui.painter().galley(snippet_pos, snippet.galley, look.text);
         if !snippet.spoilers.is_empty() {
             // `replyTextPalette.spoilerFg`: the message's date colour, as in its text.
@@ -1864,6 +1931,27 @@ fn paint_reply_block(
             MessagePaintEvent::OpenReply,
         )
     })
+}
+
+/// The box of a quote, a reply or a web page (`Ui::Text::FillQuotePaint` with
+/// `st::messageQuoteStyle`): the bar takes the left part of one rounded shape.
+fn paint_quote_box(painter: &Painter, rect: Rect, background: Color32, outlines: Outlines) {
+    let style = &tg_ui::tg_style::st::message_quote_style;
+    let radius = CornerRadius::same(style.radius.raw().clamp(0, 255) as u8);
+    let bar_right = rect.left() + style.outline.raw() as f32;
+    let clip = painter.clip_rect();
+    painter
+        .with_clip_rect(clip.intersect(rect.with_min_x(bar_right)))
+        .rect_filled(rect, radius, background);
+    let bar = rect.with_max_x(bar_right);
+    match outlines {
+        [Some(color), None, _] => {
+            painter
+                .with_clip_rect(clip.intersect(bar))
+                .rect_filled(rect, radius, color);
+        }
+        _ => paint_quote_bar(painter, bar, CornerRadius::same(2), outlines),
+    }
 }
 
 /// `kDefaultOutline1Opacity` and `kDefaultBgOpacity` of a reply in the colour of its author.
@@ -2192,14 +2280,6 @@ fn paint_web_page(
 ) -> Option<MessagePaintEvent> {
     let msg_id = msg.id;
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, CornerRadius::same(5), accent.gamma_multiply(0.1));
-    let bar = Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
-    let bar_corners = CornerRadius {
-        nw: 5,
-        sw: 5,
-        ne: 0,
-        se: 0,
-    };
     let outlines = author_outlines(
         crate::history::name_line::sender_accent(msg),
         true,
@@ -2207,13 +2287,24 @@ fn paint_web_page(
         accent,
         colors,
     );
-    paint_quote_bar(&painter, bar, bar_corners, outlines);
+    paint_quote_box(
+        &painter,
+        rect,
+        accent.gamma_multiply(REPLY_BG_OPACITY),
+        outlines,
+    );
 
     let block_colors = crate::history::link_preview::PreviewColors {
         accent,
+        name: if outgoing {
+            crate::history::look::named(colors, "msgOutServiceFg")
+        } else {
+            accent
+        },
         text: colors.text_fg,
     };
     let block = crate::history::link_preview::layout(&painter, lp, rect.width(), block_colors);
+    let mut enlarge = None;
     if let (Some(place), Some(photo)) = (block.photo, &lp.photo) {
         let place = place.translate(rect.min.to_vec2());
         crate::history::media::paint_preview_photo(
@@ -2226,6 +2317,15 @@ fn paint_web_page(
             assets,
             runtime,
         );
+        // `WebPageData::suggestEnlargePhoto`.
+        let has_text =
+            !lp.site_name.is_empty() || !lp.title.is_empty() || !lp.description.is_empty();
+        if !block.small_photo && photo.video_secs.is_none() && has_text {
+            enlarge = enlarge_rect(place);
+        }
+        if let Some(at) = enlarge {
+            paint_enlarge_icon(&painter, at, colors);
+        }
     }
     crate::history::link_preview::paint_texts(&painter, block, rect, accent);
 
@@ -2249,7 +2349,55 @@ fn paint_web_page(
     } else {
         MessagePaintEvent::OpenLink
     };
+    // The magnifier opens the picture, everything around it the page (`WebPage::textState`,
+    // `CursorState::Enlarge`).
+    if let Some(at) = enlarge {
+        let id = Id::unique(("tg_link_preview_enlarge", msg_id.0));
+        let enlarge = ui.interact(at, id, Sense::click());
+        enlarge.widget_info(|| {
+            let name = tg_lang::tr::lng_in_dlg_photo();
+            egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+        });
+        if enlarge.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if enlarge.clicked() {
+            return Some(MessagePaintEvent::Media(MediaInteraction::OpenMedia {
+                msg_id,
+                album_index: None,
+            }));
+        }
+    }
     resp.clicked().then(|| open(lp.url.clone()))
+}
+
+/// Where the magnifier is in the large picture of a web page (`Photo::Enlarge::rect`); a small one
+/// has none.
+fn enlarge_rect(photo: Rect) -> Option<Rect> {
+    use tg_ui::tg_style::st;
+    let side = st::history_page_enlarge_size.raw() as f32;
+    let skip = st::history_page_enlarge_skip.raw() as f32;
+    let has_room = photo.width() >= side + 2.0 * skip && photo.height() >= side + 2.0 * skip;
+    has_room.then(|| {
+        Rect::from_min_size(
+            Pos2::new(photo.right() - skip - side, photo.top() + skip),
+            Vec2::splat(side),
+        )
+    })
+}
+
+/// The magnifier in the corner of the large picture of a web page (`Photo::Enlarge::paint`).
+fn paint_enlarge_icon(painter: &Painter, rect: Rect, colors: &HistoryColors) {
+    use tg_ui::tg_style::st;
+    let radius = st::history_page_enlarge_radius.raw().clamp(0, 255) as u8;
+    painter.rect_filled(rect, CornerRadius::same(radius), colors.date_img_bg);
+    crate::history::look::paint_icon_in_center(
+        painter,
+        rect,
+        st::history_page_enlarge,
+        None,
+        colors,
+    );
 }
 
 enum ReactionRowAction {
@@ -2274,6 +2422,8 @@ const REACTION_PAD_RIGHT: f32 = 7.0;
 const REACTION_PAD_V: f32 = 2.0;
 /// `st::reactionInlineSize`.
 const REACTION_SIZE: f32 = 18.0;
+/// What an emoji fills of `reactionInlineImage`: its picture has room around it.
+const REACTION_EMOJI_SIZE: f32 = 16.0;
 /// `st::reactionInlineSkip`.
 const REACTION_SKIP: f32 = 3.0;
 /// `st::reactionInlineBetween`.
@@ -2438,7 +2588,7 @@ fn paint_reactions_row(
                 ui.painter(),
                 &ctx,
                 &r.emoji,
-                emoji_rect,
+                Rect::from_center_size(emoji_rect.center(), Vec2::splat(REACTION_EMOJI_SIZE)),
                 Color32::WHITE,
             );
         }

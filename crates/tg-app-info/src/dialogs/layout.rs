@@ -31,7 +31,7 @@ use tg_ui::tg_style::structs::ThreeStateIcon;
 use tg_ui::tg_style::{Color as StyleColor, ColorResolver, Icon, st};
 use tg_ui::tg_theme::{EmbeddedType, Palette as ThemePalette};
 use tg_ui::theme::{Colors, ThemeManager, egui_color_to_style};
-use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge};
+use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge, resolve_unread_badge_colors};
 use tg_ui::userpic::{
     EmptyUserpic, paint_vertical_gradient_circle, peer_name_color, userpic_colors,
 };
@@ -49,7 +49,7 @@ use tg_ui::widgets::media_marker::{paint_media_marker, split_media_marker};
 /// Height of the collapsed Archive bar (`st::dialogsImportantBarHeight = 37px`).
 pub const COLLAPSED_ARCHIVE_HEIGHT: f32 = st::dialogs_important_bar_height.0 as f32;
 
-/// Height of a section divider bar (`st::searchedBarHeight = 29px`).
+/// Height of a section divider bar (`st::searchedBarHeight = 28px`).
 pub const SEARCHED_BAR_HEIGHT: f32 = st::searched_bar_height.0 as f32;
 
 fn day_theme_palette() -> &'static ThemePalette {
@@ -386,13 +386,18 @@ pub fn compute_item_layout(
         },
         name_text_width: name_w,
         peer_badge_width,
-        show_mute_icon: item.muted && item.special == SpecialRowKind::None,
+        // The mute icon is an experimental option that is off (`kOptionDialogsMuteIcon`).
+        show_mute_icon: false,
         date_text_width: date_w,
         send_state,
         badges: item.badges,
         unread_counter_text_width: counter_w,
         display_pinned_icon: item.display_pinned_icon(),
-        right_button_width: if item.has_bot_app_button { 52 } else { 0 },
+        right_button_width: if item.has_bot_app_button {
+            open_bot_button_width(painter)
+        } else {
+            0
+        },
         is_typing: item.typing.is_some(),
         avatar_badge,
         has_draft: item.effective_draft().is_some(),
@@ -400,8 +405,122 @@ pub fn compute_item_layout(
         has_topics_line: false,
     };
 
-    let layout = layout_dialog_row(&input, &FontMetrics::default());
+    let mut layout = layout_dialog_row(&input, &FontMetrics::default());
+    place_icons(&mut layout, &input);
     (layout, date_text, counter_text)
+}
+
+/// Paints the lines of `galley` as `QPainter` does with their top at `top_left`: the first
+/// baseline a whole number of pixels below it (`style::font::ascent`).
+pub(crate) fn paint_text_from_top(
+    painter: &Painter,
+    top_left: Pos2,
+    galley: Arc<Galley>,
+    font_size: f32,
+    fallback: Color32,
+) {
+    let baseline = galley.rows.first().map_or(0.0, |row| {
+        row.pos.y + row.row.glyphs.first().map_or(0.0, |glyph| glyph.pos.y)
+    });
+    let shift = tg_ui::userpic::font_ascent(font_size).round() - baseline;
+    painter.galley(top_left + Vec2::new(0.0, shift), galley, fallback);
+}
+
+/// Logical size of `icon` with its offset inside (`style::icon::size`).
+#[must_use]
+pub(crate) fn icon_size(icon: Icon) -> Vec2 {
+    icon.scaled_size().map_or(Vec2::ZERO, |size| {
+        Vec2::new(size.width as f32, size.height as f32)
+    })
+}
+
+/// Paints `icon` in its own size with its top left corner at `at` (`style::icon::paint`).
+pub(crate) fn paint_icon_at(
+    painter: &Painter,
+    at: Pos2,
+    icon: Icon,
+    colors: &DialogColors<'_>,
+) -> bool {
+    paint_style_icon(
+        painter,
+        Rect::from_min_size(at, icon_size(icon)),
+        icon,
+        colors,
+        None,
+    )
+}
+
+/// The icon of a chat's kind in front of its name (`Ui::ChatTypeIcon`).
+fn chat_type_icon(kind: DialogChatTypeIcon) -> Option<ThreeStateIcon> {
+    match kind {
+        DialogChatTypeIcon::None => None,
+        DialogChatTypeIcon::Group => Some(st::dialogs_chat_icon),
+        DialogChatTypeIcon::Channel => Some(st::dialogs_channel_icon),
+        DialogChatTypeIcon::Forum => Some(st::dialogs_forum_icon),
+        DialogChatTypeIcon::Bot => Some(st::dialogs_bot_icon),
+    }
+}
+
+/// "Open" of a bot with its app: the text and a line height around it
+/// (`InnerWidget::fillRightButton`).
+fn open_bot_button_width(painter: &Painter) -> i32 {
+    let font = font_id_from_style(st::dialog_row_open_bot.button.style.font);
+    let galley = painter.layout_no_wrap(
+        tg_lang::tr::lng_profile_open_app_short(),
+        font,
+        Color32::WHITE,
+    );
+    (galley.size().x.ceil() + galley.size().y.round()) as i32
+}
+
+/// How far the icon of a chat's kind moves the name to the right
+/// (`chatTypeIcon->width() + st::dialogsChatTypeSkip`).
+fn chat_type_icon_shift(kind: DialogChatTypeIcon) -> f32 {
+    chat_type_icon(kind).map_or(0.0, |icon| {
+        icon_size(icon.icon).x + st::dialogs_chat_type_skip.0 as f32
+    })
+}
+
+/// `layout_dialog_row` keeps one width for every icon; the icons of a chat's kind and the pin
+/// have each their own (`Dialogs::Ui::PaintRow`, `PaintBadges`).
+fn place_icons(layout: &mut DialogRowLayout, input: &DialogRowInput) {
+    if let Some(icon_r) = layout.chat_type_icon_rect.as_mut()
+        && let Some(icon) = chat_type_icon(input.chat_type_icon)
+    {
+        let width = icon_size(icon.icon).x as i32;
+        let shift = width - icon_r.width;
+        icon_r.width = width;
+        let name = &mut layout.name_rect;
+        name.x += shift;
+        name.width = (name.width - shift).max(0);
+        layout.name_elided = input.name_text_width > name.width;
+        let name_right = name.x + input.name_text_width.min(name.width);
+        if let Some(badge) = layout.peer_badge_rect.as_mut() {
+            badge.x = name_right;
+        }
+        if let Some(mute) = layout.mute_icon_rect.as_mut() {
+            mute.x = name_right
+                + input.peer_badge_width.max(0)
+                + tg_history::consts::DIALOGS_MUTE_ICON_SKIP;
+        }
+    }
+    if let Some(button) = layout.right_button_rect.as_mut() {
+        button.y = st::dialog_row_open_bot.margin.top.0;
+        button.height = st::dialog_row_open_bot.button.height.0;
+    }
+    if let Some(pin) = layout.pinned_icon_rect.as_mut() {
+        let size = icon_size(st::dialogs_pinned_icon.icon);
+        let grown = size.x as i32 - pin.width;
+        pin.x -= grown;
+        pin.width = size.x as i32;
+        pin.height = size.y as i32;
+        for text in [&mut layout.message_rect, &mut layout.typing_rect]
+            .into_iter()
+            .flatten()
+        {
+            text.width = (text.width - grown).max(0);
+        }
+    }
 }
 
 /// Paints a full or compact dialog row inside `rect` using `tg-history`'s computed geometry
@@ -600,7 +719,7 @@ pub fn paint_prepared_dialog_row(
     if let Some(icon_r) = layout.chat_type_icon_rect {
         paint_chat_type_icon(
             painter,
-            to_egui_rect(origin, icon_r),
+            to_egui_rect(origin, icon_r).min,
             item.kind.chat_type_icon(),
             state.active,
             state.selected,
@@ -612,8 +731,8 @@ pub fn paint_prepared_dialog_row(
     if let Some(date_r) = layout.date_rect {
         let r = to_egui_rect(origin, date_r);
         painter.text(
-            Pos2::new(r.right(), r.center().y),
-            Align2::RIGHT_CENTER,
+            Pos2::new(r.left(), r.center().y),
+            Align2::LEFT_CENTER,
             date_text,
             font_id_from_style(st::dialogs_date_font),
             date_fg,
@@ -902,7 +1021,7 @@ pub fn paint_archive_row(
                 let badge_rect = paint_unread_badge(
                     painter,
                     &summary.unread_count.to_string(),
-                    Pos2::new(right_edge, rect.top() + 33.0),
+                    Pos2::new(right_edge, rect.top() + 34.0),
                     &badge_style,
                     UnreadBadgeKind::Dialogs,
                     0,
@@ -911,28 +1030,81 @@ pub fn paint_archive_row(
                 badge_reserved = badge_rect.width() + 8.0;
             }
 
-            let preview_joined = summary.preview_titles.join(", ");
-            let preview_w = (right_edge - badge_reserved - text_left).max(0.0) as i32;
-            let preview_font = font_id_from_style(st::dialogs_text_font);
-            let elided = elide_text(painter, &preview_joined, preview_w, &preview_font);
-            painter.text(
-                Pos2::new(text_left, rect.top() + 43.0),
-                Align2::LEFT_CENTER,
-                elided,
-                preview_font,
-                colors.color("dialogsTextFg"),
+            let galley = painter.layout_job(archive_preview_job(
+                summary,
+                right_edge - badge_reserved - text_left,
+                selected,
+                colors,
+            ));
+            painter.galley(
+                Pos2::new(text_left, rect.top() + 43.0 - galley.size().y * 0.5),
+                galley,
+                Color32::PLACEHOLDER,
             );
         }
     }
+}
 
-    // Subtle separator under Archive row.
-    painter.line_segment(
-        [
-            Pos2::new(rect.left(), rect.bottom() - 0.5),
-            Pos2::new(rect.right(), rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, colors.divider()),
+/// The names of the archived chats, those with unread messages semibold in `dialogsArchiveFg`
+/// (`ComposeFolderListEntryText` in `data/data_folder.cpp`, `dialogsTextPaletteArchive`).
+fn archive_preview_job(
+    summary: &ArchiveSummary,
+    max_width: f32,
+    selected: bool,
+    colors: &DialogColors<'_>,
+) -> LayoutJob {
+    let known = summary.preview_titles.len();
+    let count = summary.chat_count.max(known);
+    // "and 1 more chat" takes the last name along.
+    let shown = if known > 1 && count == known + 1 {
+        known - 1
+    } else {
+        known
+    };
+    // Marks around the parts that the phrases put in place.
+    const CHAT: char = '\u{E000}';
+    const LIST: &str = "\u{E001}";
+    let mut pattern = String::new();
+    for index in 0..shown {
+        pattern = if index == 0 {
+            CHAT.to_string()
+        } else {
+            tg_lang::tr::lng_archived_last_list(&pattern, &CHAT.to_string())
+        };
+    }
+    if shown > 0 && shown < count {
+        pattern =
+            tg_lang::tr::lng_archived_last((count - shown) as i64, LIST).replace(LIST, &pattern);
+    }
+    let (text_fg, unread_fg) = if selected {
+        ("dialogsTextFgOver", "dialogsArchiveFgOver")
+    } else {
+        ("dialogsTextFg", "dialogsArchiveFg")
+    };
+    let regular = TextFormat::simple(
+        font_id_from_style(st::dialogs_text_font),
+        colors.color(text_fg),
     );
+    let unread = TextFormat::simple(
+        font_id_from_style(st::semibold_font),
+        colors.color(unread_fg),
+    );
+    let mut job = LayoutJob::default();
+    let mut chats = summary.preview_titles[..shown].iter().enumerate();
+    for (index, between) in pattern.split(CHAT).enumerate() {
+        if index > 0
+            && let Some((chat, title)) = chats.next()
+        {
+            let is_unread = summary.preview_unread.get(chat).copied().unwrap_or(false);
+            let format = if is_unread { &unread } else { &regular };
+            job.append(title, 0.0, format.clone());
+        }
+        if !between.is_empty() {
+            job.append(between, 0.0, regular.clone());
+        }
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    job
 }
 
 /// Paints a global peer search hit (`InnerWidget::paintPeerSearchResult` in `dialogs_inner_widget.cpp`).
@@ -989,16 +1161,13 @@ pub fn paint_global_peer_row(
     if !matches!(chat_icon, DialogChatTypeIcon::None) {
         paint_chat_type_icon(
             painter,
-            Rect::from_min_size(
-                Pos2::new(name_left, rect.top() + 10.0),
-                Vec2::new(16.0, 18.0),
-            ),
+            Pos2::new(name_left, rect.top() + 10.0),
             chat_icon,
             active,
             selected,
             colors,
         );
-        name_left += 19.0;
+        name_left += chat_type_icon_shift(chat_icon);
     }
 
     let signs = NameSigns {
@@ -1302,13 +1471,13 @@ pub fn paint_message_search_row(
     if !matches!(chat_icon, DialogChatTypeIcon::None) {
         paint_chat_type_icon(
             painter,
-            Rect::from_min_size(Pos2::new(name_x, rect.top() + 10.0), Vec2::new(16.0, 18.0)),
+            Pos2::new(name_x, rect.top() + 10.0),
             chat_icon,
             active,
             selected,
             colors,
         );
-        name_x += 19.0;
+        name_x += chat_type_icon_shift(chat_icon);
     }
 
     let name_font = font_id_from_style(st::semibold_font);
@@ -1592,7 +1761,7 @@ pub fn build_highlighted_snippet_job(
     job
 }
 
-/// Paints a section header bar (`searchedBarBg` + `searchedBarFg`, 29px tall).
+/// Paints a section header bar (`searchedBarBg` + `searchedBarFg`, 28px tall).
 pub fn paint_section_bar(
     painter: &Painter,
     rect: Rect,
@@ -1604,10 +1773,12 @@ pub fn paint_section_bar(
     let font = font_id_from_style(st::searched_bar_font);
     let fg = colors.searched_bar_fg();
     let pad_x = st::searched_bar_position.x.0 as f32;
-    paint_semibold_text(
-        painter,
-        Pos2::new(rect.left() + pad_x, rect.center().y),
-        Align2::LEFT_CENTER,
+    painter.text(
+        Pos2::new(
+            rect.left() + pad_x,
+            rect.top() + st::searched_bar_position.y.0 as f32,
+        ),
+        Align2::LEFT_TOP,
         title,
         font.clone(),
         fg,
@@ -1684,25 +1855,13 @@ pub fn paint_peer_avatar(
             let top = colors.color("historyPeerSavedMessagesBg");
             let bottom = colors.color("historyPeerSavedMessagesBg2");
             paint_vertical_gradient_circle(painter, rect, top, bottom);
-            paint_style_icon(
-                painter,
-                rect.shrink(rect.width() * 0.22),
-                st::dialogs_replies_userpic,
-                colors,
-                Some(Color32::WHITE),
-            );
+            paint_userpic_icon(painter, rect, st::dialogs_replies_userpic, colors);
         }
         SpecialRowKind::VerificationCodes => {
             let top = colors.color("historyPeerSavedMessagesBg");
             let bottom = colors.color("historyPeerSavedMessagesBg2");
             paint_vertical_gradient_circle(painter, rect, top, bottom);
-            paint_style_icon(
-                painter,
-                rect.shrink(rect.width() * 0.22),
-                st::dialogs_my_notes_userpic,
-                colors,
-                Some(Color32::WHITE),
-            );
+            paint_userpic_icon(painter, rect, st::dialogs_my_notes_userpic, colors);
         }
         SpecialRowKind::None => {
             EmptyUserpic::for_color_index(color_index, title, colors).paint_circle(painter, rect);
@@ -1714,13 +1873,16 @@ pub fn paint_peer_avatar(
 pub fn paint_archive_avatar(painter: &Painter, rect: Rect, colors: &DialogColors<'_>) {
     let bg = colors.color("historyPeerArchiveUserpicBg");
     painter.circle_filled(rect.center(), rect.width().min(rect.height()) * 0.5, bg);
-    paint_style_icon(
-        painter,
-        rect.shrink(rect.width() * 0.20),
-        st::dialogs_archive_userpic,
-        colors,
-        Some(Color32::WHITE),
-    );
+    paint_userpic_icon(painter, rect, st::dialogs_archive_userpic, colors);
+}
+
+/// The icon of a userpic without a photo: as it is on a chat list userpic, scaled with other
+/// sizes (`PaintIconInner` in `ui/empty_userpic.cpp`).
+fn paint_userpic_icon(painter: &Painter, rect: Rect, icon: Icon, colors: &DialogColors<'_>) {
+    let ratio = rect.width() / st::default_dialog_row.photo_size.0 as f32;
+    let size = icon_size(icon) * ratio.min(1.0);
+    let place = Rect::from_center_size(rect.center(), size);
+    paint_style_icon(painter, place, icon, colors, None);
 }
 
 fn paint_online_dot(painter: &Painter, rect: Rect, bg_cutout: Color32, dot_color: Color32) {
@@ -1747,6 +1909,34 @@ fn paint_active_call_badge(painter: &Painter, rect: Rect, bg_cutout: Color32, ac
     }
 }
 
+/// The sign of an unread mention, reaction or poll vote (`paintIconBadge` in `PaintBadges`): the
+/// icon alone, on a circle only over the userpic of the narrow list.
+fn paint_icon_badge(
+    painter: &Painter,
+    r: Rect,
+    icon: ThreeStateIcon,
+    muted: bool,
+    kind: UnreadBadgeKind,
+    state: RowPaintState,
+    colors: &DialogColors<'_>,
+) {
+    let icon = pick_three_state(icon, state.active, state.selected);
+    if !state.narrow {
+        paint_icon_at(painter, r.min, icon, colors);
+        return;
+    }
+    let style = UnreadBadgeStyle {
+        muted,
+        active: state.active,
+        selected: state.selected,
+        align: Align::Right,
+        padding: 0.0,
+        ..UnreadBadgeStyle::default()
+    };
+    let badge = paint_unread_badge(painter, "", r.right_top(), &style, kind, 0, colors);
+    paint_style_icon(painter, badge, icon, colors, None);
+}
+
 fn paint_row_badges(
     painter: &Painter,
     origin: Pos2,
@@ -1759,13 +1949,13 @@ fn paint_row_badges(
     if let Some(unread_r) = layout.unread_badge_rect {
         let r = to_egui_rect(origin, unread_r);
         if item.badges.unread_counter <= 0 {
-            let dot_bg = if state.active {
-                colors.color("dialogsUnreadBgActive")
-            } else if item.badges.unread_muted {
-                colors.color("dialogsUnreadBgMuted")
-            } else {
-                colors.color("dialogsUnreadBg")
+            let style = UnreadBadgeStyle {
+                muted: item.badges.unread_muted,
+                active: state.active,
+                selected: state.selected,
+                ..UnreadBadgeStyle::default()
             };
+            let (dot_bg, _) = resolve_unread_badge_colors(&style, UnreadBadgeKind::Dialogs, colors);
             painter.circle_filled(r.center(), r.width().min(r.height()) * 0.5, dot_bg);
         } else {
             let style = UnreadBadgeStyle {
@@ -1788,97 +1978,67 @@ fn paint_row_badges(
     }
 
     if let Some(mention_r) = layout.mention_badge_rect {
-        let r = to_egui_rect(origin, mention_r);
-        let bg = if state.active {
-            colors.color("dialogsUnreadBgActive")
-        } else if item.badges.mention_muted {
-            colors.color("dialogsUnreadBgMuted")
-        } else {
-            colors.color("dialogsUnreadBg")
+        let (muted, badge) = (item.badges.mention_muted, UnreadBadgeKind::Dialogs);
+        let icon = match (state.narrow, muted) {
+            (true, true) => st::dialogs_unread_mention_badge_muted,
+            (true, false) => st::dialogs_unread_mention_badge,
+            (false, true) => st::dialogs_unread_mention_muted,
+            (false, false) => st::dialogs_unread_mention,
         };
-        painter.circle_filled(r.center(), r.width().min(r.height()) * 0.5, bg);
-        let icon = pick_three_state(
-            if item.badges.mention_muted {
-                st::dialogs_unread_mention_badge_muted
-            } else {
-                st::dialogs_unread_mention_badge
-            },
-            state.active,
-            state.selected,
-        );
-        paint_style_icon(painter, r.shrink(3.0), icon, colors, None);
+        let r = to_egui_rect(origin, mention_r);
+        paint_icon_badge(painter, r, icon, muted, badge, state, colors);
     }
 
     if let Some(reaction_r) = layout.reaction_badge_rect {
-        let r = to_egui_rect(origin, reaction_r);
-        let bg = if state.active {
-            colors.color("dialogsUnreadBgActive")
-        } else if item.badges.reaction_muted {
-            colors.color("dialogsUnreadBgMuted")
-        } else {
-            colors.color("dialogsUnreadBg")
-        };
-        painter.circle_filled(r.center(), r.width().min(r.height()) * 0.5, bg);
-        let icon = pick_three_state(
-            if item.badges.reaction_muted {
-                st::dialogs_unread_reaction_badge_muted
-            } else {
-                st::dialogs_unread_reaction_badge
-            },
-            state.active,
-            state.selected,
+        let (muted, badge) = (
+            item.badges.reaction_muted,
+            UnreadBadgeKind::ReactionInDialogs,
         );
-        paint_style_icon(painter, r.shrink(3.0), icon, colors, None);
+        let icon = match (state.narrow, muted) {
+            (true, true) => st::dialogs_unread_reaction_badge_muted,
+            (true, false) => st::dialogs_unread_reaction_badge,
+            (false, true) => st::dialogs_unread_reaction_muted,
+            (false, false) => st::dialogs_unread_reaction,
+        };
+        let r = to_egui_rect(origin, reaction_r);
+        paint_icon_badge(painter, r, icon, muted, badge, state, colors);
     }
 
     if let Some(poll_r) = layout.poll_badge_rect {
-        let r = to_egui_rect(origin, poll_r);
-        let bg = if state.active {
-            colors.color("dialogsUnreadBgActive")
-        } else if item.badges.poll_muted {
-            colors.color("dialogsUnreadBgMuted")
-        } else {
-            colors.color("dialogsUnreadBg")
+        let (muted, badge) = (item.badges.poll_muted, UnreadBadgeKind::PollInDialogs);
+        let icon = match (state.narrow, muted) {
+            (true, true) => st::dialogs_unread_poll_badge_muted,
+            (true, false) => st::dialogs_unread_poll_badge,
+            (false, true) => st::dialogs_unread_poll_muted,
+            (false, false) => st::dialogs_unread_poll,
         };
-        painter.circle_filled(r.center(), r.width().min(r.height()) * 0.5, bg);
-        let icon = pick_three_state(
-            if item.badges.poll_muted {
-                st::dialogs_unread_poll_muted
-            } else {
-                st::dialogs_unread_poll
-            },
-            state.active,
-            state.selected,
-        );
-        paint_style_icon(painter, r, icon, colors, None);
+        let r = to_egui_rect(origin, poll_r);
+        paint_icon_badge(painter, r, icon, muted, badge, state, colors);
     }
 
     if let Some(pin_r) = layout.pinned_icon_rect {
         let r = to_egui_rect(origin, pin_r);
         let icon = pick_three_state(st::dialogs_pinned_icon, state.active, state.selected);
-        paint_style_icon(painter, r, icon, colors, None);
+        paint_icon_at(painter, r.min, icon, colors);
     }
 
     if let Some(btn_r) = layout.right_button_rect {
         let r = to_egui_rect(origin, btn_r);
-        let bg = if state.active {
-            colors.color("dialogsUnreadBgActive")
+        let style = &st::dialog_row_open_bot.button;
+        let (bg, fg) = if state.active {
+            ("activeButtonFg", "activeButtonBg")
+        } else if state.selected {
+            ("activeButtonBgOver", "activeButtonFgOver")
         } else {
-            colors.color("windowBgActive")
+            ("activeButtonBg", "activeButtonFg")
         };
-        let fg = if state.active {
-            colors.color("dialogsBgActive")
-        } else {
-            colors.color("windowFgActive")
-        };
-        painter.rect_filled(r, CornerRadius::same(10), bg);
-        paint_semibold_text(
-            painter,
-            r.center(),
-            Align2::CENTER_CENTER,
-            &tg_lang::tr::lng_profile_open_app_short(),
-            FontId::new(11.0, family_semibold()),
-            fg,
+        painter.rect_filled(r, r.height() / 2.0, colors.color(bg));
+        painter.text(
+            r.min + Vec2::new((r.height() / 2.0).floor(), style.text_top.0 as f32),
+            Align2::LEFT_TOP,
+            tg_lang::tr::lng_profile_open_app_short(),
+            font_id_from_style(style.style.font),
+            colors.color(fg),
         );
         return Some(r);
     }
@@ -1888,20 +2048,20 @@ fn paint_row_badges(
 
 fn paint_chat_type_icon(
     painter: &Painter,
-    rect: Rect,
+    at: Pos2,
     kind: DialogChatTypeIcon,
     active: bool,
     selected: bool,
     colors: &DialogColors<'_>,
 ) {
-    let icon = match kind {
-        DialogChatTypeIcon::None => return,
-        DialogChatTypeIcon::Group => pick_three_state(st::dialogs_chat_icon, active, selected),
-        DialogChatTypeIcon::Channel => pick_three_state(st::dialogs_channel_icon, active, selected),
-        DialogChatTypeIcon::Forum => pick_three_state(st::dialogs_forum_icon, active, selected),
-        DialogChatTypeIcon::Bot => pick_three_state(st::dialogs_bot_icon, active, selected),
-    };
-    paint_style_icon(painter, rect, icon, colors, None);
+    if let Some(icon) = chat_type_icon(kind) {
+        paint_icon_at(
+            painter,
+            at,
+            pick_three_state(icon, active, selected),
+            colors,
+        );
+    }
 }
 
 fn paint_verified_badge(
@@ -2049,7 +2209,7 @@ fn paint_send_state_icon(
         DialogSendState::Received => pick_three_state(st::dialogs_received_icon, active, selected),
         DialogSendState::Locked => pick_three_state(st::dialogs_lock_icon, active, selected),
     };
-    paint_style_icon(painter, rect, icon, colors, None);
+    paint_icon_at(painter, rect.min, icon, colors);
 }
 
 fn paint_typing_indicator(
@@ -2304,4 +2464,62 @@ fn galley_cut_hint(galley: &Galley, text: &str, budget: i32) -> Option<usize> {
         hint = end;
     }
     Some(hint)
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn icons_of_a_row_keep_their_own_size() {
+        let input = DialogRowInput {
+            width: 488,
+            chat_type_icon: DialogChatTypeIcon::Group,
+            name_text_width: 100,
+            peer_badge_width: 18,
+            display_pinned_icon: true,
+            ..Default::default()
+        };
+        let mut layout = layout_dialog_row(&input, &FontMetrics::default());
+        place_icons(&mut layout, &input);
+        // `dialogs_chat` is 16 px wide with 1 px in front, then `dialogsChatTypeSkip`.
+        assert_eq!(layout.name_rect.x, 68 + 1 + 16 + 3);
+        // The badge after the name has its room.
+        assert_eq!(layout.name_rect.right(), 478 - 18);
+        let badge = layout.peer_badge_rect.expect("badge");
+        assert_eq!(badge.x, layout.name_rect.x + 100);
+        // `dialogs_pinned` is 20 px and ends at the padding of the row.
+        let pin = layout.pinned_icon_rect.expect("pin");
+        assert_eq!((pin.x, pin.y, pin.width), (478 - 20, 34, 20));
+        let preview = layout.message_rect.expect("preview");
+        assert_eq!(preview.right(), 478 - 20 - 5);
+    }
+
+    #[test]
+    fn archive_names_the_chats_and_stresses_the_unread_ones() {
+        let palette = Palette::day();
+        let colors = DialogColors::new(&palette);
+        let mut summary = ArchiveSummary {
+            chat_count: 5,
+            unread_count: 1,
+            all_muted: true,
+            preview_titles: vec!["Ann".to_owned(), "Bo".to_owned(), "Cy".to_owned()],
+            preview_unread: vec![false, true, false],
+            collapsed: false,
+        };
+        let job = archive_preview_job(&summary, 400.0, false, &colors);
+        assert_eq!(job.text, "Ann, Bo, Cy and 2 more chats");
+        let stressed: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.font_id.family == family_semibold())
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect();
+        assert_eq!(stressed, ["Bo"]);
+
+        // "and 1 more chat" takes the last name along.
+        summary.chat_count = 4;
+        let job = archive_preview_job(&summary, 400.0, false, &colors);
+        assert_eq!(job.text, "Ann, Bo and 2 more chats");
+    }
 }

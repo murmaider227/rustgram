@@ -15,7 +15,6 @@ use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, CustomEmojiSet, Cus
 use tg_app_core::stand_in::theme::Palette;
 use tg_emoji::EmojiTextureCache;
 use tg_ui::custom_emoji::{CustomEmojiPaintContext, paint_registered_custom_emoji};
-use tg_ui::fonts::font_id_from_style;
 use tg_ui::tg_style::st;
 
 use super::emoji_list_widget::{EmojiListEvent, theme_color};
@@ -100,14 +99,21 @@ impl CustomEmojiSets {
         let left = (pan.header_left.0 - pan.margin.left.0 - pan.padding.left.0).max(0) as f32;
         let color = theme_color(ui.ctx(), "emojiPanHeaderFg", palette.window_sub_text_fg);
         let at = rect.min + Vec2::new(left, pan.header_top.0 as f32);
-        let font = font_id_from_style(st::emoji_pan_header_font);
         let title = if set.is_premium_only {
             format!("\u{1f512} {}", set.title)
         } else {
             set.title.clone()
         };
-        ui.painter()
-            .text(at, egui::Align2::LEFT_TOP, title, font, color);
+        let room = rect.right() - at.x;
+        super::paint_set_title(
+            ui.painter(),
+            at,
+            &title,
+            room,
+            rect.top(),
+            set.is_own,
+            color,
+        );
         rect
     }
 
@@ -242,6 +248,7 @@ mod tests {
         let set = |id, emoji: Vec<CustomEmojiTile>| CustomEmojiSet {
             id,
             title: "Set".to_owned(),
+            is_own: false,
             icon: None,
             is_premium_only: false,
             emoji: emoji.into(),

@@ -165,10 +165,9 @@ impl TgforkApp {
         cc: &eframe::CreationContext<'_>,
         settings: ShellSettings,
         settings_path: PathBuf,
-        working_dir: PathBuf,
-        data_name: String,
+        profile: crate::live::LiveProfile,
     ) -> Self {
-        Self::new_live_prefetched(cc, settings, settings_path, working_dir, data_name, None)
+        Self::new_live_prefetched(cc, settings, settings_path, profile, None)
     }
 
     /// Like [`Self::new_live`], continuing a [`crate::live::LiveBootstrapPrefetch`] that opened
@@ -178,8 +177,7 @@ impl TgforkApp {
         cc: &eframe::CreationContext<'_>,
         settings: ShellSettings,
         settings_path: PathBuf,
-        working_dir: PathBuf,
-        data_name: String,
+        profile: crate::live::LiveProfile,
         prefetch: Option<crate::live::LiveBootstrapPrefetch>,
     ) -> Self {
         crate::startup::profiler::mark("new_live_enter");
@@ -192,22 +190,17 @@ impl TgforkApp {
         crate::startup::script_fonts::install(&cc.egui_ctx);
         // Auto-night mode: the live windows of the real app follow the system dark mode.
         crate::window::controller::follow_platform_dark_mode();
+        let ctx = cc.egui_ctx.clone();
+        tg_platform::system_info::on_appearance_change(move || ctx.request_repaint());
         let mut live_host = match prefetch {
             Some(prefetch) => crate::live::LiveAppHost::bootstrap_prefetched(
                 egui_ctx,
                 settings,
                 settings_path,
-                working_dir,
-                data_name,
+                profile,
                 prefetch,
             ),
-            None => crate::live::LiveAppHost::bootstrap(
-                egui_ctx,
-                settings,
-                settings_path,
-                working_dir,
-                data_name,
-            ),
+            None => crate::live::LiveAppHost::bootstrap(egui_ctx, settings, settings_path, profile),
         };
         crate::startup::profiler::mark("new_live_after_bootstrap");
         live_host.set_window_hwnd(crate::live::passkeys::win32_hwnd_from_window_handle(cc));
@@ -825,6 +818,7 @@ impl eframe::App for TgforkApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         crate::startup::frame_trace::raw_input_hook(ctx, raw_input);
+        tg_ui::typed_letters::drop_keys_of_letters(&mut raw_input.events);
         tg_ui::wheel::name_trackpad(raw_input);
     }
 
@@ -896,23 +890,30 @@ fn build_notify_settings_store() -> NotifySettingsStore {
     store
 }
 
-/// Live-mode working directory and `tdata` key (`-key`, default `data`).
-fn live_working_dir_and_key(startup: Option<&StartupContext>) -> (PathBuf, String) {
-    startup
-        .map(|s| {
-            let key = if s.plan.parsed_args.key.is_empty() {
-                "data".to_owned()
-            } else {
-                s.plan.parsed_args.key.clone()
-            };
-            (s.plan.resolved_working_dir.path.clone(), key)
-        })
-        .unwrap_or_else(|| {
-            (
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                "data".to_owned(),
-            )
-        })
+/// The profile live mode opens: working directory, `tdata` key (`-key`, default `data`) and servers.
+fn live_profile(plan: Option<&crate::startup::StartupPlan>) -> crate::live::LiveProfile {
+    use tg_core::domain::Environment;
+    let Some(plan) = plan else {
+        return crate::live::LiveProfile {
+            working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            data_name: "data".to_owned(),
+            environment: Environment::Production,
+        };
+    };
+    let args = &plan.parsed_args;
+    crate::live::LiveProfile {
+        working_dir: plan.resolved_working_dir.path.clone(),
+        data_name: if args.key.is_empty() {
+            "data".to_owned()
+        } else {
+            args.key.clone()
+        },
+        environment: if args.test_mode {
+            Environment::Test
+        } else {
+            Environment::Production
+        },
+    }
 }
 
 /// Launches the native Windows desktop window titled `"Rustgram"`.
@@ -982,12 +983,12 @@ pub fn run_app(mut config: AppConfig) -> anyhow::Result<()> {
 
     let start_signed_in = config.start_signed_in;
     let live_mode = config.live_mode;
-    let live_target = live_mode.then(|| live_working_dir_and_key(startup.as_ref()));
+    let live_target = live_mode.then(|| live_profile(startup.as_ref().map(|s| &s.plan)));
     // Opening `tdata` and starting the MTProto sessions does not need the window, so it runs
     // while eframe creates the window and the GL context.
-    let live_prefetch = live_target.as_ref().and_then(|(working_dir, data_name)| {
-        crate::live::LiveBootstrapPrefetch::spawn(working_dir.clone(), data_name.clone())
-    });
+    let live_prefetch = live_target
+        .clone()
+        .and_then(crate::live::LiveBootstrapPrefetch::spawn);
     crate::startup::profiler::mark("before_eframe_run_native");
     eframe::run_native(
         "Rustgram",
@@ -995,15 +996,8 @@ pub fn run_app(mut config: AppConfig) -> anyhow::Result<()> {
         Box::new(move |cc| {
             crate::startup::profiler::mark("creator_cb_enter");
             follow_screen_lock(&cc.egui_ctx);
-            let mut app = if let Some((working_dir, data_name)) = live_target {
-                TgforkApp::new_live_prefetched(
-                    cc,
-                    settings,
-                    settings_path,
-                    working_dir,
-                    data_name,
-                    live_prefetch,
-                )
+            let mut app = if let Some(profile) = live_target {
+                TgforkApp::new_live_prefetched(cc, settings, settings_path, profile, live_prefetch)
             } else {
                 let mock_session = MockSession::new(start_signed_in);
                 TgforkApp::with_session(cc, mock_session, settings, settings_path)

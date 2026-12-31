@@ -122,3 +122,40 @@ fn the_sticker_of_an_emoji_is_loaded_when_it_stands_alone() {
         "a file each"
     );
 }
+
+/// `GifSectionsValue`: the categories of the GIFs are the emoji the server names, as far as the
+/// set of animated emoji has a sticker for them.
+#[test]
+fn the_gif_categories_are_the_emoji_of_the_config_that_have_a_sticker() {
+    use tg_api::AppConfigValue;
+    use tg_app_core::chat_helpers::backend::ChatHelpersBackend;
+
+    let (rpc, live) = build_live(
+        DataPeerId::from_user(DataUserId(PEER_ID as u64)),
+        vec![tl_message(
+            710,
+            tl_user_peer(PEER_ID),
+            PEER_ID,
+            "words",
+            None,
+        )],
+    );
+    rpc.set_handler(|ctor, _| {
+        (ctor == tl_fns::messages::GetStickerSet::CONSTRUCTOR_ID).then(|| set().to_bytes())
+    });
+    let texts = |live: &crate::session::LiveSession| -> Vec<String> {
+        let list = live.gif_categories();
+        assert_eq!(list[0].id, "recent", "the saved ones come first");
+        list.into_iter().skip(1).map(|c| c.query).collect()
+    };
+    // None of the usual ones is in this set.
+    assert!(texts(&live).is_empty());
+    let named = ["🦥", "🪫", "👋"].map(|emoji| AppConfigValue::String(emoji.to_owned()));
+    if let Ok(mut cache) = live.cache.lock() {
+        let list = AppConfigValue::Array(named.to_vec());
+        cache
+            .app_config
+            .insert("gif_search_emojies".to_owned(), list);
+    }
+    assert!(wait_until(|| texts(&live) == ["🦥", "👋"]));
+}

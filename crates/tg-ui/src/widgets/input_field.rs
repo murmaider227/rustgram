@@ -54,6 +54,14 @@ pub struct InputField<'a> {
     width: Option<f32>,
     lines: Option<usize>,
     main: bool,
+    formatted: Option<Formatted<'a>>,
+}
+
+/// The formatting of the text in a field of several lines, and its colors.
+#[derive(Clone, Copy)]
+pub(super) struct Formatted<'a> {
+    pub entities: &'a [tg_text::EntityInText],
+    pub palette: &'a super::rich_input::RichInputPalette,
 }
 
 /// Whether the boxes drawn now are under another one ([`cover_fields`]).
@@ -138,6 +146,7 @@ impl<'a> InputField<'a> {
             width: None,
             lines: None,
             main: false,
+            formatted: None,
         }
     }
 
@@ -206,6 +215,12 @@ impl<'a> InputField<'a> {
         );
         ctx.data_mut(|d| d.insert_temp(key, st));
         ctx.request_repaint();
+    }
+
+    /// Paints the text with its formatting.
+    pub(super) fn formatted(mut self, look: Formatted<'a>) -> Self {
+        self.formatted = Some(look);
+        self
     }
 
     /// Render the input field in `ui`.
@@ -337,6 +352,8 @@ impl<'a> InputField<'a> {
                 child_ui.add_sized(text_rect.size(), te)
             }
             InputFieldMode::MultiLine => {
+                let plain =
+                    super::rich_input::RichInputPalette::from_colors(text_fg, text_fg, false);
                 let needs_scroll = desired_h >= self.style.height_max - 0.5;
                 let mut inner_resp: Option<Response> = None;
                 ScrollArea::vertical()
@@ -358,6 +375,20 @@ impl<'a> InputField<'a> {
                             .desired_rows(1);
                         if let Some(limit) = self.max_length {
                             te = te.char_limit(limit);
+                        }
+                        let size = font_id.size;
+                        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+                            let (entities, palette) = self
+                                .formatted
+                                .map_or((&[][..], &plain), |look| (look.entities, look.palette));
+                            let text = text.as_str();
+                            let job = super::rich_input::build_rich_edit_layout_job(
+                                text, entities, size, width, palette,
+                            );
+                            crate::bidi::align_rtl_rows(ui.painter().layout_job(job), width)
+                        };
+                        if self.formatted.is_some() {
+                            te = te.layouter(&mut layouter);
                         }
                         inner_resp = Some(ui.add(te));
                     });

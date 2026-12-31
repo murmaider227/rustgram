@@ -204,7 +204,7 @@ impl DeleteChatBoxState {
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let mut modal = BoxModal::new(id, String::new())
-            .width(st::box_width.0 as f32 + 28.0)
+            .width(st::box_width.0 as f32)
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
             .add_button(BoxButton::attention("delete", self.confirm_label()));
         modal.show_close_button = false;
@@ -261,46 +261,74 @@ impl DeleteChatBoxState {
 
     /// `Ui::IconWithTitle`: the 48 px userpic and the bold title centered beside it.
     fn paint_header(&self, ui: &mut Ui, colors: &dyn Colors) {
-        let width = ui.available_width().max(USERPIC_SIZE);
-        let (row, resp) = ui.allocate_exact_size(Vec2::new(width, USERPIC_SIZE), Sense::hover());
-        let title = self.header_title();
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, title.clone())
-        });
-        let painter = ui.painter();
-        let pic = Rect::from_min_size(row.min, Vec2::splat(USERPIC_SIZE));
-        if self.peer_kind == InfoPeerKind::SavedMessages {
+        let pic = if self.peer_kind == InfoPeerKind::SavedMessages {
             // `showSavedMessagesOnSelf(true)`.
-            EmptyUserpic::paint_saved_messages(painter, pic, colors);
+            HeaderPicture::SavedMessages
         } else {
-            let empty = EmptyUserpic::for_color_index(self.color_index, &self.peer_title, colors);
-            if self.is_forum {
-                empty.paint_rounded_or_photo(
-                    painter,
-                    pic,
-                    USERPIC_SIZE * FORUM_RADIUS_MULTIPLIER,
-                    self.peer_id.0,
-                );
+            HeaderPicture::Peer {
+                peer_id: self.peer_id,
+                title: &self.peer_title,
+                color_index: self.color_index,
+                is_forum: self.is_forum,
+            }
+        };
+        icon_with_title(ui, pic, self.header_title(), colors);
+    }
+}
+
+/// The picture of [`icon_with_title`].
+pub(super) enum HeaderPicture<'a> {
+    SavedMessages,
+    Peer {
+        peer_id: PeerId,
+        title: &'a str,
+        color_index: u8,
+        is_forum: bool,
+    },
+}
+
+/// `Ui::IconWithTitle`.
+pub(super) fn icon_with_title(
+    ui: &mut Ui,
+    picture: HeaderPicture<'_>,
+    title: String,
+    colors: &dyn Colors,
+) {
+    let width = ui.available_width().max(USERPIC_SIZE);
+    let (row, resp) = ui.allocate_exact_size(Vec2::new(width, USERPIC_SIZE), Sense::hover());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, title.clone())
+    });
+    let painter = ui.painter();
+    let pic = Rect::from_min_size(row.min, Vec2::splat(USERPIC_SIZE));
+    match picture {
+        HeaderPicture::SavedMessages => EmptyUserpic::paint_saved_messages(painter, pic, colors),
+        HeaderPicture::Peer {
+            peer_id,
+            title,
+            color_index,
+            is_forum,
+        } => {
+            let empty = EmptyUserpic::for_color_index(color_index, title, colors);
+            if is_forum {
+                let radius = USERPIC_SIZE * FORUM_RADIUS_MULTIPLIER;
+                empty.paint_rounded_or_photo(painter, pic, radius, peer_id.0);
             } else {
-                empty.paint_circle_or_photo(painter, pic, self.peer_id.0);
+                empty.paint_circle_or_photo(painter, pic, peer_id.0);
             }
         }
-        let left = pic.right() + TITLE_SKIP;
-        let font = FontId::new(TITLE_FONT_SIZE, family_semibold());
-        let galley = painter.layout_no_wrap(title, font, colors.color("boxTitleFg"));
-        let max_w = (row.right() - left).max(0.0);
-        let clip = Rect::from_min_max(Pos2::new(left, row.top()), row.max);
-        painter.with_clip_rect(clip).galley(
-            Align2::LEFT_CENTER
-                .align_size_within_rect(
-                    Vec2::new(galley.size().x.min(max_w), galley.size().y),
-                    clip,
-                )
-                .min,
-            galley,
-            colors.color("boxTitleFg"),
-        );
     }
+    let left = pic.right() + TITLE_SKIP;
+    let font = FontId::new(TITLE_FONT_SIZE, family_semibold());
+    let galley = painter.layout_no_wrap(title, font, colors.color("boxTitleFg"));
+    let max_w = (row.right() - left).max(0.0);
+    let clip = Rect::from_min_max(Pos2::new(left, row.top()), row.max);
+    let size = Vec2::new(galley.size().x.min(max_w), galley.size().y);
+    painter.with_clip_rect(clip).galley(
+        Align2::LEFT_CENTER.align_size_within_rect(size, clip).min,
+        galley,
+        colors.color("boxTitleFg"),
+    );
 }
 
 /// `DeleteAndLeaveHandler`: builds the box for `peer` from the backend (`CanDeleteChatForEveryone`,
@@ -324,27 +352,6 @@ where
         !backend.folders_including_peer(peer.id).is_empty(),
     )
     .with_future_creator(future_creator)
-}
-
-/// The steps of `finish` in `DeleteChatBox` that come before `deleteConversation`: block the bot
-/// (`blockedPeers().block`) and remove the chat from its folders (`RemoveChatFromFilters`).
-pub fn before_delete_conversation<B>(
-    backend: &mut B,
-    peer_id: PeerId,
-    block_bot: bool,
-    remove_from_folders: bool,
-) where
-    B: DialogsBackend + InfoBackend + ?Sized,
-{
-    if block_bot && !InfoBackend::peer_profile(backend, peer_id).is_some_and(|p| p.is_blocked) {
-        // `blockedPeers().block`: the chat goes whether or not the block did, and nobody waits.
-        if let Err(err) = backend.report_spam_and_block(peer_id, false, false) {
-            tracing::warn!("the bot was not blocked: {err}");
-        }
-    }
-    if remove_from_folders {
-        backend.remove_peer_from_all_folders(peer_id);
-    }
 }
 
 #[cfg(test)]

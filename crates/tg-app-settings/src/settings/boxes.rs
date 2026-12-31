@@ -95,6 +95,7 @@ pub struct SettingsBox<'a> {
     buttons: Vec<BoxButton>,
     left: Option<BoxButton>,
     by_enter: bool,
+    content_height: Option<f32>,
 }
 
 /// What is kept of a box between two frames.
@@ -115,6 +116,7 @@ impl<'a> SettingsBox<'a> {
             buttons: Vec::new(),
             left: None,
             by_enter: true,
+            content_height: None,
         }
     }
 
@@ -150,6 +152,14 @@ impl<'a> SettingsBox<'a> {
     #[must_use]
     pub const fn enter_is_for_body(mut self) -> Self {
         self.by_enter = false;
+        self
+    }
+
+    /// The height of all between the title and the buttons, whatever is in it
+    /// (`setMinHeight` with `setMaxHeight`).
+    #[must_use]
+    pub const fn content_height(mut self, height: f32) -> Self {
+        self.content_height = Some(height);
         self
     }
 
@@ -202,7 +212,7 @@ impl<'a> SettingsBox<'a> {
             pressed = Pressed::Button(0);
         }
 
-        let window = ctx.content_rect();
+        let window = tg_ui::layers::window_body(ctx);
         let width = self.width.min(window.width() - 2.0 * WINDOW_MARGIN);
         let height = last.size.y.min(window.height() - 2.0 * WINDOW_MARGIN);
         let corner = Pos2::new(
@@ -225,11 +235,7 @@ impl<'a> SettingsBox<'a> {
             .show(ctx, |ui| {
                 ui.set_clip_rect(window);
                 let (_, scrim) = ui.allocate_exact_size(window.size(), Sense::click());
-                ui.painter().rect_filled(
-                    window,
-                    CornerRadius::ZERO,
-                    colors.color("layerBg").gamma_multiply(progress),
-                );
+                tg_ui::dim::dim(ui.painter(), window, progress);
                 let card = Rect::from_min_size(corner, Vec2::new(width, height));
                 // A click between the rows of the box is not a click beside it.
                 ui.interact(card, area_id.with("card"), Sense::click());
@@ -250,12 +256,22 @@ impl<'a> SettingsBox<'a> {
                 if !self.title.is_empty() {
                     paint_title(ui, &self.title, &self.additional, &style, colors);
                 }
+                let titled = ui.min_rect().height();
                 pinned(ui);
                 let used = ui.min_rect().height();
-                let room = (window.height() - 2.0 * WINDOW_MARGIN - used - footer).max(80.0);
+                let mut top_line = None;
+                let mut room = (window.height() - 2.0 * WINDOW_MARGIN - used - footer).max(80.0);
+                if let Some(height) = self.content_height {
+                    room = room.min((height - (used - titled)).max(80.0));
+                    let line = Rect::from_min_size(
+                        Pos2::new(corner.x, corner.y + used),
+                        Vec2::new(width, st::line_width.scaled() as f32),
+                    );
+                    top_line = Some(line);
+                }
                 TgScrollArea::new(self.id, ScrollAreaStyle::solid(colors))
                     .max_height(room)
-                    .fit_content(true)
+                    .fit_content(self.content_height.is_none())
                     .show_shadows(true)
                     .show(ui, |ui| {
                         ui.set_width(width);
@@ -263,6 +279,10 @@ impl<'a> SettingsBox<'a> {
                         body(ui);
                         ui.ctx().data_mut(|d| d.insert_temp(in_box_key(), false));
                     });
+                if let Some(line) = top_line {
+                    ui.painter()
+                        .rect_filled(line, CornerRadius::ZERO, colors.color("shadowFg"));
+                }
                 if has_buttons
                     && let Some(number) =
                         show_buttons(ui, &self.buttons, self.left.as_ref(), &style, colors)

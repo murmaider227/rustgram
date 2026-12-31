@@ -22,10 +22,12 @@ use tg_history::consts::{
     HISTORY_REPLY_PADDING, HISTORY_REPLY_PREVIEW, HISTORY_REPLY_PREVIEW_MARGIN,
 };
 
-use crate::history::backend::{HistoryBackend, ReplyHeader, ReplyThumb};
+use crate::history::backend::{HistoryBackend, ReplyHeader, ReplyLink, ReplyThumb};
+use crate::history::look;
 use crate::history::media::MediaAssetCache;
 use tg_app_core::info::backend::SharedMediaThumb;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_ui::tg_style::{st, structs::IconEmoji};
 
 /// `st::roundRadiusSmall` (`Images::Option::RoundSmall`).
 const ROUND_RADIUS_SMALL: u8 = 3;
@@ -44,6 +46,68 @@ pub const fn reply_preview_skip() -> i32 {
         + HISTORY_REPLY_PREVIEW
         + HISTORY_REPLY_PREVIEW_MARGIN.right
         - HISTORY_REPLY_PADDING.left
+}
+
+/// The icon before the name in a reply to a message of another chat (`PeerEmoji`), and the one
+/// before the words of an answered story.
+#[must_use]
+pub fn reply_icons(
+    reply: &ReplyHeader,
+    link: Option<ReplyLink>,
+) -> (Option<&'static IconEmoji>, Option<&'static IconEmoji>) {
+    match link {
+        // Whether a channel or a group is meant is not known here: a group answers under its own
+        // name only for a hidden admin.
+        Some(ReplyLink::OtherChat { channel, .. }) if channel == reply.author_color_id => {
+            (Some(&st::history_reply_channel), None)
+        }
+        Some(ReplyLink::OtherChat { .. } | ReplyLink::PrivateChat) => {
+            (Some(&st::history_reply_user), None)
+        }
+        Some(ReplyLink::Story { .. }) => (None, Some(&st::history_reply_story_icon)),
+        None => (None, None),
+    }
+}
+
+/// The measured sizes of the reply header `reply` (`Reply::update`).
+#[must_use]
+pub fn reply_input(
+    painter: &egui::Painter,
+    reply: &ReplyHeader,
+    link: Option<ReplyLink>,
+    fonts: &tg_history::consts::FontMetrics,
+) -> tg_history::ReplyInput {
+    let width = |text: &str, font: FontId| {
+        painter
+            .layout_no_wrap(text.replace('\n', " "), font, Color32::WHITE)
+            .size()
+            .x
+            .ceil() as i32
+    };
+    let text = match &reply.quote_text {
+        Some(quote) => quote.as_str(),
+        None => reply.preview_text.as_str(),
+    };
+    let (name_icon, text_icon) = reply_icons(reply, link);
+    let room = |icon: Option<&IconEmoji>| icon.map_or(0, |i| look::icon_emoji_width(i) as i32);
+    tg_history::ReplyInput {
+        name_width: room(name_icon)
+            + width(
+                &reply.author_name,
+                FontId::new(13.0, tg_ui::fonts::family_semibold()),
+            ),
+        text_width: room(text_icon)
+            + width(
+                text,
+                tg_ui::fonts::italic_if(FontId::proportional(13.0), reply.preview_italic),
+            ),
+        text_wrapped_height: fonts.normal.height,
+        has_preview: reply.preview_thumb_rgb.is_some(),
+        multiline: false,
+        expanded: false,
+        name_icons_skip: 0,
+        outline_width: QUOTE_OUTLINE,
+    }
 }
 
 /// Where the preview is drawn inside a reply header at `reply_rect`

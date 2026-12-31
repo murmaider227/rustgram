@@ -5,14 +5,17 @@
 //! `Telegram/SourceFiles/dialogs/dialogs_widget.cpp`.
 
 use egui::{
-    Align2, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Pos2, Rect, Sense, Stroke, TextEdit,
-    Ui, Vec2,
+    CornerRadius, CursorIcon, Frame, Id, Key, Margin, Pos2, Rect, Response, Sense, Stroke,
+    TextEdit, Ui, UiBuilder, Vec2,
 };
+use tg_ui::effects::ripple::{RippleMask, update_and_paint_ripple};
 use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
 use tg_ui::icons::paint_style_icon;
-use tg_ui::style::{PopupMenuStyle, ToggleStyle};
+use tg_ui::style::{PopupMenuStyle, RippleAnimationStyle, ToggleStyle, UnreadBadgeStyle};
 use tg_ui::tg_style::st;
+use tg_ui::tg_style::structs::IconButton as IconButtonSt;
 use tg_ui::theme::Colors;
+use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge};
 use tg_ui::widgets::buttons::IconButton;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
@@ -21,11 +24,12 @@ use std::sync::Arc;
 use crate::dialogs::backend::{
     ChatFolder, DialogListQuery, DialogsBackend, SearchPlace, SearchRequest, SearchResults,
 };
+use crate::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
 use crate::dialogs::filters_menu::{
     FiltersMenuAction, FiltersMenuWidget, show_folder_tabs_counting,
 };
-use crate::dialogs::inner::{DialogsInnerWidget, InnerAction};
-use crate::dialogs::layout::{DialogColors, paint_semibold_text};
+use crate::dialogs::inner::{ArchiveRequest, DialogsInnerWidget, InnerAction, archive_about_rows};
+use crate::dialogs::layout::{DialogColors, icon_size, paint_icon_at, paint_text_from_top};
 use crate::dialogs::list_cache::VersionedRead;
 use crate::dialogs::search::{
     DialogsSearchState, HashOrCashtag, SearchKeyboardItem, SearchViewAction,
@@ -33,15 +37,18 @@ use crate::dialogs::search::{
     is_hash_or_cashtag_search_query, paint_search_scope_chip, show_search_body,
     show_search_header_tabs,
 };
+use crate::dialogs::selection::{SelectionEvent, SelectionQuestion};
 use crate::dialogs::strings;
 use crate::dialogs::suggestions::{
     KEY_BIRTHDAY_CONTACTS_TODAY, PromoDataSnapshot, PromoSuggestion, PromoSuggestionsState,
-    SuggestionAction, render_top_bar_suggestion,
+    SuggestionAction, render_top_bar_suggestion, top_bar_suggestion_height,
 };
+use tg_app_core::dialogs::removal::ArchivedChats;
 use tg_app_core::history::backend::ListState;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{FilterId, MsgId, PeerId};
+use tg_app_core::user_error::LimitBoxKind;
 
 /// High-level events emitted by [`DialogsPanel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +80,8 @@ pub enum DialogsPanelAction {
     ActivateSuggestion(PromoSuggestion),
     /// Informational toast message.
     Toast(String),
+    /// Chats went into the archive: a note with "Undo".
+    Archived(ArchivedChats),
     /// Open a conversation in a separate window (`"Open in new window"`).
     OpenInNewWindow(PeerId),
     /// Block or unblock a user / bot from the chat-list menu (`Filler::addBlockUser`).
@@ -89,6 +98,25 @@ pub enum DialogsPanelAction {
         /// `true` for "Clear history".
         just_clear: bool,
     },
+    /// Ask before something is done, or show a box.
+    Ask(DialogsQuestion),
+    /// Chats cannot be pinned: the box that says why.
+    Refused(LimitBoxKind),
+    /// "Create new folder" with these chats.
+    CreateFolder(Vec<PeerId>),
+}
+
+/// A question or a box that is drawn over the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogsQuestion {
+    /// What to do with the chosen chats.
+    Chats(SelectionQuestion),
+    /// "Clear" at the recent searches.
+    ClearRecent,
+    /// "Remove from News" of a private channel: there is no way back into it.
+    LeaveNews(PeerId),
+    /// Of the menu of the archive.
+    Archive(ArchiveRequest),
 }
 
 /// Keyboard command mapped from tdesktop's `Shortcuts::Command` (`dialogs_inner_widget.cpp:6484-6620`).
@@ -253,6 +281,10 @@ pub struct DialogsPanel {
     /// A local passcode is set: the lock is shown at the search field.
     pub has_passcode: bool,
     lock_menu: PopupMenuState,
+    /// The menu of the bar over the archived chats.
+    archive_menu: EntryMenu,
+    /// What was chosen in it.
+    archive_request: Option<ArchiveRequest>,
     last_promo_snapshot: Option<PromoDataSnapshot>,
     last_birthdays_date: Option<(i32, u8, u8)>,
     request_search_focus: bool,
@@ -293,11 +325,6 @@ pub struct DialogsSearchRow {
     pub lock_width: f32,
 }
 
-/// `dialogsMenuToggle` width / height.
-const MENU_TOGGLE_SIZE: f32 = 40.0;
-/// `dialogsFilter.heightMin`.
-const SEARCH_FIELD_HEIGHT: f32 = 35.0;
-
 impl Default for DialogsPanel {
     fn default() -> Self {
         Self::new()
@@ -322,6 +349,8 @@ impl DialogsPanel {
             reduced_motion: false,
             has_passcode: false,
             lock_menu: PopupMenuState::new(),
+            archive_menu: EntryMenu::default(),
+            archive_request: None,
             last_promo_snapshot: None,
             last_birthdays_date: None,
             request_search_focus: false,
@@ -412,6 +441,13 @@ impl DialogsPanel {
         }
     }
 
+    /// Shows the archived chats (`SessionController::openFolder`).
+    pub fn open_archive(&mut self) {
+        self.cancel_search();
+        self.opened_archive = true;
+        self.inner.scroll_to_top();
+    }
+
     /// Cancels search mode and clears the query, returning `true` if search was active.
     pub fn cancel_search(&mut self) -> bool {
         if !self.search_active
@@ -480,6 +516,10 @@ impl DialogsPanel {
         active_peer: PeerId,
     ) -> Option<DialogsPanelAction> {
         match shortcut {
+            DialogsShortcut::FocusSearch if self.opened_archive && !self.search_active => {
+                self.search_in_opened_archive();
+                None
+            }
             DialogsShortcut::FocusSearch => {
                 self.search_active = true;
                 self.request_search_focus = true;
@@ -488,6 +528,9 @@ impl DialogsPanel {
             DialogsShortcut::Escape => {
                 if self.inner.is_context_menu_open() {
                     self.inner.close_context_menu();
+                    return None;
+                }
+                if self.inner.clear_selection() {
                     return None;
                 }
                 if self.escape_search() {
@@ -669,6 +712,10 @@ impl DialogsPanel {
                     .inner
                     .keyboard_selected_peer()
                     .or_else(|| slice.entries.first().map(|d| d.peer_id))?;
+                if self.inner.selection.is_active() {
+                    self.inner.toggle_by_key(backend, &slice, pid);
+                    return None;
+                }
                 Some(DialogsPanelAction::SelectPeer(pid))
             }
             _ => None,
@@ -904,6 +951,10 @@ impl DialogsPanel {
         }
 
         let in_archive = self.opened_archive && !self.search_active;
+        if self.search_active {
+            let _ = self.inner.clear_selection();
+        }
+        let header_top = ui.cursor().min;
         // Between the title of the archive and its search button.
         let archive_bar = Rect::from_min_max(
             ui.cursor().min + Vec2::new(54.0, 10.0),
@@ -912,8 +963,11 @@ impl DialogsPanel {
 
         // 1. Top bar: Archive subsection header OR compact rail controls OR hamburger + search input.
         if in_archive {
-            if self.show_archive_top_bar(ui, compact_small_column, palette) {
+            if self.show_archive_top_bar(ui, &*backend, compact_small_column, palette) {
                 self.opened_archive = false;
+            }
+            if let Some(request) = self.archive_request.take() {
+                action = Some(DialogsPanelAction::Ask(DialogsQuestion::Archive(request)));
             }
         } else if compact_small_column {
             if let Some(a) = self.show_compact_top_bar(ui, show_hamburger, palette) {
@@ -972,6 +1026,11 @@ impl DialogsPanel {
             self.lock_menu.close();
         }
 
+        let header = Rect::from_min_size(
+            header_top,
+            Vec2::new(full_rect.width(), st::top_bar_height.0 as f32),
+        );
+
         // 2. Horizontal folder tabs when vertical sidebar is hidden and not searching/in archive.
         if show_horizontal_folders
             && !compact_small_column
@@ -1028,6 +1087,7 @@ impl DialogsPanel {
                     }
                 });
         } else {
+            let mut suggestion_height = 0.0;
             if !compact_small_column && !self.opened_archive {
                 if let Some(snap) = backend.promo_data()
                     && self.last_promo_snapshot.as_ref() != Some(&snap)
@@ -1049,33 +1109,16 @@ impl DialogsPanel {
                     }
                     self.last_birthdays_date = Some(today_key);
                 }
-                if let Some(sug_act) =
-                    render_top_bar_suggestion(ui, &mut self.promo_suggestions, palette)
-                {
-                    match sug_act {
-                        SuggestionAction::Activate(s) => {
-                            action = Some(DialogsPanelAction::ActivateSuggestion(s));
-                        }
-                        SuggestionAction::Dismiss { key, peer_id } => {
-                            match backend.dismiss_promo_suggestion(peer_id, &key) {
-                                Ok(_) if key == KEY_BIRTHDAY_CONTACTS_TODAY => {
-                                    action = Some(DialogsPanelAction::Toast(
-                                        tg_lang::tr::lng_dialogs_suggestions_birthday_contact_dismiss(
-                                        ),
-                                    ));
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    action = Some(DialogsPanelAction::Toast(
-                                        tg_app_core::user_error::toast_error("widget", &err),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
+                suggestion_height = top_bar_suggestion_height(
+                    ui.painter(),
+                    &self.promo_suggestions,
+                    ui.available_width(),
+                    palette,
+                );
             }
 
+            let list_place = ui.available_rect_before_wrap();
+            self.inner.set_top_skip(suggestion_height);
             let list = self.current_list();
             let show_folder_tags = self.show_folder_tags || backend.folder_tags_enabled();
             self.inner.set_quick_dialog_action(self.quick_dialog_action);
@@ -1103,6 +1146,15 @@ impl DialogsPanel {
                     InnerAction::Toast(msg) => {
                         action = Some(DialogsPanelAction::Toast(msg));
                     }
+                    InnerAction::Archived(chats) => {
+                        action = Some(DialogsPanelAction::Archived(chats));
+                    }
+                    InnerAction::Refused(refusal) => {
+                        action = Some(DialogsPanelAction::Refused(refusal));
+                    }
+                    InnerAction::CreateFolder(peer) => {
+                        action = Some(DialogsPanelAction::CreateFolder(vec![peer]));
+                    }
                     InnerAction::OpenInNewWindow(pid) => {
                         action = Some(DialogsPanelAction::OpenInNewWindow(pid));
                     }
@@ -1115,6 +1167,10 @@ impl DialogsPanel {
                     InnerAction::OpenSelectTone(pid) => {
                         action = Some(DialogsPanelAction::OpenSelectTone(pid));
                     }
+                    InnerAction::Archive(request) => {
+                        let question = DialogsQuestion::Archive(request);
+                        action = Some(DialogsPanelAction::Ask(question));
+                    }
                     InnerAction::ConfirmDelete {
                         peer_id,
                         just_clear,
@@ -1123,6 +1179,33 @@ impl DialogsPanel {
                             peer_id,
                             just_clear,
                         });
+                    }
+                }
+            }
+
+            // The card lies over the list, which scrolls under it (`MountTopBarSuggestion`).
+            if suggestion_height > 0.0
+                && let Some(sug_act) =
+                    render_top_bar_suggestion(ui, list_place, &mut self.promo_suggestions, palette)
+            {
+                match sug_act {
+                    SuggestionAction::Activate(s) => {
+                        action = Some(DialogsPanelAction::ActivateSuggestion(s));
+                    }
+                    SuggestionAction::Dismiss { key, peer_id } => {
+                        match backend.dismiss_promo_suggestion(peer_id, &key) {
+                            Ok(_) if key == KEY_BIRTHDAY_CONTACTS_TODAY => {
+                                action = Some(DialogsPanelAction::Toast(
+                                    tg_lang::tr::lng_dialogs_suggestions_birthday_contact_dismiss(),
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                action = Some(DialogsPanelAction::Toast(
+                                    tg_app_core::user_error::toast_error("widget", &err),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1169,6 +1252,29 @@ impl DialogsPanel {
                     self.inner.scroll_to_top();
                 }
             }
+        }
+
+        let list = self.current_list();
+        let selection = &mut self.inner.selection;
+        if let Some(event) = selection.show_bar(ui, header, backend, list, &colors) {
+            action = Some(match event {
+                SelectionEvent::Toast(text) => DialogsPanelAction::Toast(text),
+                SelectionEvent::Archived(chats) => DialogsPanelAction::Archived(chats),
+                SelectionEvent::Refused(refusal) => DialogsPanelAction::Refused(refusal),
+                SelectionEvent::CreateFolder(chats) => DialogsPanelAction::CreateFolder(chats),
+                SelectionEvent::Block(peer) => DialogsPanelAction::ToggleBlock(peer),
+                SelectionEvent::Ask(question) => {
+                    DialogsPanelAction::Ask(DialogsQuestion::Chats(question))
+                }
+                SelectionEvent::ConfirmDelete {
+                    peer_id,
+                    just_clear,
+                } => DialogsPanelAction::ConfirmDelete {
+                    peer_id,
+                    just_clear,
+                },
+            });
+            self.inner.reread_list();
         }
 
         action
@@ -1250,7 +1356,7 @@ impl DialogsPanel {
                 backend.remove_recent_search_peer(pid);
             }
             SearchViewAction::ClearRecentPeers => {
-                backend.clear_recent_search_peers();
+                *out = Some(DialogsPanelAction::Ask(DialogsQuestion::ClearRecent));
             }
             SearchViewAction::RemoveTopPeer(pid) => {
                 backend.remove_top_peer(pid);
@@ -1307,107 +1413,147 @@ impl DialogsPanel {
         action
     }
 
+    /// The bar over the archived chats (`TopBarWidget` with `Section::ChatsList`): the arrow back
+    /// with the counter of the main list, the title and the menu.
     fn show_archive_top_bar(
         &mut self,
         ui: &mut Ui,
+        backend: &dyn DialogsBackend,
         compact_small_column: bool,
         palette: &Palette,
     ) -> bool {
         let colors = DialogColors::new(palette);
-        let mut go_back = false;
-        let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
+        let height = st::top_bar_height.0 as f32;
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, colors.window_bg());
 
-        let back_rect = Rect::from_center_size(
-            Pos2::new(
-                if compact_small_column {
-                    rect.center().x
-                } else {
-                    rect.left() + 26.0
-                },
-                rect.center().y,
-            ),
-            Vec2::splat(34.0),
-        );
-        let back_resp = ui.interact(
+        let back = &st::history_top_bar_back;
+        let back_size = Vec2::new(back.width.0 as f32, back.height.0 as f32);
+        let back_left = if compact_small_column {
+            ((rect.width() - back_size.x) / 2.0).floor()
+        } else {
+            0.0
+        };
+        let back_rect = Rect::from_min_size(rect.min + Vec2::new(back_left, 0.0), back_size);
+        let go_back = icon_button_at(
+            ui,
             back_rect,
             ui.scope_id().with("tg_archive_back"),
-            Sense::click(),
-        );
-        if back_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(back_rect.center(), 17.0, colors.color("windowBgOver"));
-        }
-        paint_style_icon(
-            ui.painter(),
-            back_rect,
-            st::back_button_icon,
+            back,
+            &tg_lang::tr::lng_go_back(),
             &colors,
-            Some(colors.sub_text_fg()),
-        );
-        if back_resp
-            .on_hover_text(tg_lang::tr::lng_filters_all())
-            .clicked()
-        {
-            go_back = true;
-        }
+        )
+        .clicked();
 
-        if !compact_small_column {
-            paint_semibold_text(
+        // `TopBarWidget::refreshUnreadBadge`.
+        let include_muted = self.filters_sidebar.includes_muted_in_badges();
+        let folders = self.shown_folders(ui, backend);
+        let (count, muted) = folders
+            .iter()
+            .find(|folder| folder.id == FilterId::ALL)
+            .map_or((0, false), |folder| {
+                folder.unread.badge_display(include_muted)
+            });
+        if count > 0 {
+            paint_unread_badge(
                 ui.painter(),
-                Pos2::new(rect.left() + 54.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                &tg_lang::tr::lng_archived_name(),
-                font_id_from_style(st::semibold_font),
-                colors.bold_fg(),
-            );
-
-            // Search inside archive button.
-            let search_rect = Rect::from_center_size(
-                Pos2::new(rect.right() - 24.0, rect.center().y),
-                Vec2::splat(32.0),
-            );
-            let search_resp = ui.interact(
-                search_rect,
-                ui.scope_id().with("tg_archive_search"),
-                Sense::click(),
-            );
-            if search_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    search_rect.center(),
-                    16.0,
-                    colors.color("windowBgOver"),
-                );
-            }
-            paint_style_icon(
-                ui.painter(),
-                search_rect,
-                st::box_field_search_icon,
+                &tg_history::format_unread_counter_short(i32::try_from(count).unwrap_or(i32::MAX)),
+                Pos2::new(
+                    back_rect.right(),
+                    back_rect.top() + st::title_unread_counter_top.0 as f32,
+                ),
+                &UnreadBadgeStyle {
+                    muted,
+                    ..UnreadBadgeStyle::default()
+                },
+                UnreadBadgeKind::Dialogs,
+                0,
                 &colors,
-                Some(colors.sub_text_fg()),
             );
-            if search_resp
-                .on_hover_text(strings::TOOLTIP_SEARCH_IN_ARCHIVE)
-                .clicked()
-            {
-                self.search_active = true;
-                self.search_state.in_archive = true;
-                self.request_search_focus = true;
-            }
+        }
+        if compact_small_column {
+            return go_back;
         }
 
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.left(), rect.bottom() - 0.5),
-                Pos2::new(rect.right(), rect.bottom() - 0.5),
-            ],
-            Stroke::new(1.0, colors.divider()),
+        let font = font_id_from_style(st::history_saved_font);
+        let space = ui
+            .painter()
+            .layout_no_wrap(
+                " ".to_owned(),
+                font_id_from_style(st::normal_font),
+                colors.bold_fg(),
+            )
+            .size()
+            .x
+            .ceil();
+        let font_size = font.size;
+        let title = ui.painter().layout_no_wrap(
+            tg_lang::tr::lng_archived_name(),
+            font,
+            colors.color("dialogsNameFg"),
         );
+        let title_top = ((height - title.size().y.round()) / 2.0).floor();
+        paint_text_from_top(
+            ui.painter(),
+            Pos2::new(back_rect.right() + space, rect.top() + title_top),
+            title,
+            font_size,
+            colors.bold_fg(),
+        );
+
+        let menu = &st::top_bar_menu_toggle;
+        let menu_size = Vec2::new(menu.width.0 as f32, menu.height.0 as f32);
+        let menu_rect =
+            Rect::from_min_size(Pos2::new(rect.right() - menu_size.x, rect.top()), menu_size);
+        let toggle = icon_button_at(
+            ui,
+            menu_rect,
+            ui.scope_id().with("tg_archive_menu"),
+            menu,
+            &tg_lang::tr::lng_chat_menu(),
+            &colors,
+        );
+        if toggle.clicked() && !self.archive_menu.is_open() {
+            let position = st::top_bar_menu_position;
+            let corner = Pos2::new(
+                rect.right() + position.x.0 as f32,
+                rect.top() + position.y.0 as f32,
+            );
+            self.archive_menu.open_below(ui.ctx(), corner);
+        }
+        if self.archive_menu.is_open() {
+            // `Filler::fillArchiveActions` of the opened archive.
+            let mut rows = vec![EntryMenuRow::action(
+                "search",
+                tg_lang::tr::lng_dlg_filter(),
+                Some(st::menu_icon_search),
+            )];
+            rows.extend(archive_about_rows());
+            let menu_style = PopupMenuStyle::from_tg(&st::popup_menu_with_icons, &colors);
+            let chosen = self.archive_menu.show(
+                ui.ctx(),
+                Id::unique("tg_archive_top_menu"),
+                &rows,
+                &menu_style,
+                &colors,
+            );
+            if let Some(chosen) = chosen {
+                match ArchiveRequest::of(&chosen, backend) {
+                    Some(request) => self.archive_request = Some(request),
+                    None => self.search_in_opened_archive(),
+                }
+            }
+        }
         go_back
+    }
+
+    /// `SessionController::searchInChat` with the folder of the archive.
+    fn search_in_opened_archive(&mut self) {
+        self.search_active = true;
+        self.search_state.in_archive = true;
+        self.request_search_focus = true;
     }
 
     fn show_search_top_bar(
@@ -1422,115 +1568,167 @@ impl DialogsPanel {
         let _ = strings_provider;
         let colors = DialogColors::new(palette);
         let mut action = None;
+        let padding = st::dialogs_filter_padding;
+        let skip = st::dialogs_filter_skip.0 as f32;
         Frame::NONE
             .fill(colors.window_bg())
-            .inner_margin(Margin::symmetric(
-                st::dialogs_filter_padding.x.0 as i8,
-                st::dialogs_filter_padding.y.0 as i8,
-            ))
+            .inner_margin(Margin::symmetric(padding.x.0 as i8, padding.y.0 as i8))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    // The bar is `topBarHeight` (54 px) with or without the menu toggle: the
-                    // row is as tall as `dialogsMenuToggle` (40 px) inside the 7 px padding.
-                    ui.set_min_height(MENU_TOGGLE_SIZE);
-                    // 7.4.6 keeps the main menu button while searching and cancels with the ×
-                    // inside the field (`_cancelSearch`); there is no extra back arrow.
-                    if show_hamburger && hamburger_button(ui, palette) {
+                // The bar is `topBarHeight` (54 px) with or without the menu toggle.
+                let menu = &st::dialogs_menu_toggle;
+                let (bar, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), menu.height.0 as f32),
+                    Sense::hover(),
+                );
+                // The main menu button stays while searching; the search is cancelled with the
+                // cross inside the field (`_cancelSearch`).
+                let mut filter_left = bar.left() + skip;
+                if show_hamburger {
+                    let toggle = Rect::from_min_size(
+                        bar.min,
+                        Vec2::new(menu.width.0 as f32, menu.height.0 as f32),
+                    );
+                    if hamburger_button(
+                        &mut ui.new_child(UiBuilder::new().max_rect(toggle)),
+                        palette,
+                    ) {
                         action = Some(DialogsPanelAction::OpenMainMenu);
                     }
-
-                    let show_clear = !self.search_query.is_empty() || self.search_active;
-                    let pill_w = ui.available_width().max(80.0);
-                    // `filterTop = (topBarHeight - dialogsFilter.heightMin) / 2` = 9 px.
-                    let pill_top = ui.max_rect().top()
-                        + ((MENU_TOGGLE_SIZE - SEARCH_FIELD_HEIGHT) / 2.0).floor();
-                    let pill_rect = Rect::from_min_size(
-                        Pos2::new(ui.cursor().min.x, pill_top),
-                        Vec2::new(pill_w, SEARCH_FIELD_HEIGHT),
-                    );
-                    self.search_field_rect = Some(pill_rect);
-                    let focused = ui.ctx().memory(|m| m.has_focus(input_id));
-                    ui.painter().rect_filled(
-                        pill_rect,
-                        CornerRadius::same(18),
-                        if focused {
-                            colors.color("filterInputActiveBg")
-                        } else {
-                            colors.color("filterInputInactiveBg")
-                        },
-                    );
+                    filter_left = toggle.right() + padding.x.0 as f32;
+                }
+                // `Widget::updateControlsGeometry`.
+                let style = &st::dialogs_filter;
+                let height = style.height_min.0 as f32;
+                let filter_top = bar.top() + ((bar.height() - height) / 2.0).floor();
+                let filter_right = (bar.right() - skip).max(filter_left + 80.0);
+                let pill_rect = Rect::from_min_max(
+                    Pos2::new(filter_left, filter_top),
+                    Pos2::new(filter_right, filter_top + height),
+                );
+                self.search_field_rect = Some(pill_rect);
+                let radius = CornerRadius::same(style.border_radius.0 as u8);
+                let focused = ui.ctx().memory(|m| m.has_focus(input_id));
+                ui.painter().rect_filled(
+                    pill_rect,
+                    radius,
                     if focused {
-                        // `st::dialogsFilter`: borderActive 2px / denominator 2 in `windowBgRipple`.
-                        ui.painter().rect_stroke(
-                            pill_rect,
-                            CornerRadius::same(18),
-                            Stroke::new(1.0, colors.color("windowBgRipple")),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
+                        colors.color("filterInputActiveBg")
+                    } else {
+                        colors.color("filterInputInactiveBg")
+                    },
+                );
+                if focused {
+                    let width = style.border.0 as f32 / style.border_denominator.max(1) as f32;
+                    ui.painter().rect_stroke(
+                        pill_rect,
+                        radius,
+                        Stroke::new(width, colors.color("windowBgRipple")),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
-                    let mut inner_rect = pill_rect.shrink2(Vec2::new(12.0, 4.0));
-                    // What is typed ends at the lock, and a press on the lock is not one on the field.
-                    if self.has_passcode && !self.search_active {
-                        inner_rect.max.x =
-                            pill_rect.right() - st::dialogs_lock.width.scaled() as f32;
+                let margins = style.text_margins;
+                let mut text_rect = Rect::from_min_max(
+                    pill_rect.min + Vec2::new(margins.left.0 as f32, margins.top.0 as f32),
+                    pill_rect.max - Vec2::new(margins.right.0 as f32, margins.bottom.0 as f32),
+                );
+                // What is typed ends at the lock, and a press on the lock is not one on the field.
+                if self.has_passcode && !self.search_active {
+                    text_rect.max.x = pill_rect.right() - st::dialogs_lock.width.scaled() as f32;
+                }
+                // The press anywhere on the field is one on its text (`InputField`).
+                let field = ui.interact(pill_rect, input_id.with("field"), Sense::click());
+                if field.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Text);
+                }
+                if field.clicked() {
+                    self.request_search_focus = true;
+                }
+                let font = font_id_from_style(style.style.font);
+                if self.search_query.is_empty() {
+                    let hint = style.placeholder_margins.left.0 as f32;
+                    let galley = ui.painter().layout_no_wrap(
+                        tg_lang::tr::lng_dlg_filter(),
+                        font.clone(),
+                        colors.color(if focused {
+                            "placeholderFgActive"
+                        } else {
+                            "placeholderFg"
+                        }),
+                    );
+                    ui.painter().galley(
+                        text_rect.min + Vec2::new(hint, 0.0),
+                        galley,
+                        egui::Color32::PLACEHOLDER,
+                    );
+                }
+                let mut child = ui.new_child(UiBuilder::new().max_rect(text_rect));
+                // Enter opens what was found, and the search goes on when nothing was.
+                let resp = child.add_sized(
+                    text_rect.size(),
+                    TextEdit::singleline(&mut self.search_query)
+                        .id(input_id)
+                        .return_key(None)
+                        .font(font)
+                        .margin(Margin::ZERO)
+                        .frame(Frame::NONE)
+                        .align(egui::Align2::LEFT_TOP),
+                );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::text_edit(
+                        true,
+                        "",
+                        &self.search_query,
+                        tg_lang::tr::lng_dlg_filter(),
+                    )
+                });
+                if self.request_search_focus {
+                    resp.request_focus();
+                    self.request_search_focus = false;
+                }
+                if resp.gained_focus() || !self.search_query.is_empty() {
+                    self.search_active = true;
+                }
+                if resp.changed() {
+                    self.search_state.keyboard_index = None;
+                }
+
+                if !self.search_query.is_empty() || self.search_active {
+                    let style = &st::dialogs_cancel_search;
+                    let x_rect = Rect::from_min_size(
+                        Pos2::new(pill_rect.right() - style.width.0 as f32, pill_rect.top()),
+                        Vec2::new(style.width.0 as f32, style.height.0 as f32),
+                    );
+                    let x_resp = ui.interact(x_rect, input_id.with("cancel"), Sense::click());
+                    x_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            tg_lang::tr::lng_sr_clear_search(),
+                        )
+                    });
+                    if x_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
-                    child.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let clear_w = if show_clear { 20.0 } else { 0.0 };
-                        let edit_w = (ui.available_width() - clear_w).max(40.0);
-                        let resp = ui.add_sized(
-                            Vec2::new(edit_w, 24.0),
-                            // Enter opens what was found, and the search goes on when nothing was.
-                            TextEdit::singleline(&mut self.search_query)
-                                .id(input_id)
-                                .return_key(None)
-                                .frame(Frame::NONE)
-                                .align(egui::Align2::LEFT_CENTER)
-                                .hint_text(tg_lang::tr::lng_dlg_filter()),
-                        );
-                        if self.request_search_focus {
-                            resp.request_focus();
-                            self.request_search_focus = false;
-                        }
-                        if resp.gained_focus() || !self.search_query.is_empty() {
-                            self.search_active = true;
-                        }
-                        if resp.changed() {
+                    tg_ui::widgets::buttons::paint_cross(
+                        ui.painter(),
+                        x_rect,
+                        &style.cross,
+                        colors.color(if x_resp.hovered() {
+                            "dialogsMenuIconFgOver"
+                        } else {
+                            "dialogsMenuIconFg"
+                        }),
+                    );
+                    if x_resp.clicked() {
+                        if self.search_query.is_empty() {
+                            self.cancel_search();
+                        } else {
+                            self.search_query.clear();
                             self.search_state.keyboard_index = None;
                         }
-
-                        if show_clear {
-                            let (x_rect, x_resp) =
-                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                            if x_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            paint_style_icon(
-                                ui.painter(),
-                                x_rect,
-                                st::box_title_close_icon,
-                                &colors,
-                                Some(colors.sub_text_fg()),
-                            );
-                            if x_resp
-                                .on_hover_text(tg_lang::tr::lng_sr_clear_search())
-                                .clicked()
-                            {
-                                if self.search_query.is_empty() {
-                                    self.cancel_search();
-                                } else {
-                                    self.search_query.clear();
-                                    self.search_state.keyboard_index = None;
-                                }
-                            }
-                        }
-                    });
-                    // Advance parent cursor past the rounded pill.
-                    ui.advance_cursor_after_rect(pill_rect);
-                });
+                    }
+                }
 
                 // Optional search-in-archive / search-in-peer scope chip.
                 if self.search_active
@@ -1565,21 +1763,65 @@ impl DialogsPanel {
     }
 }
 
-/// Paints the circular-hover hamburger menu icon button (`st::dialogsMenuToggle`).
+/// The button of the main menu (`st::dialogsMenuToggle`).
 pub fn hamburger_button(ui: &mut Ui, palette: &Palette) -> bool {
     let colors = DialogColors::new(palette);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let style = &st::dialogs_menu_toggle;
+    let size = Vec2::new(style.width.0 as f32, style.height.0 as f32);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = ui.scope_id().with("tg_dialogs_menu_toggle");
+    icon_button_at(ui, rect, id, style, &tg_lang::tr::lng_main_menu(), &colors).clicked()
+}
+
+/// `Ui::IconButton` at `rect`: the icon at its position, a lighter icon under the pointer and a
+/// ripple on a press.
+pub(crate) fn icon_button_at(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    style: &IconButtonSt,
+    name: &str,
+    colors: &DialogColors<'_>,
+) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .circle_filled(rect.center(), 16.0, colors.color("windowBgOver"));
     }
-    paint_style_icon(
-        ui.painter(),
-        rect,
-        st::dialogs_menu_toggle.icon,
-        &colors,
-        Some(colors.sub_text_fg()),
+    let area = Rect::from_min_size(
+        rect.min
+            + Vec2::new(
+                style.ripple_area_position.x.0 as f32,
+                style.ripple_area_position.y.0 as f32,
+            ),
+        Vec2::splat(style.ripple_area_size.0 as f32),
     );
-    resp.on_hover_text(tg_lang::tr::lng_main_menu()).clicked()
+    update_and_paint_ripple(
+        ui.painter(),
+        id,
+        area,
+        RippleMask::Ellipse,
+        &RippleAnimationStyle::from_tg(&style.ripple, colors),
+        resp.is_pointer_button_down_on(),
+        None,
+    );
+    let icon = if resp.hovered() || resp.has_focus() {
+        style.icon_over
+    } else {
+        style.icon
+    };
+    let free = rect.size() - icon_size(icon);
+    let at = |position: i32, free: f32| {
+        if position < 0 {
+            (free / 2.0).floor()
+        } else {
+            position as f32
+        }
+    };
+    let shift = Vec2::new(
+        at(style.icon_position.x.0, free.x),
+        at(style.icon_position.y.0, free.y),
+    );
+    paint_icon_at(ui.painter(), rect.min + shift, icon, colors);
+    resp
 }

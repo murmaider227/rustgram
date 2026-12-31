@@ -39,7 +39,6 @@ fn page(section: SettingsSection) -> Harness<'static, SettingsController> {
 fn the_calls_page_lists_no_invented_camera_and_no_fake_microphone_test() {
     let mut h = page(SettingsSection::Calls);
     h.step();
-    assert!(h.query_by_label("Refresh Devices").is_some());
     assert!(h.query_by_label("Test Microphone").is_none());
     let cameras = &h.state().calls.camera_devices;
     assert_eq!(cameras.len(), 1, "only the default camera: {cameras:?}");

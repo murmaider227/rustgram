@@ -3,10 +3,11 @@
 //! Port of `Telegram/lib_ui/ui/widgets/scroll_area.h` and
 //! `Telegram/lib_ui/ui/widgets/scroll_area.cpp`.
 
-use egui::{CornerRadius, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
+use egui::{CornerRadius, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 
 use crate::anim::{SimpleAnimation, Transition, color_lerp, with_alpha};
 use crate::style::ScrollAreaStyle;
+use crate::tg_style::st;
 
 /// Exact port of `Ui::ComputeScrollTo` in `scroll_area.cpp` (lines 23-58).
 ///
@@ -69,6 +70,8 @@ struct TgScrollBarState {
     pending_scroll_y: Option<f32>,
     last_activity_sec: f64,
     hiding: bool,
+    /// The pointer is over the content.
+    inside: bool,
     over_track: bool,
     over_thumb: bool,
     dragging: bool,
@@ -76,6 +79,80 @@ struct TgScrollBarState {
     a_opacity: SimpleAnimation,
     a_over: SimpleAnimation,
     a_bar_over: SimpleAnimation,
+}
+
+/// How much of the bars of `egui::ScrollArea` is to be seen, and since when they are not used.
+#[derive(Debug, Clone, Copy, Default)]
+struct BarsUse {
+    used_at: Option<f64>,
+    shown: f32,
+}
+
+fn bars_use_key() -> Id {
+    Id::unique("tg_scroll_bars_use")
+}
+
+/// `0` while nothing was scrolled for `hiding` of `st::default_scroll_area`, `1` while it is:
+/// for a scroll area with colours of its own.
+#[must_use]
+pub fn scroll_bars_shown(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<BarsUse>(bars_use_key()))
+        .unwrap_or_default()
+        .shown
+}
+
+/// Gives every `egui::ScrollArea` the bar of `st::default_scroll_area`: thin, over the content, and
+/// hidden until something is scrolled (`ScrollBar::hideTimeout`). Call it once in every frame.
+pub fn follow_scroll_bars(ctx: &egui::Context) {
+    let look = &st::default_scroll_area;
+    let (now, scrolls) = ctx.input(|i| {
+        let wheel = |event: &egui::Event| matches!(event, egui::Event::MouseWheel { .. });
+        let scrolls = i.smooth_scroll_delta() != Vec2::ZERO || i.events.iter().any(wheel);
+        (i.time, scrolls)
+    });
+    let before = ctx
+        .data(|d| d.get_temp::<BarsUse>(bars_use_key()))
+        .unwrap_or_default();
+    let used_at = if scrolls { Some(now) } else { before.used_at };
+    let idle = used_at.map_or(f64::INFINITY, |at| now - at) * 1000.0;
+    let (hiding, fade) = (f64::from(look.hiding), f64::from(look.duration.max(1)));
+    let shown = if idle < hiding {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((hiding - idle) / 1000.0));
+        1.0
+    } else {
+        (1.0 - (idle - hiding) / fade).max(0.0) as f32
+    };
+    if shown > 0.0 && shown < 1.0 {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(bars_use_key(), BarsUse { used_at, shown }));
+
+    let margin = look.deltax.scaled() as f32;
+    let width = look.width.scaled() as f32 - 2.0 * margin;
+    let wanted = |scroll: &mut egui::style::ScrollStyle| {
+        scroll.floating = true;
+        scroll.bar_width = width;
+        scroll.floating_width = width;
+        scroll.floating_allocated_width = 0.0;
+        scroll.bar_outer_margin = margin;
+        scroll.handle_min_length = look.min_height.scaled() as f32;
+        scroll.foreground_color = true;
+        scroll.dormant_background_opacity = 0.0;
+        scroll.dormant_handle_opacity = 0.0;
+        scroll.active_background_opacity = 0.0;
+        // `scrollBarBg` and `scrollBarBgOver` are the text colour with this much of it.
+        scroll.active_handle_opacity = 0.33 * shown;
+        scroll.interact_background_opacity = 0.0;
+        scroll.interact_handle_opacity = 0.48;
+    };
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let present = ctx.style_of(theme);
+        let mut scroll = present.spacing.scroll;
+        wanted(&mut scroll);
+        if scroll != present.spacing.scroll {
+            ctx.style_mut_of(theme, |style| style.spacing.scroll = scroll);
+        }
+    }
 }
 
 /// Vertical scroll container with tdesktop-styled auto-hiding overlay scrollbar
@@ -149,6 +226,21 @@ impl<'a> TgScrollArea<'a> {
 
         let output = sa.show(ui, add_contents);
         let viewport = output.inner_rect;
+        // `ScrollArea::enterEventHook`, `leaveEventHook`: it shows itself to a pointer that comes,
+        // and goes at once with it.
+        let inside = ui.rect_contains_pointer(viewport);
+        if self.style.hiding_ms > 0 && inside != bar_state.inside && !bar_state.dragging {
+            bar_state.inside = inside;
+            let shown = if inside { 1.0 } else { 0.0 };
+            bar_state.last_activity_sec = now;
+            if bar_state.hiding == inside {
+                bar_state.hiding = !inside;
+                let duration = self.style.duration_ms;
+                bar_state
+                    .a_opacity
+                    .change(now, shown, duration, Transition::SineInOut);
+            }
+        }
         let content_h = output.content_size.y;
         let scroll_y = output.state.clamped_offset().y;
         let max_scroll = (content_h - viewport.height()).max(0.0);
@@ -346,5 +438,86 @@ impl<'a> TgScrollArea<'a> {
 
         ui.ctx().data_mut(|d| d.insert_temp(state_key, bar_state));
         output.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::IconButtonStyle;
+    use crate::theme::DayPalette;
+    use crate::widgets::buttons::{IconButton, IconKind};
+
+    /// The largest opacity of a scroll bar over the frames until `till`.
+    fn handle_opacity(ctx: &egui::Context) -> f32 {
+        ctx.style_of(ctx.theme())
+            .spacing
+            .scroll
+            .active_handle_opacity
+    }
+
+    fn frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| follow_scroll_bars(ui.ctx()));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_scroll_bar_is_seen_only_while_something_is_scrolled() {
+        let ctx = egui::Context::default();
+        frame(&ctx, 0.0, Vec::new());
+        assert_eq!(handle_opacity(&ctx), 0.0);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            source: egui::MouseWheelSource::Unknown,
+            delta: Vec2::new(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, 0.1, vec![wheel]);
+        assert!(handle_opacity(&ctx) > 0.3);
+        assert_eq!(scroll_bars_shown(&ctx), 1.0);
+        // The scrolling goes on for a moment.
+        for step in 0..20 {
+            frame(&ctx, 0.12 + 0.02 * f64::from(step), Vec::new());
+        }
+        assert!(handle_opacity(&ctx) > 0.3);
+        frame(&ctx, 3.0, Vec::new());
+        frame(&ctx, 3.1, Vec::new());
+        assert_eq!(handle_opacity(&ctx), 0.0);
+    }
+
+    /// An icon button has a ripple when it is pressed, and nothing behind it before.
+    #[test]
+    fn nothing_is_behind_an_icon_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let colors = DayPalette::new();
+        let mut circles = 0;
+        for time in 0..30 {
+            let input = egui::RawInput {
+                time: Some(f64::from(time) * 0.05),
+                events: vec![egui::Event::PointerMoved(Pos2::new(20.0, 20.0))],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let style = IconButtonStyle::box_title_close(&colors);
+                let place = Rect::from_min_size(Pos2::ZERO, Vec2::splat(60.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
+                IconButton::new(IconKind::Close, style).show(&mut child);
+            });
+            output.textures_delta.clear();
+            let is_circle =
+                |shape: &egui::epaint::ClippedShape| matches!(shape.shape, egui::Shape::Circle(_));
+            circles += output
+                .shapes
+                .iter()
+                .filter(|shape| is_circle(shape))
+                .count();
+        }
+        assert_eq!(circles, 0);
     }
 }

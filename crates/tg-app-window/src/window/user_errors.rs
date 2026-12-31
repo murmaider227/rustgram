@@ -25,6 +25,7 @@ pub fn limit_box(kind: LimitBoxKind, is_premium: bool, premium_possible: bool) -
     ModalBox::PremiumLimit {
         title: content.title,
         body: content.text,
+        picture: content.picture,
         increase_ref: content.increase_ref,
     }
 }

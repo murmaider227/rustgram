@@ -26,6 +26,9 @@ const PREFERRED: [&str; 4] = [
     "Noto Naskh Arabic",
 ];
 
+/// The names of the font families that show a font before it is chosen begin with this.
+pub const FONT_SAMPLE: &str = "tg_font_sample";
+
 /// No more fonts than this are taken for all the letters.
 const MAX_FONTS: usize = 4;
 
@@ -98,7 +101,9 @@ impl ScriptFonts {
 
 impl FontProvider for ScriptFonts {
     fn fonts_for_family(&self, family: &FontFamily) -> Vec<FontInsert> {
-        if *family == FontFamily::Monospace {
+        // The font of a sample has to be its first one, and those of a later provider come after these.
+        let is_sample = matches!(family, FontFamily::Name(name) if name.starts_with(FONT_SAMPLE));
+        if is_sample || *family == FontFamily::Monospace {
             return Vec::new();
         }
         let insert = |(name, data): &(String, FontData)| FontInsert {

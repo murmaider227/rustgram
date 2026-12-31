@@ -74,6 +74,8 @@ pub const fn shared_media_to_profile_main_tab(tab: SharedMediaTab) -> ProfileMai
         SharedMediaTab::Voice => ProfileMainTab::Voice,
         SharedMediaTab::Music => ProfileMainTab::Music,
         SharedMediaTab::Gifs => ProfileMainTab::Gifs,
+        // No tab of a profile: the list has a page of its own.
+        SharedMediaTab::Polls => ProfileMainTab::Media,
     }
 }
 
@@ -1007,81 +1009,6 @@ pub fn show_contact_note_card(
                             if ui.add(del_btn).clicked() {
                                 outcome = Some(ContactNoteOutcome::Delete);
                             }
-                        }
-                    });
-                });
-        });
-    outcome
-}
-
-/// Inline confirmation state for deleting a contact (`contacts.deleteContacts`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeleteContactDraft {
-    /// Target contact peer ID.
-    pub peer_id: PeerId,
-    /// Target contact display title.
-    pub peer_title: String,
-    /// Inline error message, if RPC fails.
-    pub error: Option<String>,
-}
-
-/// Outcome emitted by [`show_delete_contact_card`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeleteContactOutcome {
-    /// User confirmed deleting the contact.
-    Confirm,
-    /// User cancelled.
-    Cancel,
-}
-
-/// Renders the inline Delete Contact confirmation card (`info_profile_actions.cpp:2983`).
-pub fn show_delete_contact_card(
-    ui: &mut Ui,
-    draft: &DeleteContactDraft,
-    colors: &dyn Colors,
-) -> Option<DeleteContactOutcome> {
-    let mut outcome = None;
-    let width = ui.available_width().max(200.0);
-    Frame::NONE
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            Frame::NONE
-                .fill(colors.color("windowBgOver"))
-                .stroke(Stroke::new(1.0, colors.color("attentionButtonFg")))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_min_width((width - 48.0).max(160.0));
-                    ui.label(
-                        egui::RichText::new(tr::lng_info_delete_contact())
-                            .font(font_id_from_style(st::semibold_font))
-                            .color(colors.color("windowBoldFg")),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(tr::lng_sure_delete_contact(&draft.peer_title))
-                            .font(FontId::new(12.0, family_regular()))
-                            .color(colors.color("windowFg")),
-                    );
-                    if let Some(ref err) = draft.error {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(err)
-                                .font(FontId::new(11.5, family_regular()))
-                                .color(colors.color("boxTextFgError")),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let confirm_btn = egui::Button::new(
-                            egui::RichText::new("Confirm Delete Contact")
-                                .color(colors.color("attentionButtonFg")),
-                        );
-                        if ui.add(confirm_btn).clicked() {
-                            outcome = Some(DeleteContactOutcome::Confirm);
-                        }
-                        if ui.button(tr::lng_cancel()).clicked() {
-                            outcome = Some(DeleteContactOutcome::Cancel);
                         }
                     });
                 });

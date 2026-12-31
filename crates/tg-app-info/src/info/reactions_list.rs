@@ -592,11 +592,7 @@ impl ReactionsListWidget {
             .fixed_pos(screen.min)
             .show(ui.ctx(), |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    screen,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                );
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(resp.clicked()) {
                     action = Some(ReactionsListAction::Close);
                 }
@@ -1037,11 +1033,7 @@ impl PollVotersWidget {
             .fixed_pos(screen.min)
             .show(ui.ctx(), |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    screen,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                );
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(resp.clicked()) {
                     action = Some(PollVotersAction::Close);
                 }

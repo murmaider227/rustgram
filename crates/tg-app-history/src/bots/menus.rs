@@ -9,7 +9,7 @@
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    Stroke, Ui, Vec2,
 };
 use tg_bots::commands::{
     BotCommand, BotInfo, BotMenuButton, BotStatus, PrivacyPolicyAction,
@@ -20,6 +20,7 @@ use tg_bots::stand_in::{PeerId, PeerKind, UserId};
 
 use crate::bots::ui_helpers::{box_action_button, paint_procedural_art, with_alpha};
 use tg_app_core::stand_in::theme::Palette;
+use tg_ui::tg_style::st;
 
 // ---------------------------------------------------------------------------
 // 1. Bot Menu Button (compose bar left: Commands vs WebApp)
@@ -55,100 +56,55 @@ pub fn paint_bot_menu_button(
         return None;
     }
 
-    let is_webapp = button.is_web_app();
-    let label = match button {
-        BotMenuButton::WebApp { text, .. } if !text.is_empty() => text.as_str(),
-        _ => "Menu",
+    // `BotMenuTextContent`: the words of the bot; a long message leaves room for the icon alone.
+    let words = match button {
+        BotMenuButton::WebApp { text, .. } if !text.is_empty() => text.clone(),
+        _ => tg_lang::tr::lng_bot_menu_button(),
     };
-
-    let font = FontId::proportional(12.5);
-    let text_w = if compact {
-        0.0
-    } else {
-        ui.fonts_mut(|f| {
-            f.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        })
-    };
+    let look = &st::history_bot_menu_button;
+    let font = tg_ui::fonts::font_id_from_style(look.style.font);
+    let height = look.height.raw() as f32;
+    let widest = st::history_bot_menu_max_width.raw() as f32;
+    // A negative width is the room around the text.
+    let around = -look.width.raw() as f32;
+    let text = tg_ui::elide::elide_end(ui.painter(), &words, &font, widest - around);
+    let fg = palette.window_fg_active;
+    let galley = ui.painter().layout_no_wrap(text, font, fg);
     let width = if compact {
-        34.0
+        st::history_bot_menu_icon_width.raw() as f32
     } else {
-        (text_w + 36.0).clamp(68.0, 140.0)
+        galley.size().x.ceil() + around
     };
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &words));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-
-    let (bg, fg) = if is_webapp || popup_open {
-        let base = palette.window_bg_active;
-        let fill = if resp.is_pointer_button_down_on() {
-            with_alpha(base, 0.82)
-        } else if resp.hovered() {
-            with_alpha(base, 0.92)
-        } else {
-            base
-        };
-        (fill, palette.window_fg_active)
+    // `defaultActiveButton`; it stays pressed while the commands are open.
+    let is_down = resp.is_pointer_button_down_on() || popup_open;
+    let base = palette.window_bg_active;
+    let bg = if is_down {
+        with_alpha(base, 0.82)
+    } else if resp.hovered() {
+        with_alpha(base, 0.92)
     } else {
-        let fill = if resp.hovered() {
-            with_alpha(palette.window_bg_active, 0.16)
-        } else {
-            with_alpha(palette.window_bg_active, 0.11)
-        };
-        (fill, palette.window_active_text_fg)
+        base
     };
-
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(16), bg);
-
-    // Leading icon: hamburger menu lines for Commands, Mini App window glyph for WebApp
-    let icon_c = Pos2::new(
-        if compact {
-            rect.center().x
-        } else {
-            rect.left() + 16.0
-        },
-        rect.center().y,
-    );
-    if is_webapp {
-        let box_r = Rect::from_center_size(icon_c, Vec2::new(11.0, 9.5));
-        painter.rect_stroke(
-            box_r,
-            CornerRadius::same(2),
-            Stroke::new(1.4, fg),
-            StrokeKind::Inside,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(box_r.left() + 1.0, box_r.top() + 3.2),
-                Pos2::new(box_r.right() - 1.0, box_r.top() + 3.2),
-            ],
-            Stroke::new(1.2, fg),
-        );
-    } else {
+    painter.rect_filled(rect, CornerRadius::same((height / 2.0) as u8), bg);
+    if compact {
         for dy in [-3.5_f32, 0.0, 3.5] {
-            painter.line_segment(
-                [
-                    Pos2::new(icon_c.x - 5.5, icon_c.y + dy),
-                    Pos2::new(icon_c.x + 5.5, icon_c.y + dy),
-                ],
-                Stroke::new(1.6, fg),
-            );
+            let line = [
+                rect.center() + Vec2::new(-5.5, dy),
+                rect.center() + Vec2::new(5.5, dy),
+            ];
+            painter.line_segment(line, Stroke::new(1.6, fg));
         }
-    }
-
-    if !compact {
-        painter.text(
-            Pos2::new(rect.left() + 28.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font,
-            fg,
-        );
+    } else {
+        let left = rect.center().x - galley.size().x / 2.0;
+        let top = rect.top() + look.text_top.raw() as f32;
+        painter.galley(Pos2::new(left.round(), top), galley, fg);
     }
 
     if resp.clicked() {

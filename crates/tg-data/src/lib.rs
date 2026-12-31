@@ -69,10 +69,10 @@ pub use peer::{
     AllowedReactions, AllowedReactionsType, Birthday, BlockStatus, BotCommand, BotInfo, BotStatus,
     BotVerifyDetails, CallsStatus, Channel, ChannelFlags, ChannelLocation, Chat, ChatFlags,
     ChatUpdateVersionStatus, ChatWallPaper, ChatWallPaperFile, CollectibleColors,
-    ColorCollectibleAccent, ContactStatus, EmojiStatus, GeoPoint, LoadedStatus, MegagroupInfo,
-    Peer, PeerBarSettings, PeerBusinessBot, PeerCommon, PeerNotifySettings, ProfileTab, ReactionId,
-    StarsRating, StoriesState, TranslationFlag, UnavailableReason, User, UserFlags, Username,
-    UsernamesInfo,
+    ColorCollectibleAccent, ContactStatus, EmojiStatus, GeoPoint, JoinedAs, LoadedStatus,
+    MegagroupInfo, Peer, PeerBarSettings, PeerBusinessBot, PeerCommon, PeerNotifySettings,
+    ProfileTab, ReactionId, StarsRating, StoriesState, TranslationFlag, UnavailableReason, User,
+    UserFlags, Username, UsernamesInfo,
 };
 pub use rights::{
     ChatAdminRights, ChatBannedRights, ChatRestrictions, ChatRestrictionsInfo,

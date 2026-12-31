@@ -534,7 +534,10 @@ impl StoriesStrip {
                 self.hide_click_tooltip(&mut frame.actions);
             }
             frame.collapsed_rect = Some(small);
+            // `List::toggleTooltip`: only in the window that is active.
+            let window_active = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
             if !self.click_tooltip_hidden
+                && window_active
                 && !self.bar_state.is_expanded()
                 && self.anim_progress <= 0.0
             {
@@ -668,62 +671,68 @@ impl StoriesStrip {
             .min(screen.right() - size.x)
             .max(screen.left());
         let bubble = Rect::from_min_size(Pos2::new(left, target.bottom() + arrow), size);
-        let layer = egui::LayerId::new(
-            egui::Order::Tooltip,
-            Id::unique(("stories_click_tooltip", self.instance_id)),
-        );
-        let painter = ui.ctx().layer_painter(layer);
-        painter.rect_filled(bubble, CornerRadius::same(radius as u8), bg);
-        let tip_x = target
-            .center()
-            .x
-            .clamp(bubble.left() + 8.0, bubble.right() - 8.0);
-        painter.add(Shape::convex_polygon(
-            vec![
-                Pos2::new(tip_x - arrow, bubble.top()),
-                Pos2::new(tip_x, bubble.top() - arrow),
-                Pos2::new(tip_x + arrow, bubble.top()),
-            ],
-            bg,
-            Stroke::NONE,
-        ));
-        painter.galley(
-            Pos2::new(bubble.left() + pad_l, bubble.top() + pad_t),
-            galley,
-            fg,
-        );
+        let area = egui::Area::new(Id::unique(("stories_click_tooltip", self.instance_id)))
+            // Over the columns and under every page or box: the original makes it a child of the
+            // main widget, which the layers cover. What opens later goes over what is there, so
+            // the tooltip waits for an open page to close before it comes for the first time.
+            .order(egui::Order::Middle)
+            .fixed_pos(bubble.min)
+            .constrain(false)
+            .interactable(true);
+        let was_shown = ui
+            .ctx()
+            .memory(|m| m.areas().visible_last_frame(&area.layer()));
+        if !was_shown && tg_ui::over::is_covered(ui.ctx()) {
+            return;
+        }
         let close_rect = Rect::from_min_max(
             Pos2::new(bubble.right() - close_w, bubble.top()),
             bubble.max,
         );
         self.click_tooltip_close = Some(close_rect);
-        tg_ui::icons::paint_style_icon(
-            &painter,
-            close_rect.translate(Vec2::new(
-                close.icon_position.x.raw() as f32,
-                close.icon_position.y.raw() as f32,
-            )),
-            close.icon,
-            &colors,
-            None,
-        );
+        let tip_x = target
+            .center()
+            .x
+            .clamp(bubble.left() + 8.0, bubble.right() - 8.0);
         // The button lives on the tooltip's own layer: on the strip's layer it lay outside the
         // search row's clip and under the chat list registered after it, so it never got the
         // click (TGB-3127).
-        let clicked = egui::Area::new(Id::unique((
-            "stories_click_tooltip_close",
-            self.instance_id,
-        )))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(close_rect.min)
-        .interactable(true)
-        .show(ui.ctx(), |ui| {
-            let (_, resp) = ui.allocate_exact_size(close_rect.size(), Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
-            resp.clicked()
-        })
-        .inner;
+        let clicked = area
+            .show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(bubble.size(), Sense::hover());
+                let painter = ui.painter().with_clip_rect(screen);
+                painter.rect_filled(bubble, CornerRadius::same(radius as u8), bg);
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(tip_x - arrow, bubble.top()),
+                        Pos2::new(tip_x, bubble.top() - arrow),
+                        Pos2::new(tip_x + arrow, bubble.top()),
+                    ],
+                    bg,
+                    Stroke::NONE,
+                ));
+                painter.galley(
+                    Pos2::new(bubble.left() + pad_l, bubble.top() + pad_t),
+                    galley,
+                    fg,
+                );
+                tg_ui::icons::paint_style_icon(
+                    &painter,
+                    close_rect.translate(Vec2::new(
+                        close.icon_position.x.raw() as f32,
+                        close.icon_position.y.raw() as f32,
+                    )),
+                    close.icon,
+                    &colors,
+                    None,
+                );
+                let resp = ui
+                    .interact(close_rect, ui.scope_id().with("close"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+                resp.clicked()
+            })
+            .inner;
         if clicked {
             self.hide_click_tooltip(actions);
         }
@@ -752,7 +761,10 @@ impl StoriesStrip {
         let size = Vec2::new(style.width.raw() as f32, style.height.raw() as f32);
         let right = field_rect.right() - tg_ui::tg_style::st::dialogs_add_story_right.raw() as f32;
         let rect = Rect::from_min_size(
-            Pos2::new(right - size.x, field_rect.center().y - size.y / 2.0),
+            Pos2::new(
+                right - size.x,
+                field_rect.top() + ((field_rect.height() - size.y) / 2.0).floor(),
+            ),
             size,
         );
         let label = tg_lang::tr::lng_story_add_button();
@@ -772,11 +784,8 @@ impl StoriesStrip {
             style.icon
         };
         let colors = crate::media::style::MediaColors::from_palette(palette);
-        let icon_rect = rect.translate(Vec2::new(
-            style.icon_position.x.raw() as f32,
-            style.icon_position.y.raw() as f32,
-        ));
-        tg_ui::icons::paint_style_icon(ui.painter(), icon_rect, icon, &colors, None);
+        // `iconPosition: point(-1px, -1px)` is the middle.
+        tg_ui::icons::paint_style_icon(ui.painter(), rect, icon, &colors, None);
         if resp.clicked() {
             frame.actions.push(StoriesStripAction::AddStory);
         }
@@ -854,7 +863,7 @@ impl StoriesStrip {
                 center,
                 radius,
                 &profile,
-                9.0,
+                initials_size(radius),
                 opacity * photo_opacity,
             );
         }
@@ -909,7 +918,7 @@ impl StoriesStrip {
                 paint_gradient_circle(&faded, center, radius, ring_radius, line, 1.0);
             }
             let profile = backend.peer_profile(PeerId(elem.id as i64));
-            paint_avatar_circle_faded(&faded, center, radius, &profile, lerp(9.0, 14.5), 1.0);
+            paint_avatar_circle_faded(&faded, center, radius, &profile, initials_size(radius), 1.0);
             if name_opacity > 0.0 {
                 let color = palette.window_bold_fg.gamma_multiply(name_opacity);
                 let at = Pos2::new(full_center.x, full.top() + m.full_name_top + 6.0);
@@ -983,7 +992,7 @@ impl StoriesStrip {
                 self.upload_spin_phase,
                 self.fail_fade_progress(elem.id, ui.input(|i| i.time)),
             );
-            paint_avatar_circle(painter, center, photo_r, &profile, 14.5);
+            paint_avatar_circle(painter, center, photo_r, &profile, initials_size(photo_r));
 
             let mut add_clicked = false;
             if elem.has_video_stream {
@@ -1275,6 +1284,11 @@ pub(crate) fn click_tooltip_job(
     Some(job)
 }
 
+/// `(size * 13) / 33` of `EmptyUserpic::paint`.
+fn initials_size(radius: f32) -> f32 {
+    (2.0 * radius * 13.0 / 33.0).floor().max(1.0)
+}
+
 /// Paints the peer's userpic: its loaded small photo, or until then the empty userpic (vertical
 /// gradient with initials), like `PeerData::paintUserpic` in `Dialogs::Stories::List`.
 pub fn paint_avatar_circle(
@@ -1314,7 +1328,8 @@ pub fn paint_avatar_circle_faded(
         center,
         Align2::CENTER_CENTER,
         &profile.initials,
-        FontId::proportional(font_size),
+        // `historyPeerUserpicFont`.
+        FontId::new(font_size, tg_ui::fonts::family_semibold()),
         Color32::WHITE,
     );
 }

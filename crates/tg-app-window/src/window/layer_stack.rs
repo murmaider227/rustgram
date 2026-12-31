@@ -34,6 +34,8 @@ pub enum ModalBox {
         title: String,
         /// Box text with its bold counts.
         body: tg_ui::text::RichText,
+        /// The bubble and the line over the text.
+        picture: tg_app_core::user_error::LimitPicture,
         /// `ref` of the Premium screen "Increase Limit" opens; `None`: a single "OK".
         increase_ref: Option<String>,
     },
@@ -275,7 +277,7 @@ impl LayerStack {
         let mut action = None;
 
         if !self.boxes.is_empty() {
-            let screen = ctx.content_rect();
+            let screen = tg_ui::layers::window_body(ctx);
             // Those under the top one are not drawn, but they are there.
             let last = self.boxes.len() - 1;
             for under in 0..last {
@@ -290,7 +292,7 @@ impl LayerStack {
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 0.0, palette.layer_backdrop);
+                    tg_ui::dim::dim(ui.painter(), rect, 1.0);
                     if over.beside(resp.clicked()) {
                         close_requested = true;
                     }
@@ -632,6 +634,7 @@ fn render_modal_box(
         ModalBox::PremiumLimit {
             title,
             body,
+            picture,
             increase_ref,
         } => {
             ui.label(
@@ -640,7 +643,7 @@ fn render_modal_box(
                     .strong()
                     .color(palette.window_bold_fg),
             );
-            ui.add_space(10.0);
+            tg_app_info::payments::limit_picture::show_limit_picture(ui, picture, palette);
             let _ = box_rich_text(ui, "tg_premium_limit_text", body, palette, &mut action);
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

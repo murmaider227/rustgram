@@ -44,8 +44,9 @@ use crate::session::LiveSession;
 use tg_app_core::chat_helpers::backend::{
     AttachedStickerSetSummary, AttachedStickersMedia, ChatHelpersBackend, CustomEmojiSet,
     CustomEmojiTile, DefaultEmojiCatalog, DefaultEmojiCatalogKind, DefaultTagReactionsResult,
-    EmojiGroupInfo, GifCategory, GifItem, OldFeaturedStickersPage, PaidReactionPrivacy,
-    SearchStickerSetsResult, SearchStickersPage, SearchStickersRequest, StickerMedia,
+    EmojiGroupInfo, GIF_SEARCH_EMOJI, GifCategory, GifItem, OldFeaturedStickersPage,
+    PaidReactionPrivacy, SearchStickerSetsResult, SearchStickersPage, SearchStickersRequest,
+    StickerMedia,
 };
 use tg_app_core::core_types::dto::rich_compose::MentionCandidate;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
@@ -443,6 +444,7 @@ pub(crate) struct LiveChatHelpersInner {
     last_archived_emoji_update_ms: i64,
     last_saved_gifs_update_ms: i64,
     last_emoji_groups_update_ms: i64,
+    last_sticker_groups_update_ms: i64,
     // Optional synthetic clock override for deterministic cache-expiry tests.
     now_ms_override: Option<i64>,
 }
@@ -487,6 +489,7 @@ impl LiveChatHelpersInner {
             last_archived_emoji_update_ms: 0,
             last_saved_gifs_update_ms: 0,
             last_emoji_groups_update_ms: 0,
+            last_sticker_groups_update_ms: 0,
             now_ms_override: None,
         }
     }
@@ -560,6 +563,8 @@ enum PanelRefresh {
     SavedGifs,
     /// `messages.getEmojiGroups`.
     EmojiGroups,
+    /// `messages.getEmojiStickerGroups`.
+    StickerGroups,
     /// `messages.getEmojiStickers` and the sets that are new or changed.
     EmojiSets,
     /// `messages.getArchivedStickers` for stickers and emoji.
@@ -583,6 +588,7 @@ impl PanelRefresh {
                 needed(g.last_archived_stickers_update_ms)
                     || needed(g.last_archived_emoji_update_ms)
             }
+            Self::StickerGroups => needed(g.last_sticker_groups_update_ms),
             Self::EmojiGroups => {
                 g.last_emoji_groups_update_ms == 0
                     || now_ms.saturating_sub(g.last_emoji_groups_update_ms)
@@ -606,7 +612,7 @@ impl PanelRefresh {
                 g.last_archived_stickers_update_ms = 0;
                 g.last_archived_emoji_update_ms = 0;
             }
-            Self::EmojiGroups => {}
+            Self::EmojiGroups | Self::StickerGroups => {}
         }
     }
 }
@@ -1263,6 +1269,7 @@ impl LiveSession {
             PanelRefresh::Featured => self.refresh_featured_stickers(false),
             PanelRefresh::SavedGifs => self.refresh_saved_gifs(false),
             PanelRefresh::EmojiGroups => self.refresh_emoji_groups(false).map(|_| ()),
+            PanelRefresh::StickerGroups => self.refresh_sticker_groups(),
             PanelRefresh::EmojiSets => self.refresh_custom_emoji_sets(false),
             PanelRefresh::Archived => {
                 let stickers = self.refresh_archived_stickers(false, false);
@@ -3023,6 +3030,33 @@ impl LiveSession {
         }
     }
 
+    /// `EmojiStatuses::requestStickerGroups`.
+    fn refresh_sticker_groups(&self) -> Result<(), String> {
+        let (now_ms, mut sync) = {
+            let g = self.ch_state().inner.lock();
+            let g = g.map_err(|_| "chat helpers state lock poisoned".to_owned())?;
+            (g.now_ms(), g.emoji_statuses_sync.clone())
+        };
+        let rpc = self.runtime().rpc().clone();
+        let fetched = block_on_runtime(self.runtime().tokio_handle(), async move {
+            with_rpc_timeout(CHAT_HELPERS_RPC_TIMEOUT, async move {
+                let done = sync.refresh_sticker_groups(&rpc).await;
+                done.map(|()| sync.sticker_groups)
+            })
+            .await
+        });
+        let g = self.ch_state().inner.lock();
+        let mut g = g.map_err(|_| "chat helpers state lock poisoned".to_owned())?;
+        let is_done = fetched.is_ok();
+        g.last_sticker_groups_update_ms = if is_done {
+            now_ms
+        } else {
+            failed_refresh_mark(now_ms)
+        };
+        g.emoji_statuses_sync.sticker_groups = fetched?;
+        Ok(())
+    }
+
     fn load_sticker_media_inner(&self, id: ChatDocId) -> Option<StickerMedia> {
         load_sticker_media(self.ch_state(), self.runtime(), self.bridge_state(), id)
     }
@@ -3550,6 +3584,15 @@ impl ChatHelpersBackend for LiveSession {
             .map_err(|_| "chat helpers state lock poisoned".to_owned())
     }
 
+    fn sticker_groups(&self) -> Result<Vec<EmojiGroupInfo>, String> {
+        self.start_panel_refresh(PanelRefresh::StickerGroups);
+        self.ch_state()
+            .inner
+            .lock()
+            .map(|g| emoji_groups_to_dto(&g.emoji_statuses_sync.sticker_groups.groups))
+            .map_err(|_| "chat helpers state lock poisoned".to_owned())
+    }
+
     fn is_premium(&self) -> bool {
         self.chat_helpers.is_premium
     }
@@ -3582,6 +3625,7 @@ impl ChatHelpersBackend for LiveSession {
                 CustomEmojiSet {
                     id: set.id.0,
                     title: set.title.clone(),
+                    is_own: set.flags.contains(StickersSetFlags::AM_CREATOR),
                     icon: set
                         .thumbnail_document_id
                         .map(|id| id.0)
@@ -3979,44 +4023,14 @@ impl ChatHelpersBackend for LiveSession {
     }
 
     fn gif_categories(&self) -> Vec<GifCategory> {
-        vec![
-            GifCategory {
-                id: "recent".into(),
-                emoji: String::new(),
-                label: "Saved GIFs".into(),
-                query: String::new(),
-            },
-            GifCategory {
-                id: "trending".into(),
-                emoji: "🔥".into(),
-                label: "Trending".into(),
-                query: "trending".into(),
-            },
-            GifCategory {
-                id: "joy".into(),
-                emoji: "😂".into(),
-                label: "Funny".into(),
-                query: "😂".into(),
-            },
-            GifCategory {
-                id: "love".into(),
-                emoji: "❤️".into(),
-                label: "Love".into(),
-                query: "❤️".into(),
-            },
-            GifCategory {
-                id: "thumbs".into(),
-                emoji: "👍".into(),
-                label: "Agree".into(),
-                query: "👍".into(),
-            },
-            GifCategory {
-                id: "party".into(),
-                emoji: "🎉".into(),
-                label: "Celebrate".into(),
-                query: "🎉".into(),
-            },
-        ]
+        let emoji = self
+            .config_texts("gif_search_emojies")
+            .unwrap_or_else(|| GIF_SEARCH_EMOJI.map(str::to_owned).to_vec());
+        // `GifSectionsValue`: those that the set of animated emoji has a sticker for.
+        let known = crate::animated_emoji::of_the_set(self, &emoji);
+        std::iter::once(GifCategory::recent())
+            .chain(known.iter().map(|emoji| GifCategory::of_emoji(emoji)))
+            .collect()
     }
 
     fn search_gifs(&self, query: &str) -> Vec<GifItem> {

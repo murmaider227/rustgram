@@ -50,6 +50,23 @@ fn scale_restart_box_saves_the_scale_and_requests_a_restart() {
     assert!(!ctrl.take_app_restart_request(), "taken once");
 }
 
+#[test]
+fn another_font_is_saved_and_requests_a_restart() {
+    let mut ctrl = WindowController::with_session(
+        MockSession::new(true),
+        ShellSettings::default(),
+        std::env::temp_dir().join("rustgram_font_restart_test.json"),
+    );
+    let mock = MockSession::new(true);
+    ctrl.main_widget.ensure_settings(Box::new(mock.handle()));
+    let ctx = egui::Context::default();
+    let action = MainWidgetAction::RestartWithFont("Inter".to_owned());
+    ctrl.handle_main_widget_action(action, &ctx);
+    let settings = ctrl.main_widget.settings_mut().expect("settings");
+    assert_eq!(settings.core_settings.custom_font_family, "Inter");
+    assert!(ctrl.take_app_restart_request());
+}
+
 mod theme_studio {
     //! TGB-2984: the Theme Studio's changes reach the window's theme.
 

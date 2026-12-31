@@ -17,6 +17,95 @@ pub enum LimitBoxKind {
     ShareableFilters,
     /// `FilterLinksLimitBox` (`premium_limits_box.cpp:740-783`): `INVITES_TOO_MUCH`.
     FilterLinks,
+    /// `SimplePinsLimitBox`: no more chats can be pinned.
+    Pins(PinsLimit),
+}
+
+/// Where chats are pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinsPlace {
+    /// `PinsLimitBox`.
+    Main,
+    /// `FolderPinsLimitBox`.
+    Archive,
+    /// `FilterPinsLimitBox`.
+    ChatFolder,
+}
+
+/// How many chats can be pinned (`Data::PremiumLimits`), and how many are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinsLimit {
+    /// Where.
+    pub place: PinsPlace,
+    /// For an account without Premium.
+    pub ordinary: usize,
+    /// For one with it.
+    pub premium: usize,
+    /// How many are taken.
+    pub taken: usize,
+}
+
+impl PinsLimit {
+    /// The limits of `place` out of the app config (`appConfigLimit`).
+    #[must_use]
+    pub fn new(place: PinsPlace, taken: usize, config: impl Fn(&str, i32) -> i32) -> Self {
+        let (ordinary, premium) = match place {
+            PinsPlace::Main => (
+                config("dialogs_pinned_limit_default", 5),
+                config("dialogs_pinned_limit_premium", 10),
+            ),
+            PinsPlace::Archive => (
+                config("dialogs_folder_pinned_limit_default", 100),
+                config("dialogs_folder_pinned_limit_premium", 200),
+            ),
+            PinsPlace::ChatFolder => (
+                config("dialog_filters_chats_limit_default", 100),
+                config("dialog_filters_chats_limit_premium", 200),
+            ),
+        };
+        let count = |limit| usize::try_from(limit).unwrap_or(0);
+        Self {
+            place,
+            ordinary: count(ordinary),
+            premium: count(premium),
+            taken,
+        }
+    }
+
+    /// The box when `more` do not fit any more.
+    #[must_use]
+    pub fn refusal(self, more: usize, is_premium: bool) -> Option<LimitBoxKind> {
+        let limit = if is_premium {
+            self.premium
+        } else {
+            self.ordinary
+        };
+        (more > 0 && self.taken + more > limit).then_some(LimitBoxKind::Pins(self))
+    }
+}
+
+/// `InfographicDescriptor`: the picture over the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitPicture {
+    /// The number in the bubble.
+    pub current: i32,
+    /// The number at the right of the line; `None`: Premium is not sold, there is no line.
+    pub premium: Option<i32>,
+    /// The icon in the bubble.
+    pub icon: LimitIcon,
+}
+
+/// The icon of a [`LimitPicture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitIcon {
+    /// `premiumIconGroups`.
+    Groups,
+    /// `premiumIconChats`.
+    Chats,
+    /// `premiumIconFolders`.
+    Folders,
+    /// `premiumIconPins`.
+    Pins,
 }
 
 /// What a limit box shows.
@@ -29,6 +118,8 @@ pub struct LimitBoxContent {
     /// `LimitsPremiumRef(refAddition)` for the "Increase Limit" button; `None` for a Premium
     /// account, which gets a single "OK".
     pub increase_ref: Option<String>,
+    /// The bubble and the line over the text.
+    pub picture: LimitPicture,
 }
 
 /// `Data::PremiumLimits` value for an app-config key: the override, else tdesktop's default.
@@ -61,7 +152,7 @@ pub fn limit_box_content(
 ) -> LimitBoxContent {
     let offered = !is_premium && premium_possible;
     let limits = PremiumLimits::new(is_premium);
-    let (title, first, second, ref_addition) = match kind {
+    let (title, first, second, ref_addition, icon, (current, premium)) = match kind {
         LimitBoxKind::Channels => {
             let current = if is_premium {
                 limit(&limits, "channels_limit_premium", 1000)
@@ -79,6 +170,8 @@ pub fn limit_box_content(
                     tr::lng_channels_limit2_final()
                 }),
                 "channels",
+                LimitIcon::Groups,
+                (current, premium),
             )
         }
         LimitBoxKind::FilterChats => {
@@ -93,6 +186,8 @@ pub fn limit_box_content(
                 tr::lng_filter_chats_limit1(current),
                 offered.then(|| tr::lng_filter_chats_limit2(premium)),
                 "dialog_filters_chats",
+                LimitIcon::Chats,
+                (current, premium),
             )
         }
         LimitBoxKind::ShareableFilters => {
@@ -107,6 +202,8 @@ pub fn limit_box_content(
                 tr::lng_filter_shared_limit1(current),
                 offered.then(|| tr::lng_filter_shared_limit2(premium)),
                 "chatlists_joined",
+                LimitIcon::Folders,
+                (current, premium),
             )
         }
         LimitBoxKind::FilterLinks => {
@@ -121,6 +218,30 @@ pub fn limit_box_content(
                 tr::lng_filter_links_limit1(current),
                 offered.then(|| tr::lng_filter_links_limit2(premium)),
                 "chatlist_invites",
+                LimitIcon::Chats,
+                (current, premium),
+            )
+        }
+        LimitBoxKind::Pins(pins) => {
+            let count = |count: usize| i32::try_from(count).unwrap_or(i32::MAX);
+            let premium = count(pins.premium);
+            let current = if is_premium {
+                premium
+            } else {
+                count(pins.ordinary)
+            };
+            let taken = pins.taken.max(pins.ordinary).min(pins.premium);
+            (
+                tr::lng_filter_pin_limit_title(),
+                tr::lng_filter_pin_limit1(current),
+                offered.then(|| tr::lng_filter_pin_limit2(premium)),
+                match pins.place {
+                    PinsPlace::Main => "dialog_pinned",
+                    PinsPlace::Archive => "dialogs_folder_pinned",
+                    PinsPlace::ChatFolder => "dialog_filters_pinned",
+                },
+                LimitIcon::Pins,
+                (count(taken), premium),
             )
         }
     };
@@ -132,5 +253,10 @@ pub fn limit_box_content(
         title,
         text: rich_from_marked(&marked),
         increase_ref: offered.then(|| format!("double_limits__{ref_addition}")),
+        picture: LimitPicture {
+            current,
+            premium: premium_possible.then_some(premium),
+            icon,
+        },
     }
 }

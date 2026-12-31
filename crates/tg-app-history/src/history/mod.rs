@@ -35,6 +35,7 @@ pub mod inline_media;
 pub mod inner;
 pub mod large_emoji;
 mod link_preview;
+pub mod look;
 pub mod marking_read;
 pub mod media;
 pub mod message_text_state;
@@ -58,8 +59,10 @@ mod topic_menu;
 pub use tg_app_core::history::sections_model;
 mod paid_reactions;
 pub mod place_list;
+mod poll_view;
 pub mod sections_ui;
 pub mod send_flight;
+mod service_links;
 pub mod sponsored;
 pub mod streamed_drafts;
 pub mod suggestion_cards;
@@ -69,7 +72,9 @@ mod timestamps;
 pub use tg_app_core::history::theme;
 mod bot_waits;
 mod box_questions;
+mod channel_bar;
 mod chat_work;
+mod corner_strip;
 mod field_events;
 mod field_focus;
 mod place_field;
@@ -133,6 +138,8 @@ mod tests_chat_search;
 #[cfg(test)]
 mod tests_chat_search_snap;
 #[cfg(test)]
+mod tests_corner_strip;
+#[cfg(test)]
 mod tests_cover_tag;
 #[cfg(test)]
 mod tests_dead_ends;
@@ -150,6 +157,8 @@ mod tests_file_entry;
 mod tests_hostile_entities;
 #[cfg(test)]
 mod tests_join;
+#[cfg(test)]
+mod tests_joined_line;
 #[cfg(test)]
 mod tests_large_emoji_snap;
 #[cfg(test)]
@@ -184,6 +193,8 @@ mod tests_photo_snap;
 mod tests_places;
 #[cfg(test)]
 mod tests_places_snap;
+#[cfg(test)]
+mod tests_poll_look;
 #[cfg(test)]
 mod tests_reaction_flight;
 #[cfg(test)]
@@ -654,6 +665,10 @@ pub enum HistoryAction {
     OpenNextUnreadChannel(PeerId),
     /// User clicked a resolved channel post author (`channels.getMessageAuthor`) to view profile.
     OpenPeerProfile(PeerId),
+    /// "Archive" / "Unarchive" of the menu of a joined channel.
+    ToggleArchive(PeerId),
+    /// "Remove from News" of the menu of a channel (`RemoveFromNews`).
+    LeaveNews(PeerId),
     /// Informational toast message to display in the host shell.
     Toast(String),
     /// A chat menu row the window runs (`Filler::fillHistoryActions`): info, manage, boost,
@@ -675,6 +690,13 @@ struct ReactionFlight {
     since: f64,
 }
 
+/// What `BotsBackend` says about the open chat.
+#[derive(Debug)]
+struct BotChatRead {
+    snapshot: Option<BotChatSnapshot>,
+    commands: Vec<tg_bots::commands::BotCommand>,
+}
+
 /// Complete stateful chat history view (`HistoryWidget`).
 ///
 /// Retains `Default`, `Debug`, `request_scroll_to_bottom`, and `show(...)` compatibility with
@@ -692,6 +714,8 @@ pub struct HistoryWidget {
     peer_info_read: Option<Gated<Option<Arc<HistoryPeerInfo>>>>,
     /// `backend.pinned_messages` of the open chat, kept while the gate allows.
     pinned_read: Option<Gated<Arc<[PinnedMessageSummary]>>>,
+    /// What `BotsBackend` says about the open chat, kept while the gate allows.
+    bot_chat_read: Option<Gated<Arc<BotChatRead>>>,
     pinned_bar_index: usize,
     search_open: bool,
     search_query: String,
@@ -700,6 +724,8 @@ pub struct HistoryWidget {
     pending_user_errors: Vec<tg_app_core::user_error::UserFacingError>,
     on_emoji_panel_toggle: Option<EmojiPanelCallback>,
     emoji_panel_open: bool,
+    /// See [`Self::set_other_unread`].
+    other_unread: (u32, bool),
     last_compose_rect: Rect,
     // Extended sections & compose modals
     active_section: Option<HistorySectionKind>,
@@ -1006,6 +1032,7 @@ impl HistoryWidget {
             read_gate: BackendReadGate::default(),
             peer_info_read: None,
             pinned_read: None,
+            bot_chat_read: None,
             pinned_bar_index: 0,
             search_open: false,
             search_query: String::new(),
@@ -1014,6 +1041,7 @@ impl HistoryWidget {
             pending_user_errors: Vec::new(),
             on_emoji_panel_toggle: None,
             emoji_panel_open: false,
+            other_unread: (0, false),
             last_compose_rect: Rect::NOTHING,
             active_section: None,
             open_place: None,
@@ -3166,7 +3194,7 @@ impl HistoryWidget {
             self.finish_view_once(backend);
         }
 
-        let colors = HistoryColors::from_palette(palette);
+        let colors = crate::history::look::history_colors(palette);
         let now_secs = ui.ctx().input(|i| i.time);
         let now_ms = (now_secs * 1000.0).max(0.0) as i64;
         let now_ms_u64 = now_ms.max(0) as u64;
@@ -3512,6 +3540,11 @@ impl HistoryWidget {
         self.restore_forward_bar(peer_id, backend, now_secs);
         self.sync_open_edit(SendPlace::chat(peer_id), backend, ui.ctx(), now_ms_u64);
 
+        self.inner.set_quick_reaction(backend.default_reaction());
+        let joined_line = backend.joined_line(peer_id);
+        self.inner
+            .place_joined_line(joined_line, peer_info.summary.kind);
+
         // WP-38: Sync active streamed bot drafts, poll interactive emoji sync, and flush due read metrics.
         let streamed_drafts = backend.streamed_draft_messages(peer_id, None);
         self.inner
@@ -3649,13 +3682,20 @@ impl HistoryWidget {
 
         // Snapshot bot metadata for the active peer (`BotsBackend`).
         let bot_peer_id = to_bot_peer(peer_id);
-        let bot_snapshot = backend
-            .as_bots_backend()
-            .and_then(|b| b.load_bot_chat_for_peer(bot_peer_id));
-        let bot_commands = backend
-            .as_bots_backend()
-            .map(|b| b.commands_for_peer(bot_peer_id))
-            .unwrap_or_default();
+        let bot_chat = Arc::clone(Gated::get_or_read(
+            &mut self.bot_chat_read,
+            read_generation,
+            || {
+                let bots = backend.as_bots_backend();
+                Arc::new(BotChatRead {
+                    snapshot: bots.and_then(|b| b.load_bot_chat_for_peer(bot_peer_id)),
+                    commands: bots
+                        .map(|b| b.commands_for_peer(bot_peer_id))
+                        .unwrap_or_default(),
+                })
+            },
+        ));
+        let (bot_snapshot, bot_commands) = (&bot_chat.snapshot, &bot_chat.commands);
         let has_bots_backend = backend.as_bots_backend().is_some();
         let bot_peer_kind = to_bot_peer_kind(peer_info.summary.kind, bot_snapshot.is_some());
 
@@ -3697,10 +3737,14 @@ impl HistoryWidget {
                 can_go_back,
                 info_open,
                 self.search_open,
+                delete_box::is_bot_chat(bot_snapshot.as_ref()),
                 &colors,
                 &menu_rows,
             )
         };
+        if self.one_column && can_go_back {
+            bars::paint_back_unread(ui, top_rect, self.other_unread, &colors);
+        }
         if let Some(ev) = top_event {
             match ev {
                 TopBarEvent::Back => action = Some(HistoryAction::Back),
@@ -3784,22 +3828,6 @@ impl HistoryWidget {
                         self.inner.clear_selection();
                     }
                 }
-                TopBarEvent::CopySelected => {
-                    // `copySelectedText` refuses with a toast and keeps the selection.
-                    if let Some(toast) = self.inner.selection_copy_restriction(
-                        backend.peer_allows_forwarding(peer_id),
-                        peer_info.summary.kind,
-                    ) {
-                        self.show_toast(toast, now_secs);
-                    } else {
-                        let copied = self.inner.extract_selected_text();
-                        if !copied.is_empty() {
-                            ui.ctx().copy_text(copied);
-                            self.show_toast("Copied selected messages", now_secs);
-                        }
-                        self.inner.clear_selection();
-                    }
-                }
                 TopBarEvent::DeleteSelected => {
                     let ids = self.inner.selected_msg_ids();
                     if self.deleting_moderates(&ids, &peer_info, backend) {
@@ -3825,6 +3853,8 @@ impl HistoryWidget {
         }
 
         let mut list_top = top_rect.bottom();
+        // `Ui::PlainShadow` below the top bar and below each bar under it, over what follows.
+        let mut shadows = vec![list_top];
 
         // 1b. Docked top AudioPlayerBar (standalone mode only; MainWidget renders one shared bar).
         if self.render_internal_audio_bar
@@ -3847,6 +3877,7 @@ impl HistoryWidget {
                     .jump_to_message(target_msg, backend, peer_info.summary.kind, now_ms);
             }
             list_top = player_rect.bottom();
+            shadows.push(list_top);
         }
 
         // 3. Pinned messages bar (`history_view_pinned_bar.cpp`).
@@ -3883,6 +3914,12 @@ impl HistoryWidget {
                         );
                         self.pinned_bar_index = (self.pinned_bar_index + 1) % pinned.len();
                     }
+                    PinnedBarEvent::ShowAll => {
+                        self.open_section(HistorySectionKind::Pinned {
+                            peer_id,
+                            topic_root_id: None,
+                        });
+                    }
                     PinnedBarEvent::Unpin(target_id) => {
                         let _ = backend.pin_message(peer_id, target_id, true);
                         if let Some(updated) = self
@@ -3902,6 +3939,7 @@ impl HistoryWidget {
                 }
             }
             list_top = pin_rect.bottom();
+            shadows.push(list_top);
         }
 
         // 4. Optional Contact Status bar (`history_view_contact_status.cpp`, WP-66 / WP-70).
@@ -3917,21 +3955,10 @@ impl HistoryWidget {
                 match cev {
                     ContactStatusEvent::AddContact => {
                         self.contact_status_report_confirm_peer = None;
-                        match backend.accept_contact(peer_id) {
-                            Ok(()) => {
-                                self.show_toast(
-                                    tg_lang::tr::lng_new_contact_add_done(&peer_info.summary.title),
-                                    now_secs,
-                                );
-                            }
-                            Err(_) => {
-                                backend.add_contact(peer_id);
-                                self.show_toast(
-                                    tg_lang::tr::lng_new_contact_add_done(&peer_info.summary.title),
-                                    now_secs,
-                                );
-                            }
-                        }
+                        action = Some(HistoryAction::PeerMenu {
+                            peer_id,
+                            command: peer_menu::PeerMenuCommand::AddContact,
+                        });
                     }
                     ContactStatusEvent::SharePhone => {
                         self.contact_status_report_confirm_peer = None;
@@ -3990,6 +4017,7 @@ impl HistoryWidget {
                 }
             }
             list_top = cs_rect.bottom();
+            shadows.push(list_top);
         } else if self.contact_status_report_confirm_peer == Some(peer_id) {
             self.contact_status_report_confirm_peer = None;
         }
@@ -4085,6 +4113,7 @@ impl HistoryWidget {
                 }
             }
             list_top = tr_rect.bottom();
+            shadows.push(list_top);
         }
 
         // 4b. Channel/bot Sponsored Message banner (`data/components/sponsored_messages.cpp`).
@@ -4139,6 +4168,7 @@ impl HistoryWidget {
                 }
             }
             list_top = ad_rect.bottom();
+            shadows.push(list_top);
         }
         // 4b. Optional Join Requests bar (`ui/chat/requests_bar.cpp`).
         if let Some(ref jr_summary) = backend.join_requests_bar(peer_id)
@@ -4155,6 +4185,7 @@ impl HistoryWidget {
                 ));
             }
             list_top = jr_rect.bottom();
+            shadows.push(list_top);
         }
         // 4c. Optional Telegram Business chatbot pause/resume bar (`BusinessBotStatus`).
         if let Some(ref biz_bot) = backend.business_bot_bar(peer_id) {
@@ -4210,6 +4241,7 @@ impl HistoryWidget {
                 }
             }
             list_top = biz_rect.bottom();
+            shadows.push(list_top);
         }
 
         // 4d. Subsection tabs slider (`history_view_subsection_tabs.cpp`) for forums & Saved Messages.
@@ -4372,12 +4404,15 @@ impl HistoryWidget {
             &peer_info,
             is_chat_wide,
             &self.search_query,
-            &HistoryColors::from_palette(chat_palette),
+            &crate::history::look::history_colors(chat_palette),
             chat_palette,
             bot_snapshot.as_ref().map(|s| s.bot_id),
             bot_snapshot.as_ref().is_some_and(|s| s.bot_verified),
             backend,
         );
+        for top in shadows {
+            look::paint_shadow_line(ui.painter(), rect.left(), rect.right(), top, &colors);
+        }
         if self.inner.first_page_missing() {
             let failed = !self.inner.is_loading_peer();
             self.first_page.show(ui, list_rect, failed, &colors);
@@ -4414,7 +4449,7 @@ impl HistoryWidget {
         if self.inner.messages().is_empty()
             && !self.inner.first_page_missing()
             && is_bot_chat
-            && let Some(ref snap) = bot_snapshot
+            && let Some(snap) = bot_snapshot
         {
             let info_ev = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
@@ -4815,6 +4850,8 @@ impl HistoryWidget {
 
         // 8a. Reply keyboard drawer below the compose bar (`chat_helpers/bot_keyboard.cpp`).
         if peer_info.summary.can_send && self.reply_keyboard.is_shown() && reply_kb_h > 0.0 {
+            ui.painter()
+                .rect_filled(reply_kb_rect, CornerRadius::ZERO, colors.bar_bg);
             let reply_act = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(reply_kb_rect), |ui| {
                     self.reply_keyboard.show(
@@ -4851,7 +4888,7 @@ impl HistoryWidget {
                 bot_peer_id,
                 bot_peer_kind,
                 bot_snapshot.as_ref(),
-                &bot_commands,
+                bot_commands,
                 backend,
                 palette,
                 now_secs,
@@ -5250,8 +5287,8 @@ impl HistoryWidget {
                 None
             }
             CallbackAnswerAction::ShowToast { message, .. } => {
-                self.show_toast(message.clone(), now_secs);
-                Some(HistoryAction::Toast(message))
+                self.show_toast(message, now_secs);
+                None
             }
             CallbackAnswerAction::OpenUrl { url } => {
                 self.show_toast(format!("Opening {url}"), now_secs);
@@ -5496,7 +5533,7 @@ impl HistoryWidget {
             BotButtonAction::CopyText { text } => {
                 ctx.copy_text(text.clone());
                 self.show_toast(format!("Copied: {text}"), now_secs);
-                Some(HistoryAction::Toast(format!("Copied: {text}")))
+                None
             }
             BotButtonAction::OpenUserProfile { user_id } => {
                 Some(HistoryAction::OpenPeerProfile(PeerId::from_user(user_id.0)))
@@ -6588,6 +6625,18 @@ impl HistoryWidget {
                 InnerEvent::OpenReactionsPicker { msg_id, pos } => {
                     self.reactions_picker.open(msg_id, pos);
                 }
+                // `Data::Reactions::setFavorite`: the button shows the new one, nothing is told.
+                InnerEvent::SetQuickReaction(key) => {
+                    if let Err(err) = backend.set_default_reaction(&key) {
+                        self.show_user_error(
+                            tg_app_core::user_error::chat_silent(
+                                "messages.setDefaultReaction",
+                                &err,
+                            ),
+                            now_secs,
+                        );
+                    }
+                }
                 InnerEvent::OpenWhoReacted(msg_id) => {
                     self.open_who_reacted(msg_id, peer_info, backend, now_secs);
                 }
@@ -7480,8 +7529,7 @@ impl HistoryWidget {
                 .fixed_pos(screen.min)
                 .show(ui.ctx(), |ui| {
                     let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                    ui.painter()
-                        .rect_filled(screen, CornerRadius::ZERO, palette.layer_backdrop);
+                    tg_ui::dim::dim(ui.painter(), screen, 1.0);
                     if over.beside(resp.clicked()) {
                         close_modal = true;
                     }
@@ -7997,7 +8045,7 @@ impl HistoryWidget {
         strings: &dyn Strings,
     ) -> Option<HistoryAction> {
         let rect = ui.max_rect();
-        let colors = HistoryColors::from_palette(palette);
+        let colors = crate::history::look::history_colors(palette);
         ui.painter().rect_filled(rect, 0.0, colors.canvas_bg);
         ui.centered_and_justified(|ui| {
             Frame::NONE

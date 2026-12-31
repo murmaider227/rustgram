@@ -12,7 +12,6 @@ use super::backend::{HistoryMedia, SendMessageExtended};
 use super::compose_search::ComposeSearch;
 use super::field_events::Outgoing;
 use super::sections_ui::HistorySectionKind;
-use super::theme::HistoryColors;
 
 /// The question whether a recording can be thrown away.
 #[derive(Default)]
@@ -134,7 +133,7 @@ impl HistoryWidget {
                 &tg_lang::tr::lng_cancel_edit_post_yes(),
                 &tg_lang::tr::lng_cancel_edit_post_no(),
             ),
-            &HistoryColors::from_palette(palette),
+            &crate::history::look::history_colors(palette),
         );
         if let Some(sure) = answer {
             self.cancel_edit_box = false;
@@ -176,7 +175,7 @@ impl HistoryWidget {
             ui,
             &text,
             (&tr::lng_record_lock_discard(), &tg_lang::tr::lng_cancel()),
-            &HistoryColors::from_palette(palette),
+            &crate::history::look::history_colors(palette),
         )?;
         if sure {
             self.discard_recording(backend);

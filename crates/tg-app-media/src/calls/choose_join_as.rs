@@ -217,7 +217,7 @@ fn show_candidate_row(
     }
 
     let avatar_center = Pos2::new(rect.left() + 26.0, rect.center().y);
-    paint_peer_avatar(painter, avatar_center, 19.0, &cand.peer, 13.0);
+    paint_peer_avatar(painter, avatar_center, 19.0, &cand.peer);
 
     // Selected radio checkmark badge (`peerListSetRowChecked`).
     if selected {

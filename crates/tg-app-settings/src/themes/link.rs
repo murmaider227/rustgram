@@ -234,8 +234,7 @@ impl ThemeLinkBox {
             .fixed_pos(screen.min);
         area.show(ctx, |ui| {
             let backdrop = ui.allocate_rect(screen, egui::Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(0x7f));
+            tg_ui::dim::dim(ui.painter(), screen, 1.0);
             let with_picture = matches!(&self.state, State::Ready(_, Some(_)));
             let width = (if with_picture { 640.0 } else { 364.0_f32 }).min(screen.width() - 16.0);
             let picture = Vec2::new(width - 40.0, (width - 40.0) * 446.0 / 600.0);

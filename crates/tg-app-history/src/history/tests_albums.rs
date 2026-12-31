@@ -209,6 +209,31 @@ fn files_of_an_album_are_a_column_with_a_caption_each() {
     assert!(rects.iter().all(|r| bubble.contains_rect(*r)));
 }
 
+/// While messages are selected, a press on the words of another one adds it: it cleared the selection.
+#[test]
+fn a_click_on_text_or_a_picture_adds_the_message_to_the_selection() {
+    let text = |id, words| message(group_peer(), id, 1001, "Mira Vance", words);
+    let mut single = photo(33, (800, 500), "");
+    single.extra.grouped_id = None;
+    let mut view = view(vec![
+        text(31, "The first one"),
+        text(32, "The second one"),
+        single,
+    ]);
+    view.state_mut().inner.toggle_select_message(MsgId(31));
+    view.run_steps(4);
+    for (id, expected) in [(32, &[31, 32][..]), (33, &[31, 32, 33]), (32, &[31, 33])] {
+        let bubble = bubbles(&view, [id])[0].expect("painted");
+        // On the words: they are above the bottom left corner of the bubble.
+        let words = bubble.left_bottom() + Vec2::new(24.0, -16.0);
+        click_at(&mut view, words);
+        let mut selected = view.state().inner.selected_msg_ids();
+        selected.sort();
+        assert_eq!(selected, ids(expected), "after {id}");
+    }
+    assert_eq!(view.state().events, [], "the picture stays closed");
+}
+
 #[test]
 fn a_picture_opens_itself_and_is_selected_alone() {
     let mut view = view(pictures());

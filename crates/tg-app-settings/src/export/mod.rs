@@ -214,8 +214,7 @@ pub fn render_export_modal(
         .fixed_pos(bounds.min)
         .show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(bounds.size(), Sense::click());
-            ui.painter()
-                .rect_filled(r, CornerRadius::ZERO, palette.layer_backdrop);
+            tg_ui::dim::dim(ui.painter(), r, 1.0);
         });
 
     let modal_w = match &modal {
@@ -718,11 +717,7 @@ impl AppExportHost {
                 .fixed_pos(screen_rect.min)
                 .show(ctx, |ui| {
                     let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
-                    ui.painter().rect_filled(
-                        screen_rect,
-                        CornerRadius::ZERO,
-                        palette.layer_backdrop,
-                    );
+                    tg_ui::dim::dim(ui.painter(), screen_rect, 1.0);
                     if over.beside(resp.clicked()) {
                         guard.manager.close_or_hide_panel();
                     }

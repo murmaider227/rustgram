@@ -615,8 +615,7 @@ impl Card {
         let beside = area.show(ctx, |ui| {
             ui.set_clip_rect(window);
             let (_, scrim) = ui.allocate_exact_size(window.size(), Sense::click());
-            ui.painter()
-                .rect_filled(window, CornerRadius::ZERO, colors.color("layerBg"));
+            tg_ui::dim::dim(ui.painter(), window, 1.0);
             let card = Rect::from_min_size(corner, Vec2::new(width, height));
             // A click between the lines of the box is not one beside it.
             ui.interact(card, area_id.with("card"), Sense::click());

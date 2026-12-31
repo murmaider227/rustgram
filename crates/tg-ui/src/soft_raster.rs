@@ -113,6 +113,16 @@ pub fn render(
         primitives = ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
     }
 
+    rasterize(options, &primitives, &textures)
+}
+
+/// Draws finished meshes.
+pub(crate) fn rasterize(
+    options: &RenderOptions,
+    primitives: &[ClippedPrimitive],
+    textures: &TextureStore,
+) -> RgbaFrame {
+    let ppp = options.pixels_per_point;
     let width = (options.logical_size.x * ppp).round().max(0.0) as usize;
     let height = (options.logical_size.y * ppp).round().max(0.0) as usize;
     let mut frame = RgbaFrame {
@@ -120,7 +130,7 @@ pub fn render(
         height,
         pixels: vec![options.background.to_opaque().to_array(); width * height],
     };
-    for clipped in &primitives {
+    for clipped in primitives {
         if let Primitive::Mesh(mesh) = &clipped.primitive {
             rasterize_mesh(
                 &mut frame,
@@ -157,8 +167,9 @@ struct Texture {
     pixels: Vec<[u8; 4]>,
 }
 
+/// The textures of a frame.
 #[derive(Default)]
-struct TextureStore {
+pub(crate) struct TextureStore {
     textures: HashMap<TextureId, Texture>,
 }
 
@@ -167,7 +178,7 @@ impl TextureStore {
         self.textures.get(&id)
     }
 
-    fn apply(&mut self, delta: &egui::TexturesDelta) {
+    pub(crate) fn apply(&mut self, delta: &egui::TexturesDelta) {
         for (id, deltas) in &delta.set {
             for image_delta in deltas {
                 self.apply_one(*id, image_delta);

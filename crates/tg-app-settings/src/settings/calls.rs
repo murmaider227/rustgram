@@ -7,17 +7,18 @@ use tg_audio::{DEFAULT_DEVICE_ID, DeviceInfo, DeviceManager, DeviceType};
 use tg_core::CoreSettings;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, MediaSliderStyle, RoundButtonStyle};
+use tg_ui::stand_in::{Colors, MediaSliderStyle};
 use tg_ui::tg_style::st;
-use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::sliders::MediaSlider;
 
+use super::backend::{ActiveSession, SettingsBackend, SettingsRead};
 use super::boxes::panel_box;
 use super::strings;
 use super::widgets::{
-    SettingsIconKind, settings_card, settings_divider, settings_radio_row, settings_row,
-    settings_row_pad_x, settings_toggle_row, subsection_title,
+    SETTINGS_LIST_SKIP, settings_card, settings_radio_row, settings_row, settings_row_pad_x,
+    settings_section_divider, settings_toggle_row, subsection_title,
 };
+use super::work;
 
 /// Which audio/video device picker is currently expanded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,16 +87,18 @@ pub fn render_calls_section(
     ui: &mut Ui,
     state: &mut CallsSettingsState,
     core: &mut CoreSettings,
-    signed_in: bool,
+    backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
 ) -> Option<String> {
-    let mut toast = None;
+    let toast = None;
+    let signed_in = backend.is_signed_in_account();
     let pad_x = settings_row_pad_x();
     if !state.initialized {
         state.refresh_devices();
     }
 
     // 1. Speakers & Headphones (`BuildOutputSection`).
+    ui.add_space(SETTINGS_LIST_SKIP);
     subsection_title(ui, &tr::lng_settings_call_section_output(), colors);
     let playback_name =
         CallsSettingsState::device_display_name(&state.playback_devices, &core.playback_device_id);
@@ -105,13 +108,14 @@ pub fn render_calls_section(
         &output_lbl,
         None,
         Some(&playback_name),
-        Some(SettingsIconKind::Speaker),
+        None,
         false,
         false,
         colors,
     )
     .clicked()
     {
+        state.refresh_devices();
         toggle_picker(&mut state.open_picker, DevicePickerTarget::Playback);
     }
     if state.open_picker == Some(DevicePickerTarget::Playback) {
@@ -130,7 +134,7 @@ pub fn render_calls_section(
         }
     }
 
-    settings_divider(ui, None, colors);
+    section_break(ui, colors);
 
     // 2. Microphone (`BuildInputSection`).
     subsection_title(ui, &tr::lng_settings_call_section_input(), colors);
@@ -142,13 +146,14 @@ pub fn render_calls_section(
         &input_lbl,
         None,
         Some(&capture_name),
-        Some(SettingsIconKind::Mic),
+        None,
         false,
         false,
         colors,
     )
     .clicked()
     {
+        state.refresh_devices();
         toggle_picker(&mut state.open_picker, DevicePickerTarget::Capture);
     }
     if state.open_picker == Some(DevicePickerTarget::Capture) {
@@ -167,36 +172,15 @@ pub fn render_calls_section(
         }
     }
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(pad_x);
-        if RoundButton::new(
-            strings::CALLS_REFRESH_DEVICES,
-            RoundButtonStyle::default_light(colors),
-        )
-        .show(ui)
-        .clicked()
-        {
-            state.refresh_devices();
-            toast = Some(format!(
-                "{}: {}, {}: {}",
-                tr::lng_settings_call_output_device(),
-                state.playback_devices.len(),
-                tr::lng_settings_call_input_device(),
-                state.capture_devices.len()
-            ));
-        }
-    });
-
-    settings_divider(ui, None, colors);
+    section_break(ui, colors);
 
     // 3. Call Devices & Volume (`BuildCallDevicesSection`).
-    subsection_title(ui, strings::CALLS_VOICE_VIDEO_TITLE, colors);
+    subsection_title(ui, &tr::lng_settings_devices_calls(), colors);
     let mut same_as_default =
         core.call_playback_device_id.is_empty() && core.call_capture_device_id.is_empty();
     if settings_toggle_row(
         ui,
-        strings::CALLS_SAME_AS_ABOVE,
+        &tr::lng_settings_devices_calls_same(),
         None,
         None,
         &mut same_as_default,
@@ -219,7 +203,7 @@ pub fn render_calls_section(
         );
         if settings_row(
             ui,
-            &tr::lng_settings_call_output_device(),
+            &tr::lng_group_call_speakers(),
             None,
             Some(&call_out),
             None,
@@ -253,7 +237,7 @@ pub fn render_calls_section(
         );
         if settings_row(
             ui,
-            &tr::lng_settings_call_input_device(),
+            &tr::lng_group_call_microphone(),
             None,
             Some(&call_in),
             None,
@@ -310,7 +294,7 @@ pub fn render_calls_section(
         );
     }
 
-    settings_divider(ui, None, colors);
+    section_break(ui, colors);
 
     // 4. Camera.
     subsection_title(ui, &tr::lng_settings_call_camera(), colors);
@@ -327,10 +311,10 @@ pub fn render_calls_section(
         .map_or(strings::CALLS_DEFAULT_CAMERA, |(_, n)| n.as_str());
     if settings_row(
         ui,
-        strings::CALLS_VIDEO_INPUT,
+        &tr::lng_settings_call_input_device(),
         None,
         Some(cam_name),
-        Some(SettingsIconKind::Camera),
+        None,
         false,
         false,
         colors,
@@ -366,11 +350,12 @@ pub fn render_calls_section(
         }
     }
 
+    section_break(ui, colors);
+    show_other_settings(ui, backend, colors);
     if signed_in {
-        ui.add_space(16.0);
         return toast;
     }
-    settings_divider(ui, None, colors);
+    section_break(ui, colors);
 
     // 5. Group Calls / Voice Chats (Push-to-Talk & Noise Suppression).
     subsection_title(ui, strings::CALLS_GROUP_CALLS_TITLE, colors);
@@ -413,6 +398,37 @@ pub fn render_calls_section(
 
     ui.add_space(16.0);
     toast
+}
+
+/// `BuildOtherSection`: "Accept calls on this device".
+fn show_other_settings(ui: &mut Ui, backend: &mut dyn SettingsBackend, colors: &dyn Colors) {
+    subsection_title(ui, &tr::lng_settings_call_section_other(), colors);
+    let current = backend
+        .active_sessions()
+        .into_iter()
+        .find(ActiveSession::is_current);
+    let is_known = work::missing(backend, SettingsRead::ActiveSessions).is_none();
+    let mut accept_calls = current.as_ref().is_none_or(|s| s.accept_calls);
+    if settings_toggle_row(
+        ui,
+        &tr::lng_settings_call_accept_calls(),
+        None,
+        None,
+        &mut accept_calls,
+        is_known,
+        colors,
+    ) {
+        let accept_secret = current.as_ref().is_none_or(|s| s.accept_secret_chats);
+        backend.update_session_permissions(0, accept_calls, accept_secret);
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
+}
+
+/// `addSkip()`, `addDivider()`, `addSkip()` between two sections.
+fn section_break(ui: &mut Ui, colors: &dyn Colors) {
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_section_divider(ui, colors);
+    ui.add_space(SETTINGS_LIST_SKIP);
 }
 
 fn toggle_picker(slot: &mut Option<DevicePickerTarget>, target: DevicePickerTarget) {

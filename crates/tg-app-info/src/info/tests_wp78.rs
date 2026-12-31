@@ -5,7 +5,7 @@ use egui_kittest::kittest::Queryable;
 use tg_app_core::stand_in::theme::ThemeMode;
 
 use crate::info::actions::ProfileActionsView;
-use crate::info::backend::{InfoBackend, InfoPeerKind, PeerProfile};
+use crate::info::backend::{InfoBackend, InfoPeerKind, PeerProfile, ProfileOffers};
 use crate::info::colors::InfoColors;
 use crate::info::mock::{MockBackend, mock_peers};
 
@@ -32,6 +32,10 @@ fn details_harness(peer: PeerProfile) -> Harness<'static, PeerProfile> {
         );
     harness.run();
     harness
+}
+
+fn offers(peer: &PeerProfile) -> ProfileOffers {
+    ProfileOffers::of_kind(peer.kind)
 }
 
 #[test]
@@ -69,13 +73,16 @@ fn video_chat_button_follows_group_call_state() {
     group.can_edit = false;
     group.group_call = ProfileGroupCallState::default();
     assert!(
-        !cover_buttons(&group, true)
+        !cover_buttons(&group, &offers(&group), true, true)
             .iter()
             .any(|b| matches!(b, CoverButton::VideoChat { .. }))
     );
 
     group.group_call.can_manage = true;
-    assert!(cover_buttons(&group, true).contains(&CoverButton::VideoChat { live_stream: false }));
+    assert!(
+        cover_buttons(&group, &offers(&group), true, true)
+            .contains(&CoverButton::VideoChat { live_stream: false })
+    );
 
     let mut channel = group.clone();
     channel.kind = InfoPeerKind::Channel;
@@ -83,13 +90,16 @@ fn video_chat_button_follows_group_call_state() {
         active: true,
         ..ProfileGroupCallState::default()
     };
-    assert!(cover_buttons(&channel, true).contains(&CoverButton::VideoChat { live_stream: true }));
+    assert!(
+        cover_buttons(&channel, &offers(&channel), true, true)
+            .contains(&CoverButton::VideoChat { live_stream: true })
+    );
 
     // Users never get it from `canManageGroupCall` alone.
     let mut user = bare_user();
     user.group_call.can_manage = true;
     assert!(
-        !cover_buttons(&user, true)
+        !cover_buttons(&user, &offers(&user), true, true)
             .iter()
             .any(|b| matches!(b, CoverButton::VideoChat { .. }))
     );

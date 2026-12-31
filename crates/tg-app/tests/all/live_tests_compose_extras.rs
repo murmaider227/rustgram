@@ -1781,6 +1781,7 @@ fn reactions_list_and_poll_voters_widgets_paginate_and_filter_cleanly() {
         total_voters: 2,
         explanation: None,
         sending: Vec::new(),
+        ..Default::default()
     };
     let mut p_widget = PollVotersWidget::new(
         PeerId::from_chat(1),

@@ -429,11 +429,29 @@ pub fn wheel_scroll_lines() -> u32 {
     }
 }
 
-/// Check whether Windows dark mode for apps is enabled (`AppsUseLightTheme == 0`).
+/// Calls `told` when [`is_dark_mode`] or [`system_accent_color`] has another answer, from another
+/// thread: a window that waits for input draws itself again then. Linux only; one caller.
+pub fn on_appearance_change(told: impl Fn() + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    crate::linux::appearance::on_change(Box::new(told));
+    #[cfg(not(target_os = "linux"))]
+    drop(told);
+}
+
+/// Check whether dark mode for apps is enabled: `AppsUseLightTheme == 0` on Windows,
+/// `color-scheme` of the settings portal on Linux (the first answers can be `None`: the portal is
+/// asked on a thread, which then follows its changes).
 ///
 /// Returns `None` on pre-1809 Windows, when High Contrast mode is active, or if unavailable.
 pub fn is_dark_mode() -> Option<bool> {
-    is_dark_mode_in(&RegistryRoot::hkcu())
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::appearance::is_dark_mode()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        is_dark_mode_in(&RegistryRoot::hkcu())
+    }
 }
 
 /// Parameterized variant of [`is_dark_mode`] reading from `root` for unit testing.
@@ -500,9 +518,17 @@ pub fn set_window_dark_mode(hwnd: isize, dark: bool) -> Result<()> {
     }
 }
 
-/// Query the user's Windows accent color (from DWM `AccentColor` registry value or `DwmGetColorizationColor`).
+/// Query the user's accent color: DWM `AccentColor` registry value or `DwmGetColorizationColor` on
+/// Windows, `accent-color` of the settings portal on Linux (see [`is_dark_mode`]).
 pub fn system_accent_color() -> Option<RgbaColor> {
-    system_accent_color_in(&RegistryRoot::hkcu())
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::appearance::accent()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        system_accent_color_in(&RegistryRoot::hkcu())
+    }
 }
 
 /// Parameterized variant of [`system_accent_color`] reading from `root` for unit testing.

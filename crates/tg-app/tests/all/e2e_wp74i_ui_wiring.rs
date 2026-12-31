@@ -528,7 +528,12 @@ fn the_time_format_of_the_system_changes_while_a_chat_is_open() {
     let texts = |app: &Harness<'static, AppTestState>| {
         let mut found = Vec::new();
         for shape in &app.output().shapes {
-            painted_texts(&shape.shape, &mut found);
+            let mut painted = Vec::new();
+            painted_texts(&shape.shape, &mut painted);
+            // A message that is scrolled under a bar is cut off there.
+            let seen = |(rect, text): (Rect, String)| (rect.intersect(shape.clip_rect), text);
+            let shown = |t: &(Rect, String)| t.0.is_positive();
+            found.extend(painted.into_iter().map(seen).filter(shown));
         }
         found
     };

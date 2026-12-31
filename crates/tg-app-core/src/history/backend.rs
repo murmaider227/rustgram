@@ -587,7 +587,7 @@ pub struct PollOption {
 }
 
 /// Poll or quiz attachment (`HistoryView::Poll`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollAttachment {
     /// Poll question heading.
     pub question: String,
@@ -607,6 +607,15 @@ pub struct PollAttachment {
     pub explanation: Option<String>,
     /// The answers of a vote that is on its way to the server.
     pub sending: Vec<usize>,
+    /// Who voted last, with the names (`PollData::recentVoters`).
+    pub recent_voters: Vec<(PeerId, String)>,
+    /// When the poll closes by itself (`PollData::closeDate`).
+    pub closes_at: Option<i64>,
+    /// The results are kept from this account until the poll is closed
+    /// (`PollData::Flag::HideResultsUntilClose` of somebody else's poll).
+    pub hides_results: bool,
+    /// What stands above the question (`PollData::attachedMedia`).
+    pub media: Option<Box<HistoryMedia>>,
 }
 
 /// HTML5 bot game attachment (`HistoryView::Game`, `history/view/media/history_view_game.cpp`).
@@ -926,6 +935,15 @@ pub struct MessageSummaryEntry {
 /// silent/effect flags, inline bot attribution, translation, link preview, and comments counter).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MessageExtra {
+    /// When the message was edited, where the time under it is that of the edit
+    /// (`Main::Session::messagePrimaryEditedDate`).
+    pub edited_date: Option<i32>,
+    /// The links in the text of a service message, when the text came with them.
+    pub service_links: Vec<ServiceLink>,
+    /// When it was edited, for the menu of the message (`Api::WhenEdited`).
+    pub menu_edit_date: Option<i32>,
+    /// When a forwarded message was written first (`HistoryMessageForwarded::originalDate`).
+    pub forward_date: Option<i32>,
     /// The answered message, when the text has a time and that message has moments it can lead
     /// to: it need not be loaded, or in this chat.
     pub answered: Option<AnsweredMedia>,
@@ -1064,6 +1082,25 @@ pub struct SenderNameStatus {
     pub emoji_status_id: Option<u64>,
     /// True when the sender has Telegram Premium.
     pub premium: bool,
+}
+
+/// Where a link of a service message leads (`HistoryServiceDependentData::lnk`,
+/// `PeerData::createOpenLink`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceLinkTarget {
+    /// The profile of a person, or a chat.
+    Peer(PeerId),
+    /// Another message of the chat.
+    Message(MsgId),
+}
+
+/// A part of the text of a service message that can be clicked, in chars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceLink {
+    /// The first char and the one after the last.
+    pub chars: std::ops::Range<usize>,
+    /// Where it leads.
+    pub target: ServiceLinkTarget,
 }
 
 /// Rich chat history message item owned by the history view.
@@ -2167,6 +2204,21 @@ pub trait HistoryBackend: Send {
 
     /// Loads the saved compose draft for `peer_id`, if any.
     fn load_draft(&self, peer_id: PeerId) -> Option<DraftMessage>;
+
+    /// The line "{who} added you to this channel" with the id [`MsgId::JOINED_LINE`]; its place in
+    /// the chat follows from its date.
+    fn joined_line(&self, _peer_id: PeerId) -> Option<HistoryMessage> {
+        None
+    }
+
+    /// Moves a channel between Chats and News, or leaves it.
+    fn move_channel(
+        &mut self,
+        _peer_id: PeerId,
+        _to: crate::history::peer_menu::ChannelMove,
+    ) -> Result<(), String> {
+        Err("Moving channels is not available.".to_owned())
+    }
 
     /// Dismisses the contact status banner for `peer_id`.
     fn dismiss_contact_status(&mut self, peer_id: PeerId);

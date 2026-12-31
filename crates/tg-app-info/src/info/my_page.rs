@@ -36,7 +36,9 @@ use crate::info::story_acts::{StoryActs, StoryList};
 use crate::info::story_grid::{
     AlbumRights, AlbumTabsAction, album_tabs, bottom_button, centered_note, list_note, story_grid,
 };
-use crate::info::wrap_widget::{InfoSection, InfoWrapEvent, InfoWrapWidget, block_separator};
+use crate::info::wrap_widget::{
+    InfoSection, InfoWrapEvent, InfoWrapWidget, PageExtent, block_separator,
+};
 
 /// Stories asked for at once.
 pub(super) const STORIES_PAGE: i32 = 50;
@@ -89,6 +91,8 @@ pub(super) struct OwnPage {
     video: DialogVideoUserpic,
     cover_gifts: CoverGifts,
     rating_box: Option<RatingBox>,
+    /// There are no posts and no album is open: the page has no button at its bottom.
+    is_empty: bool,
 }
 
 /// The buttons under the name (`TopBar::setupMyProfileActions`).
@@ -113,6 +117,7 @@ pub(super) fn menu(has_photo_ref: bool) -> Vec<MenuItem> {
         action("own:photo", tr::lng_profile_set_photo_for()),
         action("emoji_userpic", tr::lng_attach_profile_emoji()),
         action("own:color", tr::lng_settings_theme_name_color()),
+        action("own:channel", tr::lng_info_personal_channel_label()),
         action("own:status", tr::lng_menu_set_status()),
         action("edit_username", tr::lng_username_title()),
         action("qr_code", tr::lng_group_invite_context_qr()),
@@ -201,13 +206,17 @@ impl InfoWrapWidget {
                 self.own_buttons(ui, &own, blocks_top, backend, colors, events);
                 end_of_list = self.own_posts(ui, &own, backend, colors, events);
             });
+        self.extent = Some(PageExtent {
+            height: out.content_size.y,
+            scrolled: out.state.clamped_offset().y,
+        });
         let rest = out.content_size.y - out.state.clamped_offset().y - out.inner_rect.height();
         if rest < PRELOAD && !end_of_list {
             self.own.pages += 1;
         }
         // `Widget::refreshBottom`: for all stories "Add a post", for an album "Add Stories".
         let reveal = tg_ui::style::px(st::stories_bottom_button_reveal_after);
-        let is_near = rest <= reveal && !self.is_card_open();
+        let is_near = rest <= reveal && !self.is_card_open() && !self.own.is_empty;
         let text = if self.own.album.is_some() {
             tr::lng_stories_album_add_button()
         } else {
@@ -237,6 +246,7 @@ impl InfoWrapWidget {
         self.sync_own_video(own, &*backend);
         self.own.cover_gifts.sync(ui.ctx(), peer.id, backend);
         let mut effect = self.take_birthday_effect(ui, peer);
+        let corners = self.top_corners();
         let face = CoverFace {
             look: &own.look,
             video: Some(&mut self.own.video),
@@ -251,6 +261,7 @@ impl InfoWrapWidget {
             photo.is_some(),
             buttons,
             Some(face),
+            corners,
         );
         self.put_birthday_effect(effect);
         if let Some(rating) = &mut self.own.rating_box
@@ -310,7 +321,10 @@ impl InfoWrapWidget {
             ListState::Loading => list_note(ui, STILL_LOADING, "", colors),
             ListState::Failed => list_note(ui, "", "Your profile could not be loaded.", colors),
         }
-        self.show_personal_channel(ui, peer, backend, colors, events);
+        // Without a channel there is no row: the menu opens the choice.
+        if self.personal_channel_picker_open || backend.personal_channel(peer.id).is_some() {
+            self.show_personal_channel(ui, peer, backend, colors, events);
+        }
         let has_phone = peer.phone.as_deref().is_some_and(|phone| !phone.is_empty());
         let options = DetailOptions {
             phone_covered: own.phone_hidden && !self.own.phone_shown,
@@ -318,6 +332,7 @@ impl InfoWrapWidget {
             username_qr: true,
             // `phoneQr`: without a username the code has the phone.
             phone_qr: has_phone && peer.primary_username().is_none(),
+            view_channel: false,
         };
         let today = self.today();
         match ProfileActionsView::show_details(ui, peer, &options, today, colors) {
@@ -588,11 +603,14 @@ impl InfoWrapWidget {
                 return true;
             }
         };
+        self.own.is_empty = page.stories.is_empty() && album.is_none();
+        if self.own.is_empty {
+            centered_note(ui, &tr::lng_stories_empty(), colors);
+            return true;
+        }
         if page.stories.is_empty() {
             if let Some(album) = album {
                 self.empty_album(ui, peer_id, album, can_add, colors);
-            } else {
-                centered_note(ui, &tr::lng_stories_empty(), colors);
             }
             // Room for the button.
             ui.add_space(64.0);

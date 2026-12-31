@@ -7,16 +7,22 @@ use std::path::Path;
 use std::time::Instant;
 
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
+    Align, Color32, ColorImage, CornerRadius, Frame, Id, Key, Layout, Margin, Order, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_lang::tr;
 use tg_tl::types::help::TermsOfService;
 
 use crate::intro::style::{
-    INTRO_NEXT_BUTTON_WIDTH, ShakeAnimation, link_button, primary_intro_button, underline_input,
+    LabelSide, ShakeAnimation, StepField, StepPlace, link_button, next_button, show_step_head,
+    step_error,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_ui::icons::paint_style_icon;
+use tg_ui::style::{FlatLabelStyle, px};
+use tg_ui::tg_style::{DefaultPaletteResolver, st};
+use tg_ui::theme::Colors as _;
+use tg_ui::widgets::labels::FlatLabel;
 
 /// Chosen profile avatar during SignUp (`SignupWidget::_photo`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +101,36 @@ pub struct SignupStepState {
     pub focus_first: bool,
     /// Focus request for last name input.
     pub focus_last: bool,
+}
+
+/// The line about the terms at the bottom of the page (`Intro::Widget::showTerms`); `true` when
+/// its link was clicked.
+fn show_terms_notice(ui: &mut Ui, place: &StepPlace, palette: &Palette) -> bool {
+    let link = tr::lng_terms_signup_link();
+    let notice = tr::lng_terms_signup(&link);
+    let text = match notice.split_once(&link) {
+        Some((before, after)) => tg_ui::text::RichText::new()
+            .push_plain(before)
+            .push_link(&link, "internal:show_terms")
+            .push_plain(after),
+        None => tg_ui::text::RichText::new().push_link(&notice, "internal:show_terms"),
+    };
+    let style = FlatLabelStyle::from_tg(&st::intro_terms_label, palette);
+    let width = ui
+        .painter()
+        .layout_no_wrap(notice, style.style.font.font_id(), style.text_fg)
+        .size()
+        .x;
+    let height = style.style.font.line_height();
+    let corner = Pos2::new(
+        (place.page.center().x - width / 2.0).round(),
+        place.page.bottom() - px(st::intro_terms_bottom) - height,
+    );
+    let rect = Rect::from_min_size(corner, Vec2::new(width + 1.0, height));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        FlatLabel::rich(text, style).show(ui).clicked_link.is_some()
+    })
+    .inner
 }
 
 impl std::fmt::Debug for SignupStepState {
@@ -199,7 +235,7 @@ impl SignupStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         terms: Option<&TermsOfService>,
         terms_accepted: bool,
         error_text: &str,
@@ -207,7 +243,6 @@ impl SignupStepState {
         palette: &Palette,
     ) -> Option<SignupStepAction> {
         let mut action = None;
-        let width = card_width.min(INTRO_NEXT_BUTTON_WIDTH);
         let shake_dx = self.shake.offset(now);
         if self.shake.is_animating(now) {
             ui.ctx().request_repaint();
@@ -225,195 +260,86 @@ impl SignupStepState {
             ));
         }
 
-        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            // Top header row: Title + Description on left, Circular Photo Picker on right (`introPhotoTop = 10px`)
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_max_width((width - 84.0).max(150.0));
-                    ui.label(
-                        RichText::new(tr::lng_signup_title())
-                            .size(18.0)
-                            .strong()
-                            .color(palette.window_bold_fg),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(tr::lng_signup_desc())
-                            .size(13.5)
-                            .color(palette.window_sub_text_fg),
-                    );
-                });
+        show_step_head(
+            ui,
+            place,
+            &tr::lng_signup_title(),
+            &tr::lng_signup_desc(),
+            palette,
+        );
+        self.show_photo_button(ui, place, palette);
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let avatar_size = 70.0;
-                    let (avatar_rect, avatar_resp) =
-                        ui.allocate_exact_size(Vec2::splat(avatar_size), Sense::click());
-                    if avatar_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let center = avatar_rect.center();
-                    let radius = avatar_size * 0.5;
-                    match &self.photo {
-                        SignupPhoto::None => {
-                            let bg = if avatar_resp.hovered() {
-                                palette.window_bg_active
-                            } else {
-                                Color32::from_rgb(0x40, 0xA7, 0xE3)
-                            };
-                            ui.painter().circle_filled(center, radius, bg);
-                            // Simple camera silhouette (pure geometric)
-                            let body = Rect::from_center_size(
-                                Pos2::new(center.x, center.y + 2.0),
-                                Vec2::new(26.0, 18.0),
-                            );
-                            ui.painter()
-                                .rect_filled(body, CornerRadius::same(3), Color32::WHITE);
-                            ui.painter().circle_filled(body.center(), 5.0, bg);
-                            ui.painter()
-                                .circle_filled(body.center(), 2.5, Color32::WHITE);
-                        }
-                        SignupPhoto::PresetColor { rgb, .. } => {
-                            let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                            ui.painter().circle_filled(center, radius, fill);
-                            let initials = signup_initials(&self.first_name, &self.last_name);
-                            ui.painter().text(
-                                center,
-                                egui::Align2::CENTER_CENTER,
-                                initials,
-                                FontId::proportional(24.0),
-                                Color32::WHITE,
-                            );
-                        }
-                        SignupPhoto::LocalImage { .. } => {
-                            if let Some(tex) = &self.photo_texture {
-                                ui.painter().image(
-                                    tex.id(),
-                                    avatar_rect,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            }
-                        }
-                    }
-                    if avatar_resp.clicked() {
-                        self.photo_picker_open = true;
-                        self.photo_error.clear();
-                    }
-                });
-            });
+        let field_top = place.field(st::intro_step_field_top);
+        let first_resp = StepField {
+            id: "intro_signup_first_field",
+            value: &mut self.first_name,
+            placeholder: &tr::lng_signup_firstname(),
+            style: &st::intro_name,
+            is_password: false,
+            has_error: !error_text.is_empty(),
+        }
+        .show(ui, field_top, shake_dx, palette);
+        let is_covered = self.photo_picker_open || self.terms_modal != TermsModalState::Closed;
+        if self.focus_first && !is_covered {
+            first_resp.request_focus();
+            self.focus_first = false;
+        }
+        let first_enter = first_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-            ui.add_space(20.0);
+        let next_field = px(st::intro_name.height_min) + px(st::intro_phone_top);
+        let last_resp = StepField {
+            id: "intro_signup_last_field",
+            value: &mut self.last_name,
+            placeholder: &tr::lng_signup_lastname(),
+            style: &st::intro_name,
+            is_password: false,
+            has_error: false,
+        }
+        .show(
+            ui,
+            field_top + Vec2::new(0.0, next_field),
+            shake_dx,
+            palette,
+        );
+        if self.focus_last && !is_covered {
+            last_resp.request_focus();
+            self.focus_last = false;
+        }
+        let last_enter = last_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-            let first_resp = underline_input(
-                ui,
-                "intro_signup_first_field",
-                &mut self.first_name,
-                &tr::lng_signup_firstname(),
-                width,
-                false,
-                !error_text.is_empty(),
-                shake_dx,
-                palette,
-            );
-            if self.focus_first
-                && !self.photo_picker_open
-                && self.terms_modal == TermsModalState::Closed
-            {
-                first_resp.request_focus();
-                self.focus_first = false;
-            }
-            let first_enter = first_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let error = place.center(st::intro_error_top);
+        step_error(ui, error, LabelSide::Center, error_text, palette);
 
-            ui.add_space(10.0);
-
-            let last_resp = underline_input(
-                ui,
-                "intro_signup_last_field",
-                &mut self.last_name,
-                &tr::lng_signup_lastname(),
-                width,
-                false,
-                false,
-                shake_dx,
-                palette,
-            );
-            if self.focus_last
-                && !self.photo_picker_open
-                && self.terms_modal == TermsModalState::Closed
-            {
-                last_resp.request_focus();
-                self.focus_last = false;
-            }
-            let last_enter = last_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-            // Centered error slot
-            ui.add_space(12.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 20.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    if !error_text.is_empty() {
-                        ui.label(
-                            RichText::new(error_text)
-                                .size(12.5)
-                                .color(palette.attention_fg),
-                        );
-                    }
-                },
-            );
-            ui.add_space(10.0);
-
-            // "Sign Up" primary button (`tr::lng_intro_finish()`)
-            let submit_clicked =
-                primary_intro_button(ui, width, &tr::lng_intro_finish(), palette).clicked();
-            if first_enter && self.last_name.trim().is_empty() && !self.first_name.trim().is_empty()
-            {
-                self.focus_last = true;
-            } else if submit_clicked || last_enter || first_enter {
-                let first = self.first_name.trim();
-                if first.is_empty() {
-                    self.trigger_error(now);
+        let submit_clicked = next_button(ui, place, &tr::lng_intro_finish(), palette).clicked();
+        if first_enter && self.last_name.trim().is_empty() && !self.first_name.trim().is_empty() {
+            self.focus_last = true;
+        } else if submit_clicked || last_enter || first_enter {
+            let first = self.first_name.trim();
+            if first.is_empty() {
+                self.trigger_error(now);
+            } else {
+                let needs_terms_popup =
+                    !terms_accepted && terms.is_some_and(|t| t.popup && !t.text.is_empty());
+                if needs_terms_popup {
+                    self.terms_modal = TermsModalState::ShowingTerms {
+                        submit_on_agree: true,
+                    };
                 } else {
-                    let needs_terms_popup =
-                        !terms_accepted && terms.is_some_and(|t| t.popup && !t.text.is_empty());
-                    if needs_terms_popup {
-                        self.terms_modal = TermsModalState::ShowingTerms {
-                            submit_on_agree: true,
-                        };
-                    } else {
-                        action = Some(SignupStepAction::Submit {
-                            first_name: first.to_owned(),
-                            last_name: self.last_name.trim().to_owned(),
-                        });
-                    }
+                    action = Some(SignupStepAction::Submit {
+                        first_name: first.to_owned(),
+                        last_name: self.last_name.trim().to_owned(),
+                    });
                 }
             }
+        }
 
-            // Bottom Terms of Service link (`Intro::Widget::showTerms`)
-            if let Some(tos) = terms
-                && !tos.text.is_empty()
-            {
-                ui.add_space(22.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(width, 40.0),
-                    Layout::top_down(Align::Center),
-                    |ui| {
-                        let link_text = tr::lng_terms_signup_link();
-                        let full_notice = tr::lng_terms_signup(&link_text);
-                        ui.label(
-                            RichText::new(full_notice)
-                                .size(12.5)
-                                .color(palette.window_sub_text_fg),
-                        );
-                        if link_button(ui, &link_text, palette).clicked() {
-                            self.terms_modal = TermsModalState::ShowingTerms {
-                                submit_on_agree: false,
-                            };
-                        }
-                    },
-                );
-            }
-        });
+        if terms.is_some_and(|terms| !terms.text.is_empty())
+            && show_terms_notice(ui, place, palette)
+        {
+            self.terms_modal = TermsModalState::ShowingTerms {
+                submit_on_agree: false,
+            };
+        }
 
         // Photo Picker modal
         if self.photo_picker_open {
@@ -431,6 +357,70 @@ impl SignupStepState {
         action
     }
 
+    /// The round button of the photo (`st::defaultUserpicButton`).
+    fn show_photo_button(&mut self, ui: &mut Ui, place: &StepPlace, palette: &Palette) {
+        let style = &st::default_userpic_button;
+        let size = px(style.photo_size);
+        let corner = place.field(st::intro_photo_top)
+            + Vec2::new(px(st::intro_next_button.width) - size, 0.0);
+        let rect = Rect::from_min_size(corner, Vec2::splat(size));
+        let id = ui.scope_id().with("intro_signup_photo");
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let (center, radius) = (rect.center(), size / 2.0);
+        match &self.photo {
+            SignupPhoto::None => {
+                let name = if response.hovered() {
+                    "activeButtonBgOver"
+                } else {
+                    "activeButtonBg"
+                };
+                ui.painter()
+                    .circle_filled(center, radius, palette.color(name));
+                if let Ok(icon) = style.change_icon.scaled_size() {
+                    let position = style.change_icon_position;
+                    let place = Rect::from_min_size(
+                        corner + Vec2::new(px(position.x), px(position.y)),
+                        Vec2::new(icon.width as f32, icon.height as f32),
+                    );
+                    paint_style_icon(
+                        ui.painter(),
+                        place,
+                        style.change_icon,
+                        &DefaultPaletteResolver,
+                        Some(palette.color("activeButtonFg")),
+                    );
+                }
+            }
+            SignupPhoto::PresetColor { rgb, .. } => {
+                let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                ui.painter().circle_filled(center, radius, fill);
+                ui.painter().text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    signup_initials(&self.first_name, &self.last_name),
+                    tg_ui::style::FontSpec::semibold(24.0).font_id(),
+                    Color32::WHITE,
+                );
+            }
+            SignupPhoto::LocalImage { .. } => {
+                if let Some(texture) = &self.photo_texture {
+                    ui.painter().image(
+                        texture.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+        if response.clicked() {
+            self.photo_picker_open = true;
+            self.photo_error.clear();
+        }
+    }
+
     fn show_photo_picker_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
         let over = tg_ui::over::Over::page(ctx, "intro_photo_picker");
         let screen = ctx.content_rect();
@@ -441,8 +431,7 @@ impl SignupStepState {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, 0.0, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(resp.clicked()) {
                     close = true;
                 }
@@ -554,8 +543,7 @@ impl SignupStepState {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let _ = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, 0.0, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
             });
 
         let box_w = 380.0_f32.min(screen.width() - 32.0);

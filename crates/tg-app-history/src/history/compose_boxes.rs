@@ -4162,11 +4162,7 @@ fn show_modal_shell(
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(
-                r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-            );
+            tg_ui::dim::dim(ui.painter(), r, 1.0);
         });
 
     egui::Area::new(Id::unique(id_salt))

@@ -135,6 +135,42 @@ fn limit_box_content_follows_simple_limit_box() {
     );
 }
 
+#[test]
+fn the_box_for_pins_has_the_limits_of_its_place() {
+    let config = |key: &str, default| match key {
+        "dialogs_pinned_limit_default" => 7,
+        _ => default,
+    };
+    let main = PinsLimit::new(PinsPlace::Main, 6, config);
+    assert_eq!(main.refusal(1, false), None, "the seventh fits");
+    assert_eq!(main.refusal(4, true), None);
+    assert_eq!(main.refusal(5, true), Some(LimitBoxKind::Pins(main)));
+    assert_eq!(main.refusal(2, false), Some(LimitBoxKind::Pins(main)));
+    let full = PinsLimit { taken: 9, ..main };
+    assert_eq!(full.refusal(0, false), None, "nothing new is pinned");
+
+    let content = limit_box_content(LimitBoxKind::Pins(full), false, true);
+    assert_eq!(content.title, tr::lng_filter_pin_limit_title());
+    assert_eq!(bold(&content.text)[0], "7");
+    let picture = LimitPicture {
+        current: 9,
+        premium: Some(10),
+        icon: LimitIcon::Pins,
+    };
+    assert_eq!(content.picture, picture);
+    for (place, part) in [
+        (PinsPlace::Main, "dialog_pinned"),
+        (PinsPlace::Archive, "dialogs_folder_pinned"),
+        (PinsPlace::ChatFolder, "dialog_filters_pinned"),
+    ] {
+        let kind = LimitBoxKind::Pins(PinsLimit::new(place, 1, |_, default| default));
+        let refs = limit_box_content(kind, false, true).increase_ref;
+        assert_eq!(refs, Some(format!("double_limits__{part}")));
+        let unsold = limit_box_content(kind, false, false).picture;
+        assert_eq!(unsold.premium, None);
+    }
+}
+
 /// `SimpleLimitBox` with `!premiumPossible`: the limit of the account and an "OK".
 #[test]
 fn limit_boxes_do_not_name_premium_where_it_is_not_sold() {

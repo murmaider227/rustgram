@@ -166,6 +166,13 @@ impl CallPalette {
     /// Resolves call palette tokens from `ThemeManager`'s embedded Day or Night theme.
     #[must_use]
     pub fn from_theme(dark: bool) -> Self {
+        static DAY: OnceLock<CallPalette> = OnceLock::new();
+        static NIGHT: OnceLock<CallPalette> = OnceLock::new();
+        let kept = if dark { &NIGHT } else { &DAY };
+        *kept.get_or_init(|| Self::read(dark))
+    }
+
+    fn read(dark: bool) -> Self {
         let tp = calls_theme_palette(dark);
         let get = |name: &str, fallback: Color32| -> Color32 {
             tp.color_by_name(name).map_or(fallback, |c| {
@@ -387,38 +394,20 @@ fn distance_to_rounded_edge(rect: Rect, radius: f32, from: Pos2, direction: Vec2
 }
 
 /// Paints a circular avatar with initials and subtle top highlight.
-pub fn paint_avatar(
-    painter: &Painter,
-    center: Pos2,
-    radius: f32,
-    bg: Color32,
-    initials: &str,
-    font_size: f32,
-) {
+pub fn paint_avatar(painter: &Painter, center: Pos2, radius: f32, bg: Color32, initials: &str) {
     painter.circle_filled(center, radius, bg);
     painter.circle_stroke(
         center,
         radius,
         Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
     );
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        initials,
-        egui::FontId::proportional(font_size),
-        Color32::WHITE,
-    );
+    let rect = Rect::from_center_size(center, Vec2::splat(2.0 * radius));
+    tg_ui::userpic::paint_initials(painter, rect, initials, Color32::WHITE);
 }
 
 /// The photo of `peer`, or its initials while there is none, in its shape: a rounded square for a
 /// group with topics (`PeerData::paintUserpic`).
-pub fn paint_peer_avatar(
-    painter: &Painter,
-    center: Pos2,
-    radius: f32,
-    peer: &CallPeerInfo,
-    font_size: f32,
-) {
+pub fn paint_peer_avatar(painter: &Painter, center: Pos2, radius: f32, peer: &CallPeerInfo) {
     let size = radius * 2.0;
     let rect = Rect::from_center_size(center, Vec2::splat(size));
     if tg_ui::userpic_images::paint_userpic_image_in_shape(painter, rect, peer.id.0) {
@@ -426,24 +415,11 @@ pub fn paint_peer_avatar(
     }
     let corner = tg_ui::userpic_images::userpic_corner(painter.ctx(), peer.id.0, size);
     let Some(corner) = corner else {
-        paint_avatar(
-            painter,
-            center,
-            radius,
-            peer.avatar_color,
-            &peer.initials,
-            font_size,
-        );
+        paint_avatar(painter, center, radius, peer.avatar_color, &peer.initials);
         return;
     };
     painter.rect_filled(rect, corner, peer.avatar_color);
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        &peer.initials,
-        egui::FontId::proportional(font_size),
-        Color32::WHITE,
-    );
+    tg_ui::userpic::paint_initials(painter, rect, &peer.initials, Color32::WHITE);
 }
 
 fn paint_tinted_style_icon(

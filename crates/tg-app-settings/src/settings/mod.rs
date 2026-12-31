@@ -9,6 +9,8 @@
 //! `settings_search.cpp`, `settings_premium.cpp`, and `boxes/language_box.cpp`).
 
 pub mod advanced;
+pub mod animation;
+pub mod archive_box;
 pub mod auto_delete;
 pub use tg_app_core::settings::backend;
 pub mod blocked;
@@ -22,6 +24,7 @@ pub mod experimental;
 pub mod faq_suggestions;
 pub mod folder_links;
 pub mod folders;
+pub mod font_box;
 pub mod information;
 pub mod language;
 pub mod local_passcode;
@@ -38,7 +41,10 @@ pub mod recent_searches;
 pub mod scale;
 pub mod sessions;
 pub mod shortcuts;
+mod star_particles;
 pub mod strings;
+pub mod suggestions;
+pub mod system_fonts;
 pub mod theme_bridge;
 pub mod websites;
 pub mod widgets;
@@ -46,12 +52,13 @@ pub mod work;
 
 use std::sync::{Arc, Mutex};
 
-use egui::{Event, Id, ScrollArea, Ui, UiBuilder};
+use egui::{CornerRadius, Event, Id, Pos2, Rect, ScrollArea, Ui, UiBuilder, Vec2};
 use tg_core::{CoreSettings, GlobalConfig};
 use tg_lang::{Instance as LangInstance, tr};
 use tg_theme::EmbeddedType;
 use tg_ui::icons::invalidate_context_icon_cache;
 use tg_ui::stand_in::{Colors, ToastStyle};
+use tg_ui::tg_style::st;
 use tg_ui::toast::{ToastAttach, ToastConfig, ToastManager};
 use tg_ui::widgets::buttons::IconKind;
 
@@ -91,6 +98,7 @@ use privacy::{PrivacyState, render_privacy_section};
 use recent_searches::RecentSettingsSearches;
 use sessions::{SessionsState, render_sessions_section};
 use shortcuts::{ShortcutsSettingsState, render_shortcuts_section};
+use suggestions::Suggestions;
 use theme_bridge::LiveThemeColors;
 use websites::{WebsitesState, render_websites_section};
 use widgets::{settings_top_bar, settings_top_bar_height};
@@ -133,6 +141,9 @@ pub enum SettingsAction {
     /// A new interface scale was chosen that takes a restart: show tdesktop's "Restart now?"
     /// box (`lng_settings_need_restart`); "Restart Now" saves it and restarts the app.
     ConfirmScaleRestart(i32),
+    /// "Restart" was pressed after the choice of another font: save it (`setCustomFontFamily`) and
+    /// restart the app.
+    RestartWithFont(String),
 }
 
 /// Complete set of Rustgram Settings sections matching `Telegram/SourceFiles/settings/sections/`.
@@ -171,6 +182,8 @@ pub enum SettingsSection {
     Passkeys,
     /// Chat Settings: themes, accents, backgrounds, emoji/stickers (`settings_chat.cpp`).
     Chat,
+    /// Stickers and emoji of the chats (`settings_stickers.cpp`).
+    Stickers,
     /// Chat Folders & filters (`settings_folders.cpp`).
     Folders,
     /// Advanced: connection/proxy, storage, auto-download, export, system integration (`settings_advanced.cpp`).
@@ -208,6 +221,7 @@ impl SettingsSection {
             Self::CloudPassword => "Two-Step Verification",
             Self::Passkeys => "Passkeys",
             Self::Chat => "Chat Settings",
+            Self::Stickers => "Stickers and emoji",
             Self::Folders => "Chat Folders",
             Self::Advanced => "Advanced",
             Self::PowerSaving => "Battery and Animations",
@@ -238,10 +252,11 @@ impl SettingsSection {
             Self::CloudPassword => tr::lng_settings_cloud_password_start_title(),
             Self::Passkeys => tr::lng_settings_passkeys_title(),
             Self::Chat => tr::lng_settings_section_chat_settings(),
-            Self::Folders => tr::lng_settings_section_filters(),
+            Self::Stickers => tr::lng_settings_stickers_emoji(),
+            Self::Folders => strings::CHAT_FOLDERS_TITLE.to_owned(),
             Self::Advanced => tr::lng_settings_advanced(),
             Self::PowerSaving => tr::lng_settings_power_menu(),
-            Self::Calls => tr::lng_settings_section_call_settings(),
+            Self::Calls => tr::lng_settings_section_devices(),
             Self::Language => tr::lng_settings_language(),
             Self::Shortcuts => "Keyboard Shortcuts".to_owned(),
             Self::Experimental => tr::lng_settings_experimental(),
@@ -334,6 +349,10 @@ pub struct SettingsController {
     pub faq_suggestions: FaqSuggestionsState,
     /// Recent Settings searches (`settings_recent_searches.cpp`).
     pub recent_searches: RecentSettingsSearches,
+    /// What the server asks to confirm; the host sets it and takes the answers.
+    pub suggestions: Suggestions,
+    content_height: f32,
+    content_scrolled: f32,
     /// Frames since the settings were drawn.
     frames_hidden: u8,
     /// The section whose values were asked for last, and when.
@@ -396,6 +415,9 @@ impl SettingsController {
             experimental: ExperimentalSettingsState::default(),
             faq_suggestions: FaqSuggestionsState::new(),
             recent_searches: RecentSettingsSearches::new(),
+            suggestions: Suggestions::default(),
+            content_height: 0.0,
+            content_scrolled: 0.0,
             frames_hidden: 0,
             asked_for: None,
         }
@@ -728,11 +750,13 @@ impl SettingsController {
             }
             SettingsSection::BlockedUsers => vec![Read::BlockedUsers],
             SettingsSection::AutoDelete => vec![Read::GlobalPrivacy],
+            SettingsSection::Chat => vec![Read::GlobalPrivacy],
             SettingsSection::CloudPassword => vec![Read::CloudPassword],
             SettingsSection::Information => vec![Read::OwnProfile],
             SettingsSection::ActiveSessions => vec![Read::ActiveSessions],
             SettingsSection::ConnectedWebsites => vec![Read::Websites],
             SettingsSection::Notifications => vec![Read::NotificationEvents],
+            SettingsSection::Calls => vec![Read::ActiveSessions],
             _ => return,
         };
         self.backend.read_settings_again(&reads);
@@ -760,6 +784,19 @@ impl SettingsController {
             .into_iter()
             .find(|l| l.lang_code == *code)
             .map_or_else(tg_lang::tr::lng_language_name, |l| l.name)
+    }
+
+    /// How high the page drawn last wants to be, without a top bar
+    /// (`WrapWidget::desiredHeightForContent`).
+    #[must_use]
+    pub fn content_height(&self) -> f32 {
+        self.content_height
+    }
+
+    /// How far the page drawn last is scrolled.
+    #[must_use]
+    pub fn content_scrolled(&self) -> f32 {
+        self.content_scrolled
     }
 
     /// Renders the complete interactive Settings panel inside `ui`.
@@ -828,13 +865,15 @@ impl SettingsController {
             }
             body_rect.min.y += settings_top_bar_height();
         }
+        // The pages of `Info::WrapWidget` start one pixel under the edge of its top bar.
+        body_rect.min.y -= 1.0;
 
         let mut pending_toast: Option<String> = None;
         let mut pending_nav: Option<SettingsSection> = None;
         let mut pending_code: Option<SecretCodeAction> = None;
 
         ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
-            ScrollArea::vertical()
+            let scrolled = ScrollArea::vertical()
                 .id_salt(("tg_settings_body_scroll", section as u8))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -849,7 +888,7 @@ impl SettingsController {
                         })
                         .show(ui, |ui| {
                             ui.set_max_width(max_w);
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().item_spacing.y = 0.0;
 
                             match section {
                                 SettingsSection::Main => {
@@ -863,6 +902,7 @@ impl SettingsController {
                                         &mut self.recent_searches,
                                         &lang_name,
                                         self.device_pixel_ratio,
+                                        &mut self.suggestions,
                                         self.backend.as_ref(),
                                         &colors,
                                     );
@@ -1055,16 +1095,35 @@ impl SettingsController {
                                     // that change. It must not also be reported as a night-mode
                                     // toggle: the toggle ran after the apply and flipped the
                                     // chosen dark theme straight back (TGB-2955).
-                                    if out.toggled_folders_sidebar {
-                                        action = Some(SettingsAction::ToggleFoldersSidebar);
-                                    }
                                     if out.open_name_color {
                                         action = Some(SettingsAction::OpenEditSelfColor);
                                     }
-                                    if out.open_shortcuts {
+                                    if let Some(family) = out.restart_with_font {
+                                        action = Some(SettingsAction::RestartWithFont(family));
+                                    }
+                                    if out.open_stickers {
+                                        pending_nav = Some(SettingsSection::Stickers);
+                                    }
+                                    privacy::render_sensitive_content(
+                                        ui,
+                                        &mut self.privacy,
+                                        self.backend.as_mut(),
+                                        &colors,
+                                    );
+                                    if chat::render_chat_shortcuts_row(ui, &colors) {
                                         pending_nav = Some(SettingsSection::Shortcuts);
                                     }
                                     pending_toast = out.toast;
+                                }
+                                SettingsSection::Stickers => {
+                                    pending_toast = chat::render_stickers_section(
+                                        ui,
+                                        &mut self.chat,
+                                        &mut self.core_settings,
+                                        &self.live_theme,
+                                        self.backend.as_mut(),
+                                        &colors,
+                                    );
                                 }
                                 SettingsSection::Folders => {
                                     let out = render_folders_section(
@@ -1076,6 +1135,10 @@ impl SettingsController {
                                     );
                                     if out.toggled_folders_sidebar {
                                         action = Some(SettingsAction::ToggleFoldersSidebar);
+                                    }
+                                    if out.open_premium {
+                                        let premium = PaymentsScreen::Premium;
+                                        action = Some(SettingsAction::OpenPayments(premium));
                                     }
                                     pending_toast = out.toast;
                                 }
@@ -1149,7 +1212,6 @@ impl SettingsController {
                                     pending_toast = out.toast;
                                 }
                                 SettingsSection::PowerSaving => {
-                                    ui.add_space(10.0);
                                     render_power_saving_panel(
                                         ui,
                                         &mut self.advanced.power_saving,
@@ -1157,14 +1219,13 @@ impl SettingsController {
                                         &mut self.core_settings,
                                         &colors,
                                     );
-                                    ui.add_space(16.0);
                                 }
                                 SettingsSection::Calls => {
                                     pending_toast = render_calls_section(
                                         ui,
                                         &mut self.calls,
                                         &mut self.core_settings,
-                                        self.backend.is_signed_in_account(),
+                                        self.backend.as_mut(),
                                         &colors,
                                     );
                                 }
@@ -1177,6 +1238,10 @@ impl SettingsController {
                                         self.backend.as_mut(),
                                         &colors,
                                     );
+                                    if std::mem::take(&mut self.language.open_premium) {
+                                        let premium = PaymentsScreen::Premium;
+                                        action = Some(SettingsAction::OpenPayments(premium));
+                                    }
                                 }
                                 SettingsSection::Shortcuts => {
                                     pending_toast =
@@ -1193,6 +1258,17 @@ impl SettingsController {
                             }
                         });
                 });
+            self.content_height = scrolled.content_size.y;
+            self.content_scrolled = scrolled.state.unclamped_offset().y;
+            // `WrapWidget::_topShadow`: under the bar of a page, and once the main page scrolls.
+            if section != SettingsSection::Main || self.content_scrolled > 0.0 {
+                let line = Rect::from_min_size(
+                    Pos2::new(body_rect.left(), body_rect.top() + 1.0),
+                    Vec2::new(body_rect.width(), st::line_width.scaled() as f32),
+                );
+                let color = colors.color("shadowFg");
+                ui.painter().rect_filled(line, CornerRadius::ZERO, color);
+            }
         });
 
         if let Some(next) = pending_nav {

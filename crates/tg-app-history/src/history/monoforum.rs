@@ -1210,7 +1210,7 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let palette = tg_app_core::stand_in::theme::Palette::day();
-                let colors = HistoryColors::from_palette(&palette);
+                let colors = crate::history::look::history_colors(&palette);
                 let look = PlaceLook {
                     colors: &colors,
                     palette: &palette,

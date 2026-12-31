@@ -87,6 +87,10 @@ impl MsgId {
     /// Sentinel to jump to the very bottom of a history.
     pub const SHOW_AT_END: Self = Self(i32::MAX);
 
+    /// The line "{who} added you to this channel", which no message of the server says
+    /// (`History::_joinedMessage`). A chat has one at most.
+    pub const JOINED_LINE: Self = Self(-1);
+
     /// Lowest id of a local message: a message being sent (or whose send failed) that has no
     /// server id yet (tdesktop's client ids, `StartClientMsgId`). Local ids fill
     /// `[LOCAL_MIN, LOCAL_MIN + LOCAL_COUNT)`, far below the streamed bot drafts (`-100_000`
@@ -170,7 +174,7 @@ impl MsgId {
     /// `true` for a streamed bot draft id (negative, not local, not of the older part).
     #[must_use]
     pub const fn is_streamed_draft(self) -> bool {
-        self.0 < 0 && !self.is_local() && !self.is_old_part()
+        self.0 < Self::JOINED_LINE.0 && !self.is_local() && !self.is_old_part()
     }
 }
 

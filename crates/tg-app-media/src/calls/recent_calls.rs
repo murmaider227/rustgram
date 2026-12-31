@@ -250,7 +250,6 @@ fn show_active_group_row(ui: &mut Ui, group: &CallPeerInfo, palette: &CallPalett
         Pos2::new(rect.left() + 26.0, rect.center().y),
         19.0,
         group,
-        13.0,
     );
     painter.text(
         Pos2::new(rect.left() + 54.0, rect.top() + 17.0),
@@ -300,7 +299,6 @@ fn show_recent_call_row(
         Pos2::new(rect.left() + 26.0, rect.center().y),
         20.0,
         &row.newest.peer,
-        13.5,
     );
 
     painter.text(

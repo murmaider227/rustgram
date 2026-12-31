@@ -13,22 +13,25 @@ use tg_emoji::EmojiTextureCache;
 use tg_theme::{Color as ThemeColor, EmbeddedType};
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
-use tg_ui::tg_style::{DefaultPaletteResolver, Icon, st};
+use tg_ui::tg_style::{DefaultPaletteResolver, st};
 use tg_ui::theme::Colors;
 
 use crate::window::adaptive::{
-    COLUMN_MIN_WIDTH_MAIN, COLUMN_MIN_WIDTH_THIRD, HISTORY_RESIZE_WIDTH, WindowLayout,
-    dialogs_drag_to_ratio, minimal_three_column_width,
+    COLUMN_MIN_WIDTH_LEFT, COLUMN_MIN_WIDTH_MAIN, COLUMN_MIN_WIDTH_THIRD, HISTORY_RESIZE_WIDTH,
+    WindowLayout, dialogs_drag_to_ratio, minimal_three_column_width,
 };
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
 use crate::window::section::{InfoTab, SectionMemento, SectionShow, SettingsPage};
 use crate::window::session_controller::{SessionController, ShownState};
+use crate::window::undo_toast::{Places, UndoToast};
+use tg_app_core::history::peer_menu::ChannelMove;
 use tg_app_core::history::sections_model::ForwardOptions;
 use tg_app_core::session_api::AppSession;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::user_error::UserFacingError;
 use tg_app_core::webview::backend::MiniAppOrigin;
 use tg_app_history::history::backend::HistoryBackend;
 use tg_app_history::history::compose::ComposeMode;
@@ -36,6 +39,7 @@ use tg_app_history::history::inline_media::default_hardware_audio_enabled;
 use tg_app_history::history::recording::ViewPlace;
 use tg_app_history::history::sections_ui::HistorySectionKind;
 use tg_app_history::history::{HistoryAction, HistoryWidget};
+use tg_app_info::dialogs::layout::DialogColors;
 use tg_app_info::dialogs::{DialogsPanel, DialogsPanelAction, DialogsShortcut};
 use tg_app_info::info::{InfoWrapEvent, InfoWrapWidget};
 use tg_app_info::statistics::{StatisticsScreen, StatisticsScreenHost};
@@ -46,12 +50,14 @@ use tg_app_settings::chat_helpers::{ChatHelpersEvent, FieldAutocompleteView, Tab
 use tg_app_settings::settings::advanced::AdvancedSubPanel;
 use tg_app_settings::settings::backend::SettingsBackend;
 use tg_app_settings::settings::main_page::{set_settings_search_open, settings_search_open};
+use tg_app_settings::settings::widgets::{LayerBarClick, layer_top_bar};
 use tg_app_settings::settings::{SettingsAction, SettingsController, SettingsSection};
-use tg_app_settings::themes::chat_background::{BackgroundConfig, ChatBackground};
 
 /// High-level actions forwarded from [`MainWidget`] to [`crate::window::controller::WindowController`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainWidgetAction {
+    /// "Create new folder" of the chat list: the box of a new folder with these chats.
+    CreateFolder(Vec<PeerId>),
     /// "Set Wallpaper" of a chat's menu: its theme and wallpaper (`toggleChooseChatTheme`).
     ChooseChatTheme(PeerId),
     /// The gear of the emoji and sticker panel: the settings of the sets.
@@ -105,6 +111,8 @@ pub enum MainWidgetAction {
     RequestLogout,
     /// Ask "Restart now?" for a new interface scale (Settings > Default interface scale).
     ConfirmScaleRestart(i32),
+    /// Save the font of the interface and restart the app.
+    RestartWithFont(String),
     /// Show the pack of a clicked sticker (`StickerSetBox`).
     OpenStickerSet(tg_app_core::history::backend::StickerSetId),
     /// Show the video of a message from a moment of it.
@@ -322,10 +330,27 @@ pub fn settings_layer_rect(body: Rect) -> Rect {
     )
 }
 
+/// `LayerWidget::countGeometry`: `full` is the layer down to the edge of the window. It is as
+/// high as its page (`desired`, with the top bar) and the rounding below it, keeps the space it
+/// has above also below, and takes that space while there is more to scroll to.
+#[must_use]
+pub fn fit_layer_height(body: Rect, full: Rect, desired: f32, scrolled: f32) -> Rect {
+    let radius = st::box_radius.scaled() as f32;
+    let space = full.top() - body.top();
+    if desired <= SETTINGS_LAYER_HEADER_HEIGHT {
+        return full;
+    }
+    let height = (desired + radius).min(full.height() - space);
+    let left_to_scroll = (desired - scrolled - (height - radius)).clamp(0.0, space);
+    full.with_max_y(full.top() + (height + left_to_scroll).round())
+}
+
 /// Main multi-column desktop shell (`MainWidget`) hosting Dialogs, History, Info, Settings,
 /// Statistics, AudioPlayerBar, and ChatHelpers over one shared [`AppSession`].
 pub struct MainWidget {
     dialogs: DialogsPanel,
+    /// What the chat list asks over the window.
+    pub(super) dialogs_question: Option<tg_app_info::dialogs::widget::DialogsQuestion>,
     history: HistoryWidget,
     /// The chat last passed to `AppSession::prepare_open_chat`.
     prepared_chat: PeerId,
@@ -356,14 +381,16 @@ pub struct MainWidget {
     dragging_first_splitter: bool,
     dragging_third_splitter: bool,
     /// Wallpaper painter for the empty chat pane (`HistoryWidget::paintEvent` without a peer).
-    empty_background: ChatBackground,
-    empty_background_dark: Option<bool>,
     /// The system dark-mode value the window read this frame, handed to Chat settings.
     pub(super) system_dark_mode: Option<bool>,
+    /// The accent color of the desktop, for the row in Chat settings.
+    pub(super) system_accent: Option<ThemeColor>,
     /// The palette of the window when it is not a built-in theme (the controller sets it).
     pub(super) custom_palette: Option<Box<tg_theme::Palette>>,
     /// Whether this frame renders Settings as a centered layer instead of a main section.
     settings_as_layer: bool,
+    /// Chats that can come back.
+    pub(super) undo_toast: UndoToast,
     /// Whether the Settings layer's top-bar menu (`Settings::Main::fillTopBarMenu`) is open.
     settings_layer_menu_open: bool,
     /// Whether this frame renders the profile main section as `Info::LayerWidget` over the chat.
@@ -413,6 +440,7 @@ impl MainWidget {
         history.set_render_internal_audio_bar(false);
         Self {
             dialogs: DialogsPanel::new(),
+            dialogs_question: None,
             history,
             prepared_chat: PeerId::ZERO,
             main_info: InfoWrapWidget::for_peer(PeerId::ZERO),
@@ -435,11 +463,11 @@ impl MainWidget {
             last_theme: (EmbeddedType::DayBlue, None),
             dragging_first_splitter: false,
             dragging_third_splitter: false,
-            empty_background: ChatBackground::new(),
-            empty_background_dark: None,
             system_dark_mode: None,
+            system_accent: None,
             custom_palette: None,
             settings_as_layer: false,
+            undo_toast: UndoToast::default(),
             settings_layer_menu_open: false,
             info_as_layer: false,
             tabbed_docked: false,
@@ -967,6 +995,10 @@ impl MainWidget {
         if self.dialogs.search_had_focus(ctx) && self.dialogs.escape_search() {
             return true;
         }
+        // The list has the keyboard while chats are chosen in it (`Dialogs::Widget::escape`).
+        if !self.dialogs.inner.is_context_menu_open() && self.dialogs.inner.clear_selection() {
+            return true;
+        }
         if !self.is_chat_shown(session) || self.history.is_view_once_open() {
             return false;
         }
@@ -1121,6 +1153,7 @@ impl MainWidget {
         stories: Option<&mut AppStoriesHost>,
     ) -> Vec<MainWidgetAction> {
         let mut actions = Vec::new();
+        let (mut list_place, mut chat_place) = (None, None);
         self.last_theme = (embedded_theme, accent_color);
         let player = self.audio_player_bar().player();
         let song = player.current(tg_audio::AudioType::Song).document_id.0 as i64;
@@ -1191,6 +1224,7 @@ impl MainWidget {
                 let layer_over_dialogs = (self.settings_as_layer || self.info_as_layer)
                     && session.active_peer().is_zero();
                 if session.is_main_section_shown() && !layer_over_dialogs {
+                    chat_place = Some(body_rect);
                     self.render_main_column(
                         ui,
                         body_rect,
@@ -1206,6 +1240,7 @@ impl MainWidget {
                         &mut actions,
                     );
                 } else {
+                    list_place = Some(body_rect);
                     self.render_dialogs_column(
                         ui,
                         body_rect,
@@ -1224,6 +1259,7 @@ impl MainWidget {
             }
             WindowLayout::Normal | WindowLayout::ThreeColumn => {
                 let dialogs_w = layout.dialogs_width as f32;
+                self.share_third_column(ui.ctx(), session);
                 let third_w = if session.third_section().is_some() {
                     layout.third_width as f32
                 } else {
@@ -1248,6 +1284,9 @@ impl MainWidget {
                     Vec2::new(dock_w, body_rect.height()),
                 );
 
+                let is_wide = dialogs_w >= COLUMN_MIN_WIDTH_LEFT as f32;
+                list_place = is_wide.then_some(dialogs_rect);
+                chat_place = Some(main_rect);
                 self.render_dialogs_column(
                     ui,
                     dialogs_rect,
@@ -1420,6 +1459,28 @@ impl MainWidget {
             actions.push(MainWidgetAction::PersistSettings);
         }
         self.guard_recording(session);
+
+        self.show_dialogs_question(
+            ui.ctx(),
+            session,
+            session_backend,
+            theme_colors,
+            &mut actions,
+        );
+        let places = Places {
+            body: full_rect,
+            list: list_place,
+            chat: chat_place,
+            layer: self.settings_as_layer || self.info_as_layer,
+            active: session.active_peer(),
+        };
+        let back = self
+            .undo_toast
+            .show(ui.ctx(), places, session_backend, theme_colors);
+        for peer in back {
+            self.notify_external_message(peer, session_backend);
+            self.dialogs.inner.reread_list();
+        }
 
         actions
     }
@@ -1708,6 +1769,20 @@ impl MainWidget {
                 );
             }
             DialogsPanelAction::Toast(msg) => actions.push(MainWidgetAction::Toast(msg)),
+            DialogsPanelAction::Archived(chats) => {
+                let active = session.active_peer();
+                self.undo_toast.archived(chats, active, session_backend);
+            }
+            DialogsPanelAction::Refused(refusal) => {
+                let error = UserFacingError::LimitBox(refusal);
+                actions.push(MainWidgetAction::UserError(error));
+            }
+            DialogsPanelAction::CreateFolder(chats) => {
+                actions.push(MainWidgetAction::CreateFolder(chats));
+            }
+            DialogsPanelAction::Ask(question) => {
+                self.ask_dialogs_question(question, session_backend);
+            }
             DialogsPanelAction::OpenInNewWindow(peer_id) => {
                 actions.push(MainWidgetAction::OpenInNewWindow(peer_id));
             }
@@ -1967,6 +2042,7 @@ impl MainWidget {
         ctrl.live_theme
             .follow(embedded_theme, accent_color, self.custom_palette.as_deref());
         ctrl.chat.system_dark_mode = self.system_dark_mode;
+        ctrl.chat.system_accent = self.system_accent;
         ctrl.privacy.top_peers_enabled =
             tg_app_info::dialogs::backend::DialogsBackend::top_peers_enabled(session_backend);
 
@@ -1983,12 +2059,27 @@ impl MainWidget {
             }
         }
 
+        use tg_app_info::dialogs::backend::DialogsBackend;
+        use tg_app_settings::settings::suggestions::{VALIDATE_PASSWORD, VALIDATE_PHONE};
+        let promo = DialogsBackend::promo_data(session_backend);
+        let suggests = |key: &str| {
+            promo
+                .as_ref()
+                .is_some_and(|promo| promo.pending_suggestions.iter().any(|k| k == key))
+        };
+        ctrl.suggestions.validate_phone = suggests(VALIDATE_PHONE);
+        ctrl.suggestions.validate_password = suggests(VALIDATE_PASSWORD);
+
         let before_kind = ctrl.live_theme.kind;
         let before_accent = ctrl.live_theme.accent;
         let before_file = ctrl.live_theme.is_file_theme;
         let before_lang = ctrl.language.active_lang_code.clone();
 
         let emitted = ctrl.show(ui, session_backend.connection_status(), session.layout());
+        for key in ctrl.suggestions.take_dismissed() {
+            // Hidden at once; the server is told in the background.
+            let _ = DialogsBackend::dismiss_promo_suggestion(session_backend, None, key);
+        }
 
         if ctrl.live_theme.kind != before_kind
             || ctrl.live_theme.accent != before_accent
@@ -2067,6 +2158,9 @@ impl MainWidget {
                 }
                 SettingsAction::ConfirmScaleRestart(scale) => {
                     actions.push(MainWidgetAction::ConfirmScaleRestart(scale));
+                }
+                SettingsAction::RestartWithFont(family) => {
+                    actions.push(MainWidgetAction::RestartWithFont(family));
                 }
             }
         }
@@ -2295,6 +2389,8 @@ impl MainWidget {
             .set_emoji_only(self.panel_for_files);
         self.history
             .set_files_emoji_panel_open(self.panel_for_files && self.tabbed_panel.is_open());
+        self.history
+            .set_emoji_panel_open(!self.panel_for_files && self.tabbed_panel.is_open());
         let anchor = super::field_helpers::panel_anchor(compose_rect, files_button);
 
         // 2. Floating Emoji / Stickers / GIFs tabbed panel anchored above compose bar (the docked
@@ -2351,6 +2447,26 @@ impl MainWidget {
                 now_secs,
             );
             actions.extend(note.map(MainWidgetAction::Toast));
+        }
+    }
+
+    /// The third column has room for one of the two: the emoji that open take the place of the
+    /// profile (`HistoryWidget::toggleTabbedSelectorMode`), a profile that opens takes theirs
+    /// (`Window::Columns::setThirdSectionInfoEnabled`).
+    fn share_third_column(&mut self, ctx: &egui::Context, session: &mut SessionController) {
+        let profile = matches!(
+            session.third_section(),
+            Some(SectionMemento::PeerInfo { .. })
+        );
+        // The panel of a box over the chat stays with the box.
+        let of_a_box = self.panel_for_files || tg_ui::over::is_covered(ctx);
+        if !profile || !self.tabbed_panel.is_open() || of_a_box {
+            return;
+        }
+        if self.tabbed_docked {
+            self.tabbed_panel.hide_fast();
+        } else {
+            session.close_third_section();
         }
     }
 
@@ -2672,6 +2788,22 @@ impl MainWidget {
                 session.show_person(uid, own, SectionShow::forward());
             }
             HistoryAction::Toast(msg) => actions.push(MainWidgetAction::Toast(msg)),
+            HistoryAction::ToggleArchive(peer_id) => {
+                let told = self.toggle_archived(peer_id, session.active_peer(), session_backend);
+                actions.extend(told.map(MainWidgetAction::Toast));
+            }
+            HistoryAction::LeaveNews(peer_id) => {
+                let row = session_backend.dialog_by_peer(peer_id);
+                if row.is_some_and(|row| row.username.is_some()) {
+                    let out = ChannelMove::OutOfNews;
+                    self.history
+                        .move_channel(session_backend, peer_id, out, now_secs);
+                } else {
+                    self.dialogs_question = Some(
+                        tg_app_info::dialogs::widget::DialogsQuestion::LeaveNews(peer_id),
+                    );
+                }
+            }
             HistoryAction::PeerMenu { peer_id, command } => {
                 crate::window::peer_menu_actions::run_peer_menu_command(
                     peer_id,
@@ -2751,44 +2883,52 @@ impl MainWidget {
     /// `msgPadding`), raised by the hidden composer height.
     fn render_empty_chat_pane(&mut self, ui: &mut Ui, palette: &Palette, strings: &dyn Strings) {
         let rect = ui.max_rect();
-        let dark = is_dark_palette(palette);
-        if self.empty_background_dark != Some(dark) {
-            self.empty_background.set_dark_mode(dark);
-            self.empty_background.set_global(if dark {
-                BackgroundConfig::solid(ThemeColor::rgb(0x0E, 0x16, 0x21))
+        let dialog_colors = DialogColors::new(palette);
+        let mut bg = dialog_colors.color("msgServiceBg");
+        let fg = dialog_colors.color("msgServiceFg");
+        let background = tg_app_settings::themes::active_chat_background(ui.ctx());
+        if let Ok(mut background) = background.lock() {
+            background.set_dark_mode(is_dark_palette(palette));
+            background.paint(ui, rect, None);
+            // The bubble takes the tone of the wallpaper (`ChatTheme::adjustPalette`).
+            let paper = &background.resolve_for_peer(None).wallpaper;
+            let tone = if paper.is_theme() {
+                None
             } else {
-                BackgroundConfig::default()
-            });
-            self.empty_background_dark = Some(dark);
+                Some(background.average_color(None))
+            };
+            if let Some(tone) = tone {
+                let base = tg_ui::theme::egui_color_to_theme(bg);
+                bg = tg_ui::theme::theme_color_to_egui(tg_theme::theme_adjusted_color(base, tone));
+            }
         }
-        self.empty_background.paint(ui, rect, None);
 
-        let fg = Color32::WHITE;
         let galley = ui.painter().layout_no_wrap(
             strings.select_chat_prompt().to_owned(),
             font_id_from_style(st::semibold_font),
             fg,
         );
-        let w = galley.size().x + 11.0 + 11.0;
-        let h = galley.size().y + 3.0 + 4.0;
-        let composer_h = 40.0;
-        let top = 7.0 + ((rect.height() - composer_h - h - 7.0 - 7.0) / 2.0).max(0.0);
+        let (padding, service) = (st::msg_padding, st::msg_service_padding);
+        let margin = st::msg_service_margin;
+        let w = galley.size().x.ceil() + (padding.left.0 + padding.right.0) as f32;
+        let h = galley.size().y.round() + (service.top.0 + service.bottom.0) as f32;
+        // `fieldHeight() + 2 * st::historySendPadding`.
+        let composer_h = st::history_send_size.height.0 as f32;
+        let free = rect.height() - composer_h - h - (margin.top.0 + margin.bottom.0) as f32;
         let pill = Rect::from_min_size(
             Pos2::new(
-                (rect.center().x - w * 0.5).round(),
-                (rect.top() + top).round(),
+                rect.left() + ((rect.width() - w) / 2.0).floor(),
+                rect.top() + margin.top.0 as f32 + (free / 2.0).floor().max(0.0),
             ),
             Vec2::new(w, h),
         );
-        let bg = if dark {
-            Color32::from_rgb(0x1C, 0x29, 0x36)
-        } else {
-            Color32::from_black_alpha(0x48)
-        };
         ui.painter()
             .rect_filled(pill, CornerRadius::same((h * 0.5).round() as u8), bg);
-        ui.painter()
-            .galley(Pos2::new(pill.left() + 11.0, pill.top() + 3.0), galley, fg);
+        ui.painter().galley(
+            pill.min + Vec2::new(padding.left.0 as f32, service.top.0 as f32),
+            galley,
+            fg,
+        );
     }
 
     /// Renders Settings as tdesktop's centered `Info::LayerWidget` over a dimmed scrim, with the
@@ -2807,7 +2947,16 @@ impl MainWidget {
         actions: &mut Vec<MainWidgetAction>,
     ) {
         let ctx = ui.ctx().clone();
-        let layer = settings_layer_rect(body);
+        let (content_height, scrolled) = self.settings.as_ref().map_or((0.0, 0.0), |ctrl| {
+            (ctrl.content_height(), ctrl.content_scrolled())
+        });
+        let layer = fit_layer_height(
+            body,
+            settings_layer_rect(body),
+            SETTINGS_LAYER_HEADER_HEIGHT + content_height - 1.0,
+            scrolled,
+        );
+        let is_till_bottom = layer.bottom() >= body.bottom();
         let radius = st::box_radius.0.clamp(0, 32) as u8;
         let area_id = ui.make_persistent_id("tg_settings_layer");
         let over = tg_ui::over::Over::page(&ctx, "tg_settings_layer");
@@ -2822,10 +2971,15 @@ impl MainWidget {
             .show(&ctx, |ui| {
                 ui.set_clip_rect(body);
                 let scrim = ui.interact(body, area_id.with("scrim"), Sense::click());
-                ui.painter()
-                    .rect_filled(body, CornerRadius::ZERO, palette.layer_backdrop);
-                ui.painter()
-                    .rect_filled(layer, CornerRadius::same(radius), palette.window_bg);
+                tg_ui::dim::dim(ui.painter(), body, 1.0);
+                let bottom = if is_till_bottom { 0 } else { radius };
+                let corners = CornerRadius {
+                    nw: radius,
+                    ne: radius,
+                    sw: bottom,
+                    se: bottom,
+                };
+                ui.painter().rect_filled(layer, corners, palette.window_bg);
 
                 // Settings body below the layer header, which replaces the controller's own
                 // top bar (one search control, as in `Info::LayerWidget`).
@@ -2833,8 +2987,10 @@ impl MainWidget {
                     layer.min,
                     Vec2::new(layer.width(), SETTINGS_LAYER_HEADER_HEIGHT),
                 );
-                let content =
-                    Rect::from_min_max(Pos2::new(layer.left(), header.bottom()), layer.max);
+                let content = Rect::from_min_max(
+                    Pos2::new(layer.left(), header.bottom()),
+                    layer.max - Vec2::new(0.0, f32::from(bottom)),
+                );
                 ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
                     ui.set_clip_rect(content);
                     self.render_settings_section(
@@ -2914,6 +3070,11 @@ impl MainWidget {
                     ctrl.push_section(SettingsSection::Information);
                 }
             }
+            SettingsLayerEvent::CreateTheme => {
+                self.settings_layer_menu_open = false;
+                let editor = tg_app_settings::themes::ThemesTab::Editor;
+                tg_app_settings::themes::AppThemesHost::open(&ctx, Some(editor));
+            }
             SettingsLayerEvent::Logout => {
                 self.settings_layer_menu_open = false;
                 actions.push(MainWidgetAction::RequestLogout);
@@ -2958,19 +3119,33 @@ impl MainWidget {
                 (depth, title)
             },
         );
-        let center_y = header.top() + 28.0;
-        let mut title_left = header.left() + 24.0;
-        if depth > 1 {
-            if layer_icon_button(
-                ui,
-                Pos2::new(header.left() + 28.0, center_y),
-                st::info_layer_top_bar_back.icon,
-                &tg_lang::tr::lng_go_back(),
-                palette,
-            ) {
-                event = Some(SettingsLayerEvent::Back);
-            }
-            title_left = header.left() + 56.0;
+        let section = self
+            .settings
+            .as_ref()
+            .map_or(SettingsSection::Main, SettingsController::current_section);
+        let more = tg_lang::tr::lng_profile_action_short_more();
+        let mut buttons = vec![(
+            &st::info_layer_top_bar_close,
+            tg_lang::tr::lng_close(),
+            SettingsLayerEvent::Close,
+        )];
+        if matches!(section, SettingsSection::Main | SettingsSection::Chat) {
+            let menu = &st::info_layer_top_bar_menu;
+            buttons.push((menu, more, SettingsLayerEvent::ToggleMenu));
+        }
+        if section == SettingsSection::Main {
+            let search = &st::info_layer_top_bar_search;
+            let name = tg_lang::tr::lng_dlg_filter();
+            buttons.push((search, name, SettingsLayerEvent::Search));
+        }
+        let shown: Vec<_> = buttons
+            .iter()
+            .map(|(style, name, _)| (*style, name.clone()))
+            .collect();
+        match layer_top_bar(ui, header, &title, depth > 1, &shown, palette) {
+            Some(LayerBarClick::Back) => event = Some(SettingsLayerEvent::Back),
+            Some(LayerBarClick::Button(index)) => event = buttons.get(index).map(|b| b.2),
+            None => {}
         }
 
         // The search field itself is the Settings body's (`settings_search.cpp` pins it under
@@ -2981,59 +3156,12 @@ impl MainWidget {
                     .settings
                     .as_ref()
                     .is_some_and(|ctrl| !ctrl.search_query.is_empty()));
-        let galley = ui.painter().layout(
-            title.clone(),
-            font_id_from_style(st::box_title_font),
-            palette.window_bold_fg,
-            (header.right() - 140.0 - title_left).max(40.0),
-        );
-        let title_pos = Pos2::new(title_left, header.top() + 17.0);
-        // The title is a `FlatLabel` in `Info::TopBar`, so screen readers see it.
-        ui.interact(
-            Rect::from_min_size(title_pos, galley.size()),
-            ui.make_persistent_id("tg_settings_layer_title"),
-            Sense::hover(),
-        )
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &title));
-        ui.painter()
-            .galley(title_pos, galley, palette.window_bold_fg);
-
-        let close_c = Pos2::new(header.right() - 27.0, center_y);
-        if depth == 1 {
-            if layer_icon_button(
-                ui,
-                Pos2::new(header.right() - 112.0, center_y),
-                st::info_top_bar_search.icon,
-                &tg_lang::tr::lng_dlg_filter(),
-                palette,
-            ) {
-                event = Some(SettingsLayerEvent::Search);
+        if searching && event == Some(SettingsLayerEvent::Close) {
+            if let Some(ctrl) = self.settings.as_mut() {
+                ctrl.search_query.clear();
             }
-            if layer_icon_button(
-                ui,
-                Pos2::new(header.right() - 67.0, center_y),
-                st::info_layer_top_bar_menu.icon,
-                &tg_lang::tr::lng_profile_action_short_more(),
-                palette,
-            ) {
-                event = Some(SettingsLayerEvent::ToggleMenu);
-            }
-        }
-        if layer_icon_button(
-            ui,
-            close_c,
-            st::info_layer_top_bar_close.icon,
-            &tg_lang::tr::lng_close(),
-            palette,
-        ) {
-            if searching {
-                if let Some(ctrl) = self.settings.as_mut() {
-                    ctrl.search_query.clear();
-                }
-                set_settings_search_open(ui.ctx(), false);
-            } else {
-                event = Some(SettingsLayerEvent::Close);
-            }
+            set_settings_search_open(ui.ctx(), false);
+            event = None;
         }
         event
     }
@@ -3063,7 +3191,17 @@ impl MainWidget {
                     .inner_margin(egui::Margin::symmetric(0, 6))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        let items = [
+                        let is_chat = self
+                            .settings
+                            .as_ref()
+                            .is_some_and(|c| c.current_section() == SettingsSection::Chat);
+                        let chat_items = vec![(
+                            st::menu_icon_change_colors,
+                            tg_lang::tr::lng_settings_bg_theme_create(),
+                            palette.window_bold_fg,
+                            SettingsLayerEvent::CreateTheme,
+                        )];
+                        let main_items = vec![
                             (
                                 st::menu_icon_edit,
                                 tg_lang::tr::lng_settings_information(),
@@ -3077,6 +3215,7 @@ impl MainWidget {
                                 SettingsLayerEvent::Logout,
                             ),
                         ];
+                        let items = if is_chat { chat_items } else { main_items };
                         for (icon, label, color, item_event) in items {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(200.0, 36.0), Sense::click());
@@ -3234,6 +3373,7 @@ enum SettingsLayerEvent {
     Search,
     ToggleMenu,
     EditProfile,
+    CreateTheme,
     Logout,
 }
 
@@ -3241,38 +3381,6 @@ enum SettingsLayerEvent {
 fn is_dark_palette(palette: &Palette) -> bool {
     let bg = palette.window_bg;
     u32::from(bg.r()) + u32::from(bg.g()) + u32::from(bg.b()) < 3 * 128
-}
-
-/// A 40 px `IconButton` from the info layer top bar tinted `boxTitleCloseFg`
-/// (`boxTitleCloseFgOver` on hover).
-fn layer_icon_button(
-    ui: &mut Ui,
-    center: Pos2,
-    icon: Icon,
-    label: &str,
-    palette: &Palette,
-) -> bool {
-    let rect = Rect::from_center_size(center, Vec2::splat(40.0));
-    let resp = ui.interact(
-        rect,
-        ui.make_persistent_id(("tg_layer_icon", label)),
-        Sense::click(),
-    );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let color = if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        palette.window_fg.gamma_multiply(0.55)
-    } else {
-        palette.window_sub_text_fg
-    };
-    paint_style_icon(
-        ui.painter(),
-        Rect::from_center_size(center, Vec2::splat(24.0)),
-        icon,
-        &DefaultPaletteResolver,
-        Some(color),
-    );
-    resp.clicked()
 }
 
 /// Builds the action that opens the Stars Affiliate join list for the bot shown in
@@ -3338,6 +3446,17 @@ pub(crate) fn show_info_with_sound_toggle(
     if peer_id != PeerId::ZERO {
         let silent = DialogsBackend::dialog_notify_sound(session_backend, peer_id).none;
         info.set_notify_sound_silent(peer_id, silent);
+        let caps = tg_app_history::history::backend::HistoryBackend::peer_menu_caps(
+            session_backend,
+            peer_id,
+        );
+        if let Some(caps) = caps {
+            let role = tg_app_info::info::ChatRole {
+                am_in: caps.am_in,
+                am_creator: caps.am_creator,
+            };
+            info.set_chat_role(peer_id, role);
+        }
     }
     let mut events = info.show(ui, session_backend, third_column, theme_colors);
     if let Some((peer, enable)) = info.take_sound_toggle_request()

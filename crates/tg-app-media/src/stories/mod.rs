@@ -933,7 +933,7 @@ impl AppStoriesHost {
 
     /// Opens the composer for a story of `peer` where the server lets the account post one
     /// (`Api::Stories::checkCanSend`, `ShowCanSendStoryError`).
-    fn open_composer_as(&mut self, peer: PeerId) {
+    pub fn open_composer_as(&mut self, peer: PeerId) {
         self.when_allowed(peer, move |host| host.open_new_composer(peer));
     }
 

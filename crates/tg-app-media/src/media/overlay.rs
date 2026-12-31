@@ -249,6 +249,8 @@ pub fn filter_gallery_siblings(items: Vec<MediaItem>, target_id: MediaItemId) ->
         .collect()
 }
 
+/// So long the picture before stays while the next one is read; then «Loading…» says why nothing comes.
+const HELD_PICTURE_MS: i64 = 300;
 /// How often a frame looks for what another thread has read.
 const LOADING_REPAINT: std::time::Duration = std::time::Duration::from_millis(16);
 
@@ -448,6 +450,10 @@ pub struct MediaOverlayWidget {
     zoom: ZoomState,
     controls: PlaybackControlsState,
     content: ActiveContent,
+    /// The picture before, its place and since when it waits: it stays until the next one is read.
+    held: Option<(TextureHandle, Rect, i64)>,
+    /// Where the picture was painted last.
+    photo_rect: Rect,
     more_menu_open: bool,
     caption_expanded: bool,
     revealed_spoilers: HashSet<usize>,
@@ -544,6 +550,8 @@ impl MediaOverlayWidget {
             zoom: ZoomState::default(),
             controls: PlaybackControlsState::default(),
             content: ActiveContent::None,
+            held: None,
+            photo_rect: Rect::NOTHING,
             more_menu_open: false,
             caption_expanded: false,
             revealed_spoilers: HashSet::new(),
@@ -860,6 +868,7 @@ impl MediaOverlayWidget {
         self.end_space_boost();
         self.open = false;
         self.content = ActiveContent::None;
+        self.held = None;
         self.forget_album_pictures();
         self.more_menu_open = false;
         self.controls.speed_menu_open = false;
@@ -1332,6 +1341,13 @@ impl MediaOverlayWidget {
         let reading = backend
             .shared()
             .and_then(|shared| start_reading(shared, item.clone(), start));
+        if let ActiveContent::Photo {
+            texture: Some(texture),
+            ..
+        } = &self.content
+        {
+            self.held = Some((texture.clone(), self.photo_rect, world_now_ms));
+        }
         match reading {
             Some(reading) => self.content = ActiveContent::Loading(reading),
             None => {
@@ -1359,6 +1375,7 @@ impl MediaOverlayWidget {
 
     /// Shows content that was read.
     fn show_loaded(&mut self, item: &MediaItem, loaded: LoadedContent, world_now_ms: i64) {
+        self.held = None;
         self.content = match loaded {
             LoadedContent::Photo(img) => {
                 self.fit_content(item, img.width(), img.height());
@@ -1627,6 +1644,7 @@ impl MediaOverlayWidget {
                         has_alpha,
                         ..
                     } => {
+                        self.photo_rect = content_rect;
                         if *has_alpha {
                             paint_transparent_checkerboard(&painter, content_rect, 12.0, &colors);
                         }
@@ -1665,6 +1683,13 @@ impl MediaOverlayWidget {
                             font_id_from_style(st::mediaview_font),
                             mv_control_fg,
                         );
+                    }
+                    ActiveContent::Loading(_)
+                        if let Some((texture, rect, since)) = &self.held
+                            && world_now_ms - since < HELD_PICTURE_MS =>
+                    {
+                        let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                        painter.image(texture.id(), *rect, whole, Color32::WHITE);
                     }
                     _ => {
                         let card =

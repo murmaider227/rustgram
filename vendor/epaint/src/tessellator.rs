@@ -1539,24 +1539,40 @@ impl Tessellator {
         let out = out_primitives.last_mut().unwrap();
 
         if let Primitive::Mesh(out_mesh) = &mut out.primitive {
-            if transform == TSTransform::IDENTITY {
-                self.clip_rect = clip_rect;
-                self.tessellate_shape(shape, out_mesh);
-            } else {
-                // Tessellate in the shape's own coordinate space, so that everything lands on the
-                // pixel grid there, and only then move the finished vertices into place.
-                // Culling has to happen in that same space, so map the clip rect back into it:
-                self.clip_rect = transform.inverse() * clip_rect;
-
-                let vertex_start = out_mesh.vertices.len();
-                self.tessellate_shape(shape, out_mesh);
-                for vertex in &mut out_mesh.vertices[vertex_start..] {
-                    vertex.pos = transform * vertex.pos;
-                }
-            }
+            self.tessellate_transformed(clip_rect, transform, shape, out_mesh);
         } else {
             unreachable!();
         }
+    }
+
+    /// Rustgram: the end of [`Self::tessellate_clipped_shape`], also for `Batcher`.
+    pub(crate) fn tessellate_transformed(
+        &mut self,
+        clip_rect: Rect,
+        transform: TSTransform,
+        shape: Shape,
+        out_mesh: &mut Mesh,
+    ) {
+        if transform == TSTransform::IDENTITY {
+            self.clip_rect = clip_rect;
+            self.tessellate_shape(shape, out_mesh);
+        } else {
+            // Tessellate in the shape's own coordinate space, so that everything lands on the
+            // pixel grid there, and only then move the finished vertices into place.
+            // Culling has to happen in that same space, so map the clip rect back into it:
+            self.clip_rect = transform.inverse() * clip_rect;
+
+            let vertex_start = out_mesh.vertices.len();
+            self.tessellate_shape(shape, out_mesh);
+            for vertex in &mut out_mesh.vertices[vertex_start..] {
+                vertex.pos = transform * vertex.pos;
+            }
+        }
+    }
+
+    /// Rustgram: how many physical pixels a point has, for `Batcher`.
+    pub(crate) const fn pixels_per_point(&self) -> f32 {
+        self.pixels_per_point
     }
 
     /// Tessellate a single [`Shape`] into a [`Mesh`].
@@ -2485,14 +2501,16 @@ impl Tessellator {
             self.parallel_tessellation_of_large_shapes(&mut shapes);
         }
 
-        let mut clipped_primitives: Vec<ClippedPrimitive> = Vec::default();
+        // Rustgram: `Batcher` in place of `tessellate_clipped_shape`, for fewer draw calls.
+        let mut batcher = crate::batch::Batcher::default();
 
         {
             profiling::scope!("tessellate");
             for clipped_shape in shapes {
-                self.tessellate_clipped_shape(clipped_shape, &mut clipped_primitives);
+                batcher.add(self, clipped_shape);
             }
         }
+        let mut clipped_primitives = batcher.finish();
 
         if self.options.debug_paint_clip_rects {
             clipped_primitives = self.add_clip_rects(clipped_primitives);

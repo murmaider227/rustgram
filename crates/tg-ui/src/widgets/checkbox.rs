@@ -11,7 +11,10 @@ use egui::{
 
 use crate::anim::{SimpleAnimation, Transition, color_lerp, interpolate_f32, with_alpha};
 use crate::effects::{RippleMask, update_and_paint_ripple};
-use crate::style::{CheckStyle, CheckboxStyle, FontSpec, RadioStyle, ToggleStyle, constants};
+use crate::icons::paint_style_icon;
+use crate::style::{CheckStyle, CheckboxStyle, FontSpec, RadioStyle, ToggleStyle, constants, px};
+use crate::tg_style::st;
+use crate::theme::{Colors, ColorsResolver, resolve_color_ref};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct CheckAnimState {
@@ -184,26 +187,39 @@ impl<'a> Checkbox<'a> {
 pub fn paint_check_view(
     painter: &Painter,
     rect: Rect,
-    st: &CheckStyle,
+    look: &CheckStyle,
     toggled: f64,
     opacity: f64,
 ) {
-    let border_color = with_alpha(color_lerp(st.untoggled_fg, st.toggled_fg, toggled), opacity);
-    let fill_color = with_alpha(color_lerp(st.bg, border_color, toggled), opacity);
-    let inset = st.thickness * 0.5;
+    let border_color = with_alpha(
+        color_lerp(look.untoggled_fg, look.toggled_fg, toggled),
+        opacity,
+    );
+    let fill_color = with_alpha(color_lerp(look.bg, border_color, toggled), opacity);
+    let inset = look.thickness * 0.5;
     let draw_rect = rect.shrink(inset);
-    let radius = (constants::ROUND_RADIUS_SMALL).round() as u8;
+    // `st::roundRadiusSmall - thickness / 2` for the middle of the line.
+    let radius = (constants::ROUND_RADIUS_SMALL - inset).round().max(0.0) as u8;
 
     painter.rect_filled(draw_rect, CornerRadius::same(radius), fill_color);
     painter.rect_stroke(
         draw_rect,
         CornerRadius::same(radius),
-        Stroke::new(st.thickness, border_color),
+        Stroke::new(look.thickness, border_color),
         StrokeKind::Middle,
     );
 
-    if toggled > 0.05 {
-        let check_fg = with_alpha(st.check_fg, toggled * opacity);
+    let icon = st::default_check.icon;
+    if toggled > 0.0 && (look.diameter - px(st::default_check.diameter)).abs() < 0.5 {
+        let size = icon.scaled_size().map_or(rect.size(), |size| {
+            Vec2::new(size.width as f32, size.height as f32)
+        });
+        let place = Rect::from_min_size(rect.min, size);
+        let check_fg = with_alpha(look.check_fg, opacity);
+        let colors = &tg_style::DefaultPaletteResolver;
+        paint_style_icon(painter, place, icon, colors, Some(check_fg));
+    } else if toggled > 0.05 {
+        let check_fg = with_alpha(look.check_fg, toggled * opacity);
         let c = rect.center();
         let s = rect.width();
         let p0 = Pos2::new(c.x - s * 0.25, c.y + s * 0.02);
@@ -371,7 +387,9 @@ pub fn paint_radio_view(
     if st.bg.a() > 0 {
         painter.circle_filled(rect.center(), outer_radius, with_alpha(st.bg, opacity));
     }
-    painter.circle_stroke(rect.center(), outer_radius, Stroke::new(st.thickness, fg));
+    // The stroke of a circle is painted outside of its radius, the pen of Qt over it.
+    let ring_radius = outer_radius - st.thickness * 0.5;
+    painter.circle_stroke(rect.center(), ring_radius, Stroke::new(st.thickness, fg));
 
     if toggled > 0.01 {
         let skip0 = st.diameter * 0.5;
@@ -381,6 +399,52 @@ pub fn paint_radio_view(
         if inner_r > 0.2 {
             painter.circle_filled(rect.center(), inner_r, fg);
         }
+    }
+}
+
+/// `Ui::RoundCheckbox` without an inactive look, at `progress` from hidden to checked
+/// (`CheckCaches::paintFrame` in `ui/effects/round_checkbox.cpp`). `rect` is `size` wide; the line
+/// around the mark goes beyond it.
+pub fn paint_round_check(
+    painter: &Painter,
+    rect: Rect,
+    style: &tg_style::structs::RoundCheckbox,
+    progress: f32,
+    colors: &dyn Colors,
+) {
+    let (size, line) = (rect.width(), style.width.scaled() as f32);
+    let (round_part, check_part) = (style.bg_duration as f32, style.fg_duration as f32);
+    let round = (progress / round_part.max(0.01)).clamp(0.0, 1.0);
+    let check = (1.0 - (1.0 - progress) / check_part.max(0.01)).clamp(0.0, 1.0);
+    // It grows from its edge to its middle.
+    let hole = size * (1.0 - round) / 2.0;
+    let ring = |radius: f32, color: Color32| {
+        let width = radius - hole;
+        if hole <= 0.0 {
+            painter.circle_filled(rect.center(), radius, color);
+        } else if width > 0.0 {
+            // The stroke of a circle is painted outside of its radius.
+            painter.circle_stroke(rect.center(), hole, Stroke::new(width, color));
+        }
+    };
+    let outer = round + (1.0 - round) * (size - line) / size;
+    ring(
+        (size + line) / 2.0 * outer,
+        resolve_color_ref(style.border, colors),
+    );
+    let active = resolve_color_ref(style.bg_active, colors);
+    ring((size - line) / 2.0, active);
+    let icon = style.check;
+    if let Ok(whole) = icon.scaled_size() {
+        let whole = Vec2::new(whole.width as f32, whole.height as f32);
+        let shown = Rect::from_min_size(rect.min, Vec2::new(size * check, size));
+        paint_style_icon(
+            &painter.with_clip_rect(shown.intersect(painter.clip_rect())),
+            Rect::from_min_size(rect.min, whole),
+            icon,
+            &ColorsResolver(colors),
+            None,
+        );
     }
 }
 
@@ -513,7 +577,8 @@ pub fn paint_toggle_view(
     let thumb_center = Pos2::new(toggle_left + st.diameter * 0.5, top + st.diameter * 0.5);
     let thumb_r = st.diameter * 0.5;
     painter.circle_filled(thumb_center, thumb_r, thumb_bg);
-    painter.circle_stroke(thumb_center, thumb_r, Stroke::new(st.border, fg_color));
+    let ring_r = thumb_r - st.border * 0.5;
+    painter.circle_stroke(thumb_center, ring_r, Stroke::new(st.border, fg_color));
 
     // Optional X -> V morph inside the circular thumb (`paintXV`).
     if st.xsize > 0.0 && st.stroke > 0.0 {

@@ -1372,10 +1372,14 @@ fn capture_wp72_after_screenshots() {
     }
 }
 
-/// UI parity (Package D): rows the 7.4.6 profile no longer lists live in the `⋮` menu.
+/// Rows the profile page itself does not list live in the menu of "More".
 fn click_profile_menu_item<S>(harness: &mut egui_kittest::Harness<'static, S>, label: &str) {
-    harness.get_by_label("More actions").click();
-    for _ in 0..3 {
+    harness
+        .get_by_label(&tg_lang::tr::lng_profile_action_short_more())
+        .click();
+    // Until the menu has unfolded: its last rows cannot be clicked before. Other tests of this program may have
+    // switched the animations off for all, so three frames were enough only beside them.
+    for _ in 0..30 {
         harness.step();
     }
     harness.get_by_label(label).click();

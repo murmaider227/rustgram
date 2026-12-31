@@ -16,6 +16,7 @@ resvg = "0.45.1"
 rfd = "0.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+skrifa = "0.44.0"
 tg-api = { path = "../tg-api" }
 tg-app-core = { path = "../tg-app-core" }
 tg-audio = { path = "../tg-audio" }

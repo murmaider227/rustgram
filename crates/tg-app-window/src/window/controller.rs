@@ -15,6 +15,8 @@ use egui::{Ui, ViewportCommand};
 use tg_ui::entity_link::EntityLink;
 use tg_ui::theme::ThemeManager;
 
+use super::box_helpers::BoxHelpers;
+use super::dialogs_questions::archive_of_main_menu;
 use crate::mock_session::{MockSession, SharedSessionHandle, session_peers};
 use crate::window::chat_preview::{SavedWindowsManager, WindowShellExtras};
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
@@ -32,6 +34,7 @@ use crate::window::security_policy::{
     classify_launch_warning, evaluate_external_link,
 };
 use crate::window::session_controller::SessionController;
+use tg_app_core::dialogs::removal::{ChatToRemove, ChatsRemoval};
 use tg_app_core::info::later::read_or_wait;
 use tg_app_core::media::transfers::FileTarget;
 use tg_app_core::session_api::{AppSession, LinkQuestion};
@@ -44,6 +47,7 @@ use tg_app_core::webview::backend::{MiniAppOrigin, MiniAppSource};
 use tg_app_history::history::HistoryWidget;
 use tg_app_history::history::backend::{HistoryBackend, HistoryMedia};
 use tg_app_history::history::delete_box::{DeleteConfirmAction, DeleteConfirmBoxState};
+use tg_app_history::history::file_entry::FileSources;
 use tg_app_history::history::sections_ui::HistorySectionKind;
 use tg_app_history::history::sponsored::ReportSponsoredBoxState;
 use tg_app_info::boxes::about::AboutBoxState;
@@ -170,6 +174,8 @@ pub struct WindowController {
     native_frame_seeded: bool,
     layer_stack: LayerStack,
     box_host: BoxHost,
+    box_helpers: BoxHelpers,
+    file_sources: Option<std::sync::Arc<dyn FileSources>>,
     main_menu: MainMenu,
     connection_indicator: ConnectionIndicator,
     media_overlay: MediaOverlayWidget,
@@ -338,6 +344,8 @@ impl WindowController {
             passcode_lock,
             native_frame_seeded: false,
             layer_stack,
+            box_helpers: BoxHelpers::default(),
+            file_sources: None,
             box_host: BoxHost::new(),
             main_menu,
             connection_indicator: ConnectionIndicator::new(tg_app_core::clock::now()),
@@ -624,7 +632,8 @@ impl WindowController {
                     self.layer_stack
                         .show_toast("Story viewer opened from link.");
                 }
-                DeepLinkOverlayRequest::ComposeStory => {
+                DeepLinkOverlayRequest::ComposeStory
+                | DeepLinkOverlayRequest::ComposeStoryAs(_) => {
                     self.layer_stack.show_toast("Log in to post stories.");
                 }
                 DeepLinkOverlayRequest::JoinCall { .. } => {
@@ -1094,10 +1103,8 @@ impl WindowController {
     }
 
     /// Connects every chat view to the file dialog, drag and drop and the clipboard.
-    pub fn set_file_sources(
-        &mut self,
-        sources: Option<std::sync::Arc<dyn tg_app_history::history::file_entry::FileSources>>,
-    ) {
+    pub fn set_file_sources(&mut self, sources: Option<std::sync::Arc<dyn FileSources>>) {
+        self.file_sources.clone_from(&sources);
         self.main_widget
             .history_mut()
             .set_file_sources(sources.clone());
@@ -2215,6 +2222,12 @@ impl WindowController {
                     self.open_link(&url);
                 }
             }
+            // The list has no poll itself: a click goes to it in the chat.
+            SharedMediaTab::Polls => {
+                if let Some(session) = self.session.as_mut() {
+                    session.show_peer_history(peer_id, SectionShow::default(), MsgId(item_id));
+                }
+            }
             SharedMediaTab::Voice => {
                 if let Some(voice_id) = self
                     .session_backend
@@ -2513,6 +2526,66 @@ impl WindowController {
 
     /// Sends `/start <token>` after the user pressed START (`HistoryWidget::sendBotStartCommand`).
     /// `PeerMenuUnblockUserWithBotRestart`: unblock the bot, send it /start and open its chat.
+    /// Sends `/command` to a bot and opens its chat (`BotCommandClickHandler`).
+    fn tell_bot(&mut self, bot_id: PeerId, command: &str) {
+        use tg_app_core::history::backend::{HistoryBackend, SendMessageRequest};
+        let request = SendMessageRequest {
+            text: tg_text::TextWithEntities::simple(format!("/{command}")),
+            reply_to: None,
+            silent: false,
+        };
+        match HistoryBackend::send_message(&mut *self.session_backend, bot_id, request) {
+            Ok(_) => {
+                self.main_widget
+                    .notify_external_message(bot_id, &*self.session_backend);
+                if let Some(session) = self.session.as_mut() {
+                    session.show_peer_history(bot_id, SectionShow::default(), MsgId::SHOW_AT_END);
+                }
+            }
+            Err(err) => self
+                .layer_stack
+                .show_toast(tg_app_core::user_error::toast_error("bot command", &err)),
+        }
+    }
+
+    /// The emoji panel and the box for a date, over the other boxes.
+    fn show_box_helpers(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let note = self.box_helpers.show_emoji(
+            ctx,
+            &mut self.box_host,
+            &mut *self.session_backend,
+            palette,
+        );
+        if let Some(note) = note {
+            self.show_toast(note);
+        }
+        let folder =
+            self.box_helpers
+                .show_folder(ctx, &mut *self.session_backend, &self.theme_manager);
+        if let Some(note) = folder {
+            self.show_toast(note);
+        }
+        let Some((peer, date)) = self.box_helpers.show_birthday(ctx, &self.theme_manager) else {
+            return;
+        };
+        self.main_widget
+            .main_info_mut()
+            .suggest_birthday(&mut *self.session_backend, peer, date);
+        self.box_host.close_all(ctx, &self.theme_manager);
+        if let Some(session) = self.session.as_mut() {
+            session.show_peer_history(peer, SectionShow::default(), MsgId::SHOW_AT_UNREAD);
+        }
+    }
+
+    /// "Archive" of a shortcut (`ToggleHistoryArchived`).
+    pub(super) fn toggle_archived(&mut self, peer_id: PeerId) {
+        let active = self.session.as_ref().map_or(peer_id, |s| s.active_peer());
+        let backend = &mut *self.session_backend;
+        if let Some(told) = self.main_widget.toggle_archived(peer_id, active, backend) {
+            self.show_toast(told);
+        }
+    }
+
     fn restart_bot(&mut self, bot_id: PeerId) {
         match tg_app_core::dialogs::backend::DialogsBackend::unblock_and_restart_bot(
             &mut *self.session_backend,
@@ -2815,12 +2888,16 @@ impl WindowController {
         let _draws = tg_app_core::core_types::drawing_thread::draws();
         let ctx = ui.ctx().clone();
         tg_ui::key_order::install(&ctx);
+        tg_ui::widgets::scroll_area::follow_scroll_bars(&ctx);
         let body_rect = ui.max_rect();
+        tg_ui::layers::set_window_body(&ctx, body_rect);
         self.session_backend.sync_cached_user();
         self.sync_system_dark_mode();
+        self.sync_system_accent();
         self.sync_chat_background(&ctx);
         self.repaint_after_theme_change(&ctx);
         let palette = self.palette();
+        tg_ui::dim::set_dim_color(&ctx, palette.layer_backdrop);
         let now_ms = self.elapsed_ms();
         let mut stories = stories;
         if let Some(host) = stories.as_deref_mut()
@@ -3031,12 +3108,13 @@ impl WindowController {
                 .map(|bots| main_menu_bots(&bots.load_attach_menu()))
                 .unwrap_or_default();
             self.main_menu.set_menu_bots(menu_bots);
+            let archive = archive_of_main_menu(&*self.session_backend);
+            self.main_menu.set_archive(archive);
             if let Some(menu_act) = self.main_menu.show_with_accounts(
                 &ctx,
                 &user,
                 accounts_slice,
                 can_add,
-                self.max_accounts,
                 self.settings.theme_mode,
                 self.has_local_passcode(),
                 &self.update_snapshot,
@@ -3068,11 +3146,12 @@ impl WindowController {
         if let Some(BoxKind::AddProxy(proxy_box)) = self.box_host.top_kind_mut() {
             proxy_box.sync_check_status(&mut *self.session_backend);
         }
-        let screen_rect = ctx.content_rect();
+        let screen_rect = tg_ui::layers::window_body(&ctx);
         // Nothing but the lock screen (and its own logout confirmation) renders while locked.
         let box_events = if locked {
             Vec::new()
         } else {
+            self.box_host.covered = self.box_helpers.covers_boxes();
             self.box_host.show(
                 &ctx,
                 screen_rect,
@@ -3082,6 +3161,9 @@ impl WindowController {
         };
         for bev in box_events {
             self.handle_box_event(bev, &ctx);
+        }
+        if !locked {
+            self.show_box_helpers(&ctx, &palette);
         }
         if !locked {
             for event in self.main_widget.settle_profiles(&*self.session_backend) {
@@ -3543,7 +3625,6 @@ impl WindowController {
                 );
                 if let Some(ctrl) = self.main_widget.settings_mut() {
                     ctrl.chat.sticker_sets_open = true;
-                    ctrl.chat.scroll_to_sticker_sets = true;
                 }
                 if let Some(session) = self.session.as_mut() {
                     session.show_settings(SettingsPage::Main);
@@ -3613,6 +3694,12 @@ impl WindowController {
             MainWidgetAction::OpenPrivacySettings => self.open_link("tg://settings/privacy"),
             MainWidgetAction::RequestLogout => {
                 self.layer_stack.show_box(ModalBox::ConfirmLogout);
+            }
+            MainWidgetAction::RestartWithFont(family) => {
+                if let Some(settings) = self.main_widget.settings_mut() {
+                    settings.core_settings.custom_font_family = family;
+                    self.app_restart_requested = true;
+                }
             }
             MainWidgetAction::ConfirmScaleRestart(scale) => {
                 self.layer_stack
@@ -3809,6 +3896,7 @@ impl WindowController {
                 self.layer_stack.show_toast(msg);
             }
             MainWidgetAction::UserError(error) => self.show_user_error(error),
+            MainWidgetAction::CreateFolder(chats) => self.box_helpers.create_folder(&chats),
             MainWidgetAction::OpenForwardBox {
                 from_peer,
                 msg_ids,
@@ -4022,11 +4110,40 @@ impl WindowController {
                     &self.theme_manager,
                 );
             }
-            InfoWrapEvent::AddToContacts(peer_id) => {
-                tg_app_core::history::backend::HistoryBackend::add_contact(
-                    &mut *self.session_backend,
-                    peer_id,
-                );
+            InfoWrapEvent::OpenDeleteContact(peer_id) => {
+                if let Some(peer) = InfoBackend::peer_profile(&*self.session_backend, peer_id) {
+                    let question =
+                        tg_app_info::boxes::confirm::ConfirmBoxState::delete_contact(&peer);
+                    self.box_host
+                        .push(ctx, BoxKind::Confirm(question), &self.theme_manager);
+                }
+            }
+            InfoWrapEvent::OpenEditContact(peer_id) => {
+                use tg_app_info::boxes::edit_contact::EditContactBoxState;
+                if let Some(state) = EditContactBoxState::of(peer_id, &*self.session_backend) {
+                    self.box_host
+                        .push(ctx, BoxKind::EditContact(state), &self.theme_manager);
+                }
+            }
+            InfoWrapEvent::JoinChat(peer_id) => {
+                use tg_app_core::history::backend::HistoryBackend;
+                if let Err(err) = HistoryBackend::join_chat(&mut *self.session_backend, peer_id) {
+                    self.layer_stack
+                        .show_toast(tg_app_core::user_error::toast_error("join", &err));
+                }
+            }
+            InfoWrapEvent::OpenAddBotToChat(bot_id) => {
+                let offers = self.session_backend.profile_offers(bot_id).bot;
+                let channels = offers.is_some_and(|bot| !bot.channel_rights.is_empty());
+                let state = PeerListBoxState::for_bot(bot_id, channels);
+                self.box_host
+                    .push(ctx, BoxKind::PeerList(state), &self.theme_manager);
+            }
+            InfoWrapEvent::TellBot { bot_id, command } => self.tell_bot(bot_id, &command),
+            InfoWrapEvent::OpenShareContact(peer_id) => {
+                let state = ShareBoxState::for_contact(peer_id, self.forward_folder_tabs());
+                self.box_host
+                    .push(ctx, BoxKind::Share(state), &self.theme_manager);
             }
             InfoWrapEvent::OpenAddContact => {
                 self.box_host.push(
@@ -4040,10 +4157,8 @@ impl WindowController {
                 message_ids,
                 share_link,
             } => {
-                let share = ShareBoxState {
-                    from_peer,
-                    ..ShareBoxState::new(message_ids, share_link)
-                };
+                let mut share = ShareBoxState::new(message_ids, share_link);
+                share.from_peer = from_peer;
                 self.box_host
                     .push(ctx, BoxKind::Share(share), &self.theme_manager);
             }
@@ -4292,6 +4407,10 @@ impl WindowController {
                 self.pending_overlay_requests
                     .push(DeepLinkOverlayRequest::ComposeStory);
             }
+            InfoWrapEvent::ComposeStoryAs(peer_id) => {
+                self.pending_overlay_requests
+                    .push(DeepLinkOverlayRequest::ComposeStoryAs(peer_id));
+            }
             InfoWrapEvent::EditMyInfo => self.open_link("tg://settings/edit"),
             InfoWrapEvent::OpenMyColor => {
                 self.handle_main_widget_action(MainWidgetAction::OpenEditSelfColor, ctx);
@@ -4400,6 +4519,19 @@ impl WindowController {
         match ev {
             BoxEvent::Toast(msg) => self.layer_stack.show_toast(msg),
             BoxEvent::Refused(error) => self.show_user_error(error),
+            BoxEvent::ContactPhotoMenu => {
+                let picture = self
+                    .file_sources
+                    .as_ref()
+                    .and_then(|s| s.clipboard().picture);
+                if let Some(BoxKind::EditContact(contact)) = self.box_host.top_kind_mut() {
+                    contact.set_clipboard(picture);
+                }
+            }
+            BoxEvent::SuggestBirthday(peer_id) => {
+                let name = self.peer_display_name(peer_id);
+                self.box_helpers.ask_birthday(peer_id, &name);
+            }
             BoxEvent::PeerCreated(pid) | BoxEvent::OpenPeerHistory(pid) => {
                 self.box_host.close_all(ctx, &self.theme_manager);
                 if let Some(session) = self.session.as_mut() {
@@ -4420,10 +4552,32 @@ impl WindowController {
             BoxEvent::ForwardMediaItem {
                 item,
                 targets,
+                topics,
                 comment,
             } => {
                 let mut forwarded = 0usize;
                 let mut first_err: Option<(PeerId, String)> = None;
+                let content = tg_app_core::info::share_inside::ShareContent {
+                    from_peer: Some(PeerId(item.peer_id)),
+                    message_ids: vec![item.msg_id],
+                    text: comment.clone(),
+                    ..Default::default()
+                };
+                for (target, topic) in topics {
+                    match InfoBackend::share_into_topic(
+                        &mut *self.session_backend,
+                        target,
+                        topic,
+                        &content,
+                    ) {
+                        Ok(_) => {
+                            forwarded += 1;
+                            self.main_widget
+                                .notify_external_message(target, &*self.session_backend);
+                        }
+                        Err(err) => first_err = first_err.or(Some((target, err))),
+                    }
+                }
                 let trimmed_comment = comment.trim().to_owned();
                 for target in targets {
                     match tg_app_media::media::backend::MediaBackend::forward_item_to(
@@ -4485,34 +4639,22 @@ impl WindowController {
                 block_bot,
                 remove_from_folders,
             } => {
-                let backend = &mut *self.session_backend;
-                tg_app_info::boxes::delete_chat::before_delete_conversation(
-                    backend,
-                    peer_id,
-                    block_bot,
-                    remove_from_folders,
-                );
-                let result = if just_clear {
-                    tg_app_core::dialogs::backend::DialogsBackend::clear_history_for(
-                        backend, peer_id, revoke,
-                    )
-                } else {
-                    tg_app_core::dialogs::backend::DialogsBackend::delete_chat(
-                        backend, peer_id, revoke,
-                    )
+                let removal = ChatsRemoval {
+                    chats: vec![ChatToRemove {
+                        peer_id,
+                        revoke,
+                        stop_bot: block_bot,
+                        remove_from_folders,
+                    }],
+                    just_clear,
                 };
-                if let Err(err) = result {
+                if let Some(session) = self.session.as_mut()
+                    && let Err(err) =
+                        self.main_widget
+                            .remove_chats(removal, session, &mut *self.session_backend)
+                {
                     self.layer_stack
                         .show_toast(tg_app_core::user_error::toast_error("controller", &err));
-                } else if !just_clear
-                    && let Some(session) = self.session.as_mut()
-                    && session.active_peer() == peer_id
-                {
-                    // `Core::App().closeChatFromWindows(peer)`.
-                    session.clear_section_stack(SectionShow::clear_stack());
-                } else {
-                    self.main_widget
-                        .notify_external_message(peer_id, &*self.session_backend);
                 }
             }
             BoxEvent::BlockUserConfirmed(choice) => self.block_user_confirmed(&choice),
@@ -4637,6 +4779,9 @@ impl WindowController {
                 | ConfirmTag::DeclineTerms
                 | ConfirmTag::LeavePeer(_)
                 | ConfirmTag::ConvertToGigagroup(_)
+                | ConfirmTag::AddBot { .. }
+                | ConfirmTag::DeleteContact(_)
+                | ConfirmTag::ResetContactPhoto(_)
                 | ConfirmTag::DeactivateAllUsernames(_) => {}
             },
             BoxEvent::JoinInviteConfirmed { hash, is_group } => {
@@ -5357,6 +5502,11 @@ impl WindowController {
                     );
                 }
             }
+            MainMenuAction::OpenArchive => {
+                self.layer_stack.close_main_menu();
+                self.main_widget.dialogs_mut().open_archive();
+            }
+            MainMenuAction::ArchiveMenu => self.run_archive_menu(),
             MainMenuAction::Downloads => {
                 self.layer_stack.close_main_menu();
                 self.open_downloads();
@@ -5414,6 +5564,22 @@ impl WindowController {
             MainMenuAction::Logout => {
                 self.layer_stack.show_box(ModalBox::ConfirmLogout);
             }
+        }
+    }
+
+    /// Does what was chosen in the menu of the archive in the main menu.
+    fn run_archive_menu(&mut self) {
+        use tg_app_info::dialogs::{inner, widget::DialogsQuestion};
+        let Some(action) = self.main_menu.take_archive_choice() else {
+            return;
+        };
+        self.layer_stack.close_main_menu();
+        let backend = &mut *self.session_backend;
+        if let Some(request) = inner::ArchiveRequest::of(&action, backend) {
+            let question = DialogsQuestion::Archive(request);
+            self.main_widget.ask_dialogs_question(question, backend);
+        } else if let Some(note) = inner::run_archive_action(&action, backend) {
+            self.show_toast(note);
         }
     }
 
@@ -5493,6 +5659,9 @@ mod forced_logout;
 mod profile_files;
 #[path = "sensitive.rs"]
 mod sensitive;
+#[cfg(test)]
+#[path = "tests_pins_and_folders.rs"]
+mod tests_pins_and_folders;
 #[path = "theme_apply.rs"]
 mod theme_apply;
 #[path = "transfer_bar.rs"]
@@ -5744,16 +5913,13 @@ mod tests {
     #[test]
     fn unified_navigation_chat_profile_statistics_boosts_and_back_stack() {
         let mut ctrl = make_signed_in_controller();
-        // Wide 1440px layout opens profile in the third column without pushing onto the main stack.
+        // Wide 1440px layout has the profile in the third column without pushing onto the main stack.
         ctrl.session_mut().unwrap().update_layout(1440);
         ctrl.session_mut().unwrap().show_peer_history(
             session_peers::CHANNEL_DEV_LOG,
             SectionShow::clear_stack(),
             MsgId::SHOW_AT_UNREAD,
         );
-        ctrl.session_mut()
-            .unwrap()
-            .toggle_peer_info(session_peers::CHANNEL_DEV_LOG);
         assert!(ctrl.session().unwrap().third_section().is_some());
         assert!(ctrl.session().unwrap().stack_is_empty());
 

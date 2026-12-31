@@ -107,7 +107,8 @@ fn with_ui(f: impl FnOnce(&Ui)) {
 fn assert_text_inside_bubble(ui: &Ui, msg: &HistoryMessage, label: &str) {
     let layout = layout_of(ui, msg);
     let text = layout.text_rect;
-    let (painted_h, last_w, rows) = painted_rows(ui, msg, text.width as f32);
+    let wrap = crate::history::text_bridge::painted_wrap(&msg.text, text.width);
+    let (painted_h, last_w, rows) = painted_rows(ui, msg, wrap as f32);
     let text_bottom = text.y as f32 + painted_h;
     let geometry_bottom = (layout.geometry.y + layout.geometry.height) as f32;
     let info = layout.bottom_info_rect;
@@ -142,7 +143,8 @@ fn caption_with_full_last_line(ui: &Ui, base: &str, photo: Option<(i32, i32)>) -
     let mut text = base.to_owned();
     for _ in 0..400 {
         let msg = message(&text, photo);
-        let wrap = layout_of(ui, &msg).text_rect.width as f32;
+        let wrap = layout_of(ui, &msg).text_rect.width;
+        let wrap = crate::history::text_bridge::painted_wrap(&msg.text, wrap) as f32;
         let (_, last_w, _) = painted_rows(ui, &msg, wrap);
         if last_w >= wrap - 24.0 && last_w <= wrap {
             return text;
@@ -270,7 +272,11 @@ fn a_caption_goes_above_the_media_when_the_message_says_so() {
             let info = above.bottom_info_rect;
             let on_media = info.y >= above.media_rect.y && info.bottom() <= bubble.bottom();
             assert!(on_media, "{kind}: the time is on the media");
-            let (painted_h, _, _) = painted_rows(ui, &msg, above.text_rect.width as f32);
+            let (painted_h, _, _) = painted_rows(
+                ui,
+                &msg,
+                crate::history::text_bridge::painted_wrap(&msg.text, above.text_rect.width) as f32,
+            );
             assert!(painted_h <= above.text_rect.height as f32 + 0.5, "{kind}");
             // Without a text there is nothing to put above.
             msg.text = TextWithEntities::default();

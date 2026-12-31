@@ -16,7 +16,7 @@ use tg_ui::tg_style::st;
 use tg_ui::theme::ColorsResolver;
 use tg_ui::userpic::EmptyUserpic;
 
-use crate::info::backend::{InfoPeerKind, PeerProfile, ProfileBalanceInfo};
+use crate::info::backend::{InfoPeerKind, PeerProfile, ProfileBalanceInfo, ProfileOffers};
 use crate::info::balance_pill::{BalancePillClick, ProfileBalancePill};
 use crate::info::birthday_effect::ProfileBirthdayEffect;
 use crate::info::cover_extras::show_gifts;
@@ -57,9 +57,16 @@ pub enum CoverAction {
         /// Screen position of the popup's top-left corner.
         anchor: Pos2,
     },
+    /// Clicked "More" (`TopBar::showTopBarMenu`): the menu of the chat with its top-right corner
+    /// at `anchor`.
+    MoreMenu {
+        /// Screen position of the popup's top-right corner.
+        anchor: Pos2,
+    },
 }
 
-/// Rounded action buttons under the profile status (`TopBar::setupActions`, at most three).
+/// Rounded action buttons under the profile status (`TopBar::setupActions`): at most three and
+/// "More".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverButton {
     /// `lng_profile_action_short_message`.
@@ -77,14 +84,22 @@ pub enum CoverButton {
     },
     /// `lng_profile_action_short_gift`.
     Gift,
+    /// `lng_profile_action_short_join`: a group or channel the account is not in.
+    Join,
+    /// `lng_profile_action_short_discuss`: the group of a channel.
+    Discuss,
+    /// `lng_profile_action_short_report`: a group or channel the account is not in.
+    Report,
     /// `lng_profile_action_short_leave`.
     Leave,
     /// `lng_profile_set_photo_button`, on "My Profile".
     SetPhoto,
-    /// `lng_story_add_button`, on "My Profile".
+    /// `lng_story_add_button`, on "My Profile" and for a chat the account may post for.
     AddStory,
     /// `lng_profile_action_short_edit_info`, on "My Profile".
     EditInfo,
+    /// `lng_profile_action_short_more`: the menu of the chat, outside the side column.
+    More,
 }
 
 /// The cover of the own profile: a person with a photo, colours and stories, not the bookmark.
@@ -108,16 +123,22 @@ impl CoverButton {
             Self::VideoChat { live_stream: true } => tr::lng_profile_action_short_live_stream(),
             Self::VideoChat { live_stream: false } => tr::lng_profile_action_short_video_chat(),
             Self::Gift => tr::lng_profile_action_short_gift(),
+            Self::Join => tr::lng_profile_action_short_join(),
+            Self::Discuss => tr::lng_profile_action_short_discuss(),
+            Self::Report => tr::lng_profile_action_short_report(),
             Self::Leave => tr::lng_profile_action_short_leave(),
             Self::SetPhoto => tr::lng_profile_set_photo_button(),
             Self::AddStory => tr::lng_story_add_button(),
             Self::EditInfo => tr::lng_profile_action_short_edit_info(),
+            Self::More => tr::lng_profile_action_short_more(),
         }
     }
 
     fn icon(self, muted: bool) -> tg_ui::tg_style::Icon {
         match self {
-            Self::Message => st::info_profile_top_bar_action_message,
+            Self::Message | Self::Discuss => st::info_profile_top_bar_action_message,
+            Self::Join => st::info_profile_top_bar_action_join,
+            Self::Report => st::info_profile_top_bar_action_report,
             Self::Mute if muted => st::info_profile_top_bar_action_unmute,
             Self::Mute => st::info_profile_top_bar_action_mute,
             Self::Call => st::info_profile_top_bar_action_call,
@@ -128,51 +149,66 @@ impl CoverButton {
             Self::SetPhoto => st::info_profile_top_bar_action_set_photo,
             Self::AddStory => st::info_profile_top_bar_action_story,
             Self::EditInfo => st::info_profile_top_bar_action_edit_info,
+            Self::More => st::info_profile_top_bar_action_more,
         }
     }
 }
 
-/// Action buttons tdesktop shows for `peer` (`TopBar::setupActions`, max three), in its order:
-/// Message, Mute, Call, Manage, Video chat / Live stream, Gift, Leave. `is_side` is `true` for
-/// the third-column profile, where tdesktop never shows Call (`!isSide`). Discuss is skipped
-/// (Rustgram has no linked-chat peek data for it yet).
+/// Action buttons tdesktop shows for `peer` (`TopBar::setupActions`), in its order: at most three,
+/// then "More". `am_in` is `false` for a group or channel the account is not in. `is_side` is `true`
+/// for the third-column profile, which has neither Call nor "More" (`!isSide`).
 #[must_use]
-pub fn cover_buttons(peer: &PeerProfile, is_side: bool) -> Vec<CoverButton> {
+pub fn cover_buttons(
+    peer: &PeerProfile,
+    offers: &ProfileOffers,
+    am_in: bool,
+    is_side: bool,
+) -> Vec<CoverButton> {
     let mut out = Vec::new();
     let is_self = peer.kind == InfoPeerKind::SavedMessages;
-    if matches!(
-        peer.kind,
-        InfoPeerKind::User | InfoPeerKind::Bot | InfoPeerKind::SavedMessages
-    ) {
+    let is_chat = peer.kind.is_group() || peer.kind.is_channel();
+    let is_outside = is_chat && !am_in;
+    if !is_chat {
         out.push(CoverButton::Message);
+    }
+    if offers.can_join {
+        out.push(CoverButton::Join);
     }
     if !is_self {
         out.push(CoverButton::Mute);
+    }
+    if offers.can_add_story {
+        out.push(CoverButton::AddStory);
     }
     // Bots and self have `CallsStatus::Disabled` (`user->sharedMediaInfo()` / bot users).
     if !is_side && peer.kind == InfoPeerKind::User {
         out.push(CoverButton::Call);
     }
-    if (peer.kind.is_group() || peer.kind.is_channel()) && peer.can_edit {
+    if peer.kind.is_channel() && peer.linked_discussion_peer.is_some() {
+        out.push(CoverButton::Discuss);
+    }
+    if is_chat && peer.can_edit {
         out.push(CoverButton::Manage);
     }
     // `peer->groupCall() || (!peer->isUser() && peer->canManageGroupCall())`.
-    let is_user = matches!(
-        peer.kind,
-        InfoPeerKind::User | InfoPeerKind::Bot | InfoPeerKind::SavedMessages
-    );
-    if peer.group_call.active || (!is_user && peer.group_call.can_manage) {
+    if peer.group_call.active || (is_chat && peer.group_call.can_manage) {
         out.push(CoverButton::VideoChat {
             live_stream: peer.kind == InfoPeerKind::Channel,
         });
     }
-    if peer.kind == InfoPeerKind::User {
+    if offers.takes_gifts {
         out.push(CoverButton::Gift);
     }
-    if peer.kind.is_group() || peer.kind.is_channel() {
+    if is_outside && !peer.can_edit {
+        out.push(CoverButton::Report);
+    }
+    if is_chat && am_in {
         out.push(CoverButton::Leave);
     }
     out.truncate(3);
+    if !is_side {
+        out.push(CoverButton::More);
+    }
     out
 }
 
@@ -249,10 +285,12 @@ impl ProfileCover {
             has_active_photo_ref,
             buttons,
             None,
+            CornerRadius::ZERO,
         )
     }
 
-    /// [`Self::show_with_buttons`]; `face` is the own account shown as a person.
+    /// [`Self::show_with_buttons`]; `face` is the own account shown as a person, `corners` are
+    /// those of the page the cover is the top of.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(super) fn show_face(
         ui: &mut Ui,
@@ -263,6 +301,7 @@ impl ProfileCover {
         has_active_photo_ref: bool,
         buttons: &[CoverButton],
         mut face: Option<CoverFace<'_>>,
+        corners: CornerRadius,
     ) -> Option<CoverAction> {
         let is_bookmark = peer.kind == InfoPeerKind::SavedMessages && face.is_none();
         let look = face.as_ref().map(|face| face.look);
@@ -281,12 +320,12 @@ impl ProfileCover {
             .min(ui.clip_rect().top().max(rect.top() - height));
         ui.painter().rect_filled(
             Rect::from_min_max(Pos2::new(rect.left(), bg_top), rect.max),
-            CornerRadius::ZERO,
+            corners,
             ink.edge.unwrap_or_else(|| colors.color("boxDividerBg")),
         );
         let night = is_night(colors);
         if let Some(look) = look {
-            paint_background(ui.painter(), rect, look, night);
+            paint_background(ui.painter(), (rect, corners), look, night);
         }
 
         // Avatar (`infoProfileTopBarPhotoSize` at `infoProfileTopBarPhotoTop`, centered).
@@ -415,13 +454,8 @@ impl ProfileCover {
         // `Info::Profile::BadgeContentForPeer`: the premium badge shows the emoji status when
         // there is one, else the star for a Premium peer without the verified check.
         let status_badge = peer.emoji_status_id.is_some() || (peer.premium && !peer.verified);
-        let badge_space = (if peer.verified { 20.0 } else { 0.0 })
-            + (if status_badge { 20.0 } else { 0.0 })
-            + (if peer.kind == InfoPeerKind::Bot {
-                36.0
-            } else {
-                0.0
-            });
+        let badge_space =
+            (if peer.verified { 20.0 } else { 0.0 }) + (if status_badge { 20.0 } else { 0.0 });
         let side = px(st::info_profile_top_bar_action_buttons_padding.left);
         let max_title_w = (width - side * 2.0 - badge_space).max(60.0);
         let name_galley =
@@ -490,27 +524,6 @@ impl ProfileCover {
                     None,
                 );
             }
-            badge_x += 20.0;
-        }
-        if peer.kind == InfoPeerKind::Bot {
-            let pill = Rect::from_min_size(
-                Pos2::new(badge_x + 2.0, badge_cy - 8.5),
-                Vec2::new(32.0, 17.0),
-            );
-            ui.painter()
-                .rect_filled(pill, CornerRadius::same(4), colors.color("windowBgOver"));
-            let bot_tag = tr::lng_status_bot().to_uppercase();
-            ui.painter().text(
-                pill.center(),
-                Align2::CENTER_CENTER,
-                if bot_tag.len() <= 5 {
-                    bot_tag
-                } else {
-                    strings::COVER_BOT_BADGE.to_owned()
-                },
-                FontId::new(9.5, family_semibold()),
-                colors.color("windowActiveTextFg"),
-            );
         }
 
         // Status (`infoProfileCover.status`) centered at `infoProfileTopBarStatusTop`.
@@ -557,7 +570,7 @@ impl ProfileCover {
             let left = rect.min.x + px(pad.left);
             let avail = (width - px(pad.left) - px(pad.right)).max(60.0);
             let count = buttons.len() as f32;
-            let button_w = ((avail - space * (count - 1.0)) / count).max(40.0);
+            let button_w = ((avail - space * (count - 1.0)) / count).floor().max(40.0);
             let top = rect.max.y - px(pad.bottom) - size;
             for (idx, button) in buttons.iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -566,11 +579,15 @@ impl ProfileCover {
                 );
                 let resp =
                     paint_action_button(ui, r, *button, peer.muted, (idx, ink.button), colors);
-                if resp.clicked() {
+                if resp.clicked() && *button == CoverButton::More {
+                    action = Some(CoverAction::MoreMenu {
+                        anchor: r.right_bottom() + Vec2::new(0.0, ACTION_MENU_SKIP),
+                    });
+                } else if resp.clicked() {
                     action = Some(CoverAction::Button(*button));
                 } else if resp.secondary_clicked() && *button == CoverButton::Mute {
                     action = Some(CoverAction::MuteMenu {
-                        anchor: Pos2::new(r.min.x, r.max.y + MUTE_MENU_SKIP),
+                        anchor: Pos2::new(r.min.x, r.max.y + ACTION_MENU_SKIP),
                     });
                 }
             }
@@ -605,8 +622,8 @@ impl ProfileCover {
     }
 }
 
-/// `infoProfileTopBarActionMenuSkip`: gap between the Mute button and its menu.
-const MUTE_MENU_SKIP: f32 = 10.0;
+/// Gap between a button and its menu.
+const ACTION_MENU_SKIP: f32 = st::info_profile_top_bar_action_menu_skip.0 as f32;
 
 /// Paints one `TopBarActionButton` (`boxRadius` card, 23 px icon at `IconTop`, 11 px label at
 /// `TextTop`): `boxBg` at 84% over the cover, with `infoProfileTopBarActionButtonShadow` in Day
@@ -645,10 +662,14 @@ fn paint_action_button(
             Color32::from_black_alpha(22),
         );
     }
-    // `boxBg` at `1 - infoProfileTopBarActionButtonBgOpacity` in both themes.
-    let box_bg = colors.color("boxBg");
+    // `boxBg` at `1 - infoProfileTopBarActionButtonBgOpacity` in both themes, over the plain cover:
+    // the shadow is only around the button.
     let bg = over_colors.map_or_else(
-        || Color32::from_rgba_unmultiplied(box_bg.r(), box_bg.g(), box_bg.b(), 214),
+        || {
+            let opacity = st::info_profile_top_bar_action_button_bg_opacity as f32;
+            let cover = colors.color("boxDividerBg");
+            colors.color("boxBg").lerp_to_gamma(cover, opacity)
+        },
         |(bg, _)| bg,
     );
     ui.painter()

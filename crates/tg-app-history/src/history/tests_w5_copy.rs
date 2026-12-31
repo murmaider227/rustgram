@@ -89,7 +89,7 @@ fn a_drag_across_two_messages_copies_both_with_time_and_author() {
 }
 
 #[test]
-fn selected_messages_are_tinted_below_their_date_badge() {
+fn only_the_bubble_of_a_selected_message_is_tinted() {
     let mut harness = copy_harness();
     let bubble = harness
         .state()
@@ -98,7 +98,8 @@ fn selected_messages_are_tinted_below_their_date_badge() {
         .expect("painted");
     let pixel = |img: &image::RgbaImage, x: f32, y: f32| *img.get_pixel(x as u32, y as u32);
     let date_area = (12.0, bubble.top() - 14.0);
-    let message_area = (12.0, bubble.center().y);
+    let beside = (12.0, bubble.center().y);
+    let inside = (bubble.right() - 5.0, bubble.center().y);
     let before = harness.render().expect("render");
 
     let from = text_start(&harness, FIRST_MSG);
@@ -111,10 +112,16 @@ fn selected_messages_are_tinted_below_their_date_badge() {
         pixel(&after, date_area.0, date_area.1),
         "the date badge row is not tinted"
     );
+    // Telegram Desktop 7.6 paints no band behind the row.
+    assert_eq!(
+        pixel(&before, beside.0, beside.1),
+        pixel(&after, beside.0, beside.1),
+        "the place beside the bubble is not tinted"
+    );
     assert_ne!(
-        pixel(&before, message_area.0, message_area.1),
-        pixel(&after, message_area.0, message_area.1),
-        "the selected message row is tinted"
+        pixel(&before, inside.0, inside.1),
+        pixel(&after, inside.0, inside.1),
+        "the bubble is tinted"
     );
 }
 

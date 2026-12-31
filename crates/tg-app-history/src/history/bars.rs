@@ -7,12 +7,13 @@
 //! and `Telegram/SourceFiles/history/history_widget.cpp` (`_scrollDown`).
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Role, Sense, Shape, Stroke,
-    Ui, Vec2, WidgetInfo,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Role, Sense, Stroke, Ui,
+    Vec2, WidgetInfo,
 };
 use tg_app_info::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
-use tg_ui::painter::BoxShadow;
-use tg_ui::stand_in::{Align, BoxShadowStyle, Point, PopupMenuStyle, UnreadBadgeStyle};
+use tg_ui::fonts::font_id_from_style;
+use tg_ui::stand_in::{Align, PopupMenuStyle, UnreadBadgeStyle};
+use tg_ui::tg_style::st;
 use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge};
 use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::buttons::{IconKind, paint_icon};
@@ -21,6 +22,7 @@ use tg_ui::widgets::media_marker::{paint_media_marker, split_media_marker};
 use crate::history::backend::{
     ContactStatusBanner, HistoryPeerInfo, MediaUploadStatus, PinnedMessageSummary,
 };
+use crate::history::look;
 use crate::history::theme::HistoryColors;
 pub(crate) use tg_app_core::button_text::{button_widths, ellipsize_to_width, paint_button_label};
 use tg_app_core::stand_in::types::{MsgId, PeerKind};
@@ -33,6 +35,8 @@ pub const CONTACT_STATUS_HEIGHT: f32 = 42.0;
 pub const JOIN_REQUESTS_BAR_HEIGHT: f32 = 44.0;
 /// Connected Telegram Business chatbot bar height (`history_view_contact_status.cpp`, `44px`).
 pub const BUSINESS_BOT_BAR_HEIGHT: f32 = 44.0;
+/// `st::msgServiceNameFont->height`: the line of the title in a [`paint_pinned_bar`].
+const PINNED_TITLE_LINE: f32 = 18.0;
 /// Height of one active outgoing upload progress row docked above the compose bar.
 pub const UPLOAD_PROGRESS_ROW_HEIGHT: f32 = 44.0;
 
@@ -59,8 +63,6 @@ pub enum TopBarEvent {
     ForwardSelected,
     /// Delete selected messages.
     DeleteSelected,
-    /// Copy selected messages.
-    CopySelected,
     /// Cancel multi-selection mode.
     CancelSelection,
 }
@@ -72,6 +74,8 @@ pub enum PinnedBarEvent {
     JumpAndCycle(MsgId),
     /// Unpin the currently displayed pinned message.
     Unpin(MsgId),
+    /// Show the list of all pinned messages.
+    ShowAll,
 }
 
 /// Events emitted from the contact status banner (`history_view_contact_status.cpp`).
@@ -179,9 +183,9 @@ pub struct TopBarLayout {
 }
 
 /// Which call button `TopBarWidget` shows for a peer (`_call` / `_groupCall`).
-fn top_bar_call_kind(kind: PeerKind, is_saved_messages: bool, can_manage: bool) -> bool {
+fn top_bar_call_kind(kind: PeerKind, no_calls: bool, can_manage: bool) -> bool {
     match kind {
-        PeerKind::User => !is_saved_messages,
+        PeerKind::User => !no_calls,
         PeerKind::Group | PeerKind::Channel => can_manage,
     }
 }
@@ -265,39 +269,6 @@ pub fn compute_top_bar_layout_ext(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Paints one top bar icon button (`IconButton` with `rippleAreaPosition(0, 7)`, size 40).
-fn paint_top_bar_icon_button(
-    ui: &mut Ui,
-    rect: Rect,
-    id: Id,
-    icon: tg_ui::tg_style::Icon,
-    icon_rect: Rect,
-    active: bool,
-    label: &str,
-    colors: &HistoryColors,
-) -> egui::Response {
-    let resp = ui.interact(rect, id, Sense::click());
-    let label_owned = label.to_owned();
-    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, label_owned.clone()));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        let ripple = Rect::from_min_size(
-            Pos2::new(rect.left() + (rect.width() - 40.0) * 0.5, rect.top() + 7.0),
-            Vec2::splat(40.0),
-        );
-        ui.painter()
-            .circle_filled(ripple.center(), 20.0, colors.bar_bg_over);
-    }
-    let fg = if active {
-        colors.active_text_fg
-    } else {
-        colors.sub_text_fg
-    };
-    tg_app_core::ui_icons::paint_style_tinted(ui.painter(), icon_rect, icon, fg);
-    resp.on_hover_text(label)
-}
-
 /// [`paint_top_bar_with_menu`] with the chat menu guessed from `peer` alone
 /// ([`tg_app_core::history::peer_menu::PeerMenuCaps::from_peer_info`]).
 #[allow(clippy::too_many_arguments)]
@@ -326,6 +297,7 @@ pub fn paint_top_bar(
         can_go_back,
         info_open,
         search_open,
+        false,
         colors,
         &menu_rows,
     )
@@ -335,7 +307,7 @@ pub fn paint_top_bar(
 /// title + status on the left (back button and userpic only in one-column mode), and
 /// search, call / group call, profile toggle and chat menu buttons on the right.
 /// `menu_rows` builds the chat menu (`TopBarWidget::showPeerMenu`); it runs only while the menu
-/// is open or being opened.
+/// is open or being opened. A bot cannot be called (`is_bot`).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_top_bar_with_menu(
     ui: &mut Ui,
@@ -344,17 +316,16 @@ pub fn paint_top_bar_with_menu(
     can_go_back: bool,
     info_open: bool,
     search_open: bool,
+    is_bot: bool,
     colors: &HistoryColors,
     menu_rows: &dyn Fn() -> Vec<EntryMenuRow>,
 ) -> Option<TopBarEvent> {
-    use tg_ui::tg_style::st;
-
     let mut event = None;
     let ui_colors = colors.ui_colors();
     let layout = compute_top_bar_layout_ext(
         rect,
         peer.summary.kind,
-        peer.summary.is_saved_messages,
+        peer.summary.is_saved_messages || is_bot,
         can_go_back,
         peer.can_pin,
     );
@@ -363,27 +334,19 @@ pub fn paint_top_bar_with_menu(
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
 
-    let centered_icon = |r: Rect, size: Vec2| Rect::from_center_size(r.center(), size);
-
-    if let Some(back_rect) = layout.back_rect {
-        let icon_rect = Rect::from_min_size(
-            Pos2::new(back_rect.left() + 11.0, back_rect.center().y - 12.0),
-            Vec2::splat(24.0),
-        );
-        if paint_top_bar_icon_button(
+    if let Some(back_rect) = layout.back_rect
+        && look::icon_button(
             ui,
-            back_rect,
+            back_rect.min,
             base_id.with("back"),
-            st::history_top_bar_back.icon,
-            icon_rect,
-            false,
+            &st::history_top_bar_back,
+            None,
             &tg_lang::tr::lng_create_group_back(),
             colors,
         )
         .clicked()
-        {
-            event = Some(TopBarEvent::Back);
-        }
+    {
+        event = Some(TopBarEvent::Back);
     }
 
     if let Some(avatar_rect) = layout.avatar_rect {
@@ -411,13 +374,21 @@ pub fn paint_top_bar_with_menu(
         }
     }
 
-    if paint_top_bar_icon_button(
+    // `setForceRippled` while the search is open.
+    if search_open {
+        look::paint_ripple_area(
+            ui.painter(),
+            layout.search_rect,
+            &st::top_bar_search,
+            colors,
+        );
+    }
+    if look::icon_button(
         ui,
-        layout.search_rect,
+        layout.search_rect.min,
         base_id.with("search"),
-        st::top_bar_search.icon,
-        centered_icon(layout.search_rect, Vec2::splat(32.0)),
-        search_open,
+        &st::top_bar_search,
+        search_open.then_some(st::top_bar_search.icon_over),
         "Search in chat",
         colors,
     )
@@ -427,25 +398,21 @@ pub fn paint_top_bar_with_menu(
     }
 
     if let Some(call_rect) = layout.call_rect {
-        let (icon, label) = if matches!(peer.summary.kind, PeerKind::User) {
+        let (button, label) = if matches!(peer.summary.kind, PeerKind::User) {
             (
-                st::top_bar_call.icon,
+                &st::top_bar_call,
                 tg_lang::tr::lng_profile_action_short_call(),
             )
         } else {
-            (
-                st::top_bar_group_call.icon,
-                tg_lang::tr::lng_group_call_title(),
-            )
+            (&st::top_bar_group_call, tg_lang::tr::lng_group_call_title())
         };
         // Calls start from the profile's Call action; the button opens it.
-        if paint_top_bar_icon_button(
+        if look::icon_button(
             ui,
-            call_rect,
+            call_rect.min,
             base_id.with("call"),
-            icon,
-            centered_icon(call_rect, Vec2::splat(32.0)),
-            false,
+            button,
+            None,
             &label,
             colors,
         )
@@ -456,13 +423,12 @@ pub fn paint_top_bar_with_menu(
     }
 
     if let Some(info_rect) = layout.info_rect
-        && paint_top_bar_icon_button(
+        && look::icon_button(
             ui,
-            info_rect,
+            info_rect.min,
             base_id.with("info"),
-            st::top_bar_info.icon,
-            centered_icon(info_rect, Vec2::splat(32.0)),
-            info_open,
+            &st::top_bar_info,
+            info_open.then_some(st::top_bar_info_active),
             "Toggle chat info",
             colors,
         )
@@ -471,13 +437,6 @@ pub fn paint_top_bar_with_menu(
         event = Some(TopBarEvent::ToggleInfo);
     }
 
-    let menu_icon_rect = Rect::from_min_size(
-        Pos2::new(
-            layout.menu_rect.left() + 16.0 + TOP_BAR_SKIP,
-            layout.menu_rect.top() + 17.0,
-        ),
-        Vec2::new(8.0, 20.0),
-    );
     let menu_state_id = base_id.with("menu_state");
     let mut menu_state: EntryMenu = ui
         .data_mut(|d| d.get_temp(menu_state_id))
@@ -485,13 +444,22 @@ pub fn paint_top_bar_with_menu(
     // `TopBarWidget::createMenu`: `st::popupMenuExpandedSeparator` (`popupMenuWithIcons`).
     let menu_style = PopupMenuStyle::from_tg(&st::popup_menu_with_icons, &ui_colors);
     let mut rows = None;
-    if paint_top_bar_icon_button(
+    let menu_at = layout.menu_rect.min + Vec2::new(TOP_BAR_SKIP, 0.0);
+    if menu_state.is_open() {
+        // `_menuToggle->setForceRippled(true)`.
+        let toggle = &st::top_bar_menu_toggle;
+        let size = Vec2::new(toggle.width.raw() as f32, toggle.height.raw() as f32);
+        let button = Rect::from_min_size(menu_at, size);
+        look::paint_ripple_area(ui.painter(), button, toggle, colors);
+    }
+    if look::icon_button(
         ui,
-        layout.menu_rect,
+        menu_at,
         base_id.with("menu"),
-        st::top_bar_menu_toggle.icon,
-        menu_icon_rect,
-        menu_state.is_open(),
+        &st::top_bar_menu_toggle,
+        menu_state
+            .is_open()
+            .then_some(st::top_bar_menu_toggle.icon_over),
         &tg_lang::tr::lng_chat_menu(),
         colors,
     )
@@ -503,8 +471,10 @@ pub fn paint_top_bar_with_menu(
             let built = menu_rows();
             // `showPeerMenu`: an empty menu is closed at once.
             if !built.is_empty() {
-                // `topBarMenuPosition` (-6, 45) from the bar's top-right corner.
-                menu_state.open_below(ui.ctx(), Pos2::new(rect.right() - 6.0, rect.top() + 45.0));
+                // `topBarMenuPosition` (-6, 45) from the corner of the bar is where the menu with
+                // its shadow (`defaultBoxShadow`) goes; 9 and 2 of that are around the menu.
+                let corner = rect.right_top() + Vec2::new(-15.0, 47.0);
+                menu_state.open_below(ui.ctx(), corner);
             }
             rows = Some(built);
         }
@@ -609,6 +579,43 @@ pub fn paint_top_bar_with_menu(
     event
 }
 
+/// `st::titleUnreadCounterTop`.
+const BACK_UNREAD_TOP: f32 = 6.0;
+
+/// The counter of the other chats over the back arrow (`TopBarWidget::refreshUnreadBadge`):
+/// `count` unread, and whether all of them are muted.
+pub(super) fn paint_back_unread(
+    ui: &Ui,
+    bar: Rect,
+    (count, muted): (u32, bool),
+    colors: &HistoryColors,
+) {
+    if count == 0 {
+        return;
+    }
+    let right = bar.left() + st::history_top_bar_back.width.raw() as f32;
+    let style = UnreadBadgeStyle {
+        align: Align::Right,
+        muted,
+        ..UnreadBadgeStyle::default()
+    };
+    // `FormatUnreadCounterShort`.
+    let text = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    paint_unread_badge(
+        ui.painter(),
+        &text,
+        Pos2::new(right, bar.top() + BACK_UNREAD_TOP),
+        &style,
+        UnreadBadgeKind::default(),
+        0,
+        &colors.ui_colors(),
+    );
+}
+
 /// Paints the multi-select top bar (`TopBarWidget::showSelected`, height `54px`). Scheduled
 /// messages are not forwarded; `scheduled` says whether all selected ones can be sent now.
 pub fn paint_selection_top_bar(
@@ -622,12 +629,12 @@ pub fn paint_selection_top_bar(
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
 
-    let btn_h = 34.0;
-    let delete_bg = Color32::from_rgba_unmultiplied(
-        colors.attention_fg.r(),
-        colors.attention_fg.g(),
-        colors.attention_fg.b(),
-        28,
+    let style = &st::default_active_button;
+    let btn_h = style.height.raw() as f32;
+    let skip = st::top_bar_action_skip.raw() as f32;
+    let active = (
+        look::named(colors, "activeButtonBg"),
+        look::named(colors, "activeButtonFg"),
     );
     let mut buttons = Vec::new();
     let forward = match scheduled {
@@ -644,51 +651,61 @@ pub fn paint_selection_top_bar(
         Some(false) => None,
     };
     if let Some((id, label, event)) = forward {
-        let label = format!("{label}  {selected_count}");
-        buttons.push((id, label, colors.accent, Color32::WHITE, event));
+        buttons.push((id, label, Some(selected_count), active, event));
     }
     buttons.push((
-        "tg_sel_copy",
-        tg_lang::tr::lng_mac_menu_copy(),
-        colors.bar_bg_over,
-        colors.active_text_fg,
-        TopBarEvent::CopySelected,
-    ));
-    let label = format!("{}  {selected_count}", tg_lang::tr::lng_selected_delete());
-    buttons.push((
         "tg_sel_del",
-        label,
-        delete_bg,
-        colors.attention_fg,
+        tg_lang::tr::lng_selected_delete(),
+        Some(selected_count),
+        active,
         TopBarEvent::DeleteSelected,
     ));
+    let light = (Color32::TRANSPARENT, look::named(colors, "lightButtonFg"));
     buttons.push((
         "tg_sel_cancel",
-        tg_lang::tr::lng_cancel(),
-        Color32::TRANSPARENT,
-        colors.active_text_fg,
+        tg_lang::tr::lng_selected_clear(),
+        None,
+        light,
         TopBarEvent::CancelSelection,
     ));
 
     // `TopBarWidget::updateControlsGeometry`: as wide as their words, or all of them narrower.
-    let labels: Vec<&str> = buttons.iter().map(|b| b.1.as_str()).collect();
-    let font = FontId::proportional(BAR_PILL_FONT);
-    let room = rect.width() - 14.0 - 12.0;
-    let widths = button_widths(ui.painter(), &labels, &font, 72.0, 8.0, room);
+    let texts: Vec<String> = buttons
+        .iter()
+        .map(|(_, label, count, ..)| {
+            let label = label.to_uppercase();
+            count.map_or(label.clone(), |count| format!("{label}  {count}"))
+        })
+        .collect();
+    let labels: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let font = FontId::new(BAR_PILL_FONT, tg_ui::fonts::family_semibold());
+    let room = rect.width() - 2.0 * skip;
+    let widths = button_widths(ui.painter(), &labels, &font, 0.0, skip, room);
     let last = buttons.len() - 1;
-    let mut x = rect.left() + 14.0;
-    for (index, ((id, label, bg, fg, pressed), width)) in
-        buttons.into_iter().zip(widths).enumerate()
+    let mut x = rect.left() + skip;
+    for (index, (((id, _, _, (bg, fg), pressed), width), label)) in
+        buttons.into_iter().zip(widths).zip(&texts).enumerate()
     {
         if index == last {
-            x = rect.right() - 12.0 - width;
+            x = rect.right() - skip - width;
         }
-        let top = rect.center().y - btn_h * 0.5;
+        let top = (rect.center().y - btn_h * 0.5).floor();
         let place = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, btn_h));
-        if paint_bar_action_pill(ui, id, place, &label, bg, fg) {
+        // The row of buttons is rounder at its two ends.
+        let small = st::button_radius.raw() as u8;
+        let large = st::top_bar_action_button_large_radius.raw() as u8;
+        let left = if index == 0 { large } else { small };
+        let right = if index + 1 == last { large } else { small };
+        let radius = CornerRadius {
+            nw: left,
+            sw: left,
+            ne: right,
+            se: right,
+        };
+        if paint_selection_button(ui, id, place, label, (bg, fg), radius) {
             event = Some(pressed);
         }
-        x = place.right() + 8.0;
+        x = place.right() + skip;
     }
 
     ui.painter().line_segment(
@@ -703,6 +720,31 @@ pub fn paint_selection_top_bar(
 }
 
 const BAR_PILL_FONT: f32 = 13.0;
+
+/// A `Ui::RoundButton` of the selection bar.
+fn paint_selection_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    rect: Rect,
+    label: &str,
+    (bg, fg): (Color32, Color32),
+    radius: CornerRadius,
+) -> bool {
+    let resp = ui.interact(rect, Id::unique(id_salt), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = match (resp.hovered(), bg == Color32::TRANSPARENT) {
+        (true, true) => Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 22),
+        (true, false) => bg.gamma_multiply(0.92),
+        (false, _) => bg,
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    let font = FontId::new(BAR_PILL_FONT, tg_ui::fonts::family_semibold());
+    paint_button_label(ui.painter(), rect, label, font, fg);
+    resp.clicked()
+}
 
 /// One button at the end of `bar`: never more than a quarter of it.
 fn side_button_width(painter: &egui::Painter, label: &str, bar: Rect) -> f32 {
@@ -735,7 +777,59 @@ fn paint_bar_action_pill(
     resp.clicked()
 }
 
-/// Paints the pinned message bar (`history_view_pinned_bar.cpp`, height `49px`).
+/// Where the bar of `Ui::MessageBar` stands for `index` of `count` messages, the oldest first
+/// (`MessageBar::countBarState`): the scroll, and the size of one part.
+fn message_bar_state(index: usize, count: usize) -> (f32, f32) {
+    let line = st::msg_reply_bar_size.width.raw() as f32;
+    let height = st::msg_reply_bar_size.height.raw() as f32;
+    let shown = count.clamp(1, 4) as f32;
+    let size = (height - (shown - 1.0) * line) / shown;
+    let full = count as f32 * size + (count as f32 - 1.0) * line;
+    let scroll = if count < 5 || index < 2 {
+        0.0
+    } else if index + 2 >= count {
+        full - height
+    } else {
+        index as f32 * (size + line) - (height - size) / 2.0
+    };
+    (scroll, size)
+}
+
+/// The parts at the left of the bar, one per pinned message (`MessageBar::paintLeftBar`).
+fn paint_message_bar_parts(
+    painter: &egui::Painter,
+    rect: Rect,
+    index: usize,
+    count: usize,
+    colors: &HistoryColors,
+) {
+    let (scroll, size) = message_bar_state(index, count);
+    let line = st::msg_reply_bar_size.width.raw() as f32;
+    let skip = (st::msg_reply_padding.top + st::msg_reply_bar_pos.y).raw() as f32;
+    let left = rect.left() + (st::msg_reply_bar_skip + st::msg_reply_bar_pos.x).raw() as f32;
+    let color = colors.msg_in_reply_bar;
+    let room = Rect::from_min_max(
+        Pos2::new(left, rect.top()),
+        Pos2::new(left + line, rect.bottom()),
+    );
+    let clipped = painter.with_clip_rect(room.intersect(painter.clip_rect()));
+    for i in 0..count {
+        let top = rect.top() + skip + i as f32 * (size + line) - scroll;
+        let part = Rect::from_min_size(Pos2::new(left, top), Vec2::new(line, size));
+        if !part.intersects(room) {
+            continue;
+        }
+        let color = if i == index {
+            color
+        } else {
+            color.gamma_multiply(1.0 / 3.0)
+        };
+        clipped.rect_filled(part, CornerRadius::same(1), color);
+    }
+}
+
+/// Paints the pinned message bar (`Ui::MessageBar` in `Ui::PinnedBar`, height `49px`): `pinned`
+/// is newest first. With several messages the button at the right shows all of them.
 pub fn paint_pinned_bar(
     ui: &mut Ui,
     rect: Rect,
@@ -747,44 +841,27 @@ pub fn paint_pinned_bar(
     if pinned.is_empty() {
         return None;
     }
-    let idx = active_index.min(pinned.len() - 1);
-    let current = &pinned[idx];
+    let count = pinned.len();
+    let newest_first = active_index.min(count - 1);
+    let current = &pinned[newest_first];
+    let index = count - 1 - newest_first;
+    let many = count > 1;
     let mut event = None;
 
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
-
-    // Vertical segmented progress indicator on the left (one segment per pinned message, max 4 visible).
-    let seg_count = pinned.len().min(4);
-    let bar_x = rect.left() + 14.0;
-    let bar_top = rect.top() + 8.0;
-    let bar_total_h = rect.height() - 16.0;
-    let gap = 2.0;
-    let seg_h =
-        ((bar_total_h - gap * (seg_count.saturating_sub(1) as f32)) / seg_count as f32).max(4.0);
-    let active_seg = idx % seg_count;
-    for s in 0..seg_count {
-        let sy = bar_top + s as f32 * (seg_h + gap);
-        let seg_rect = Rect::from_min_size(Pos2::new(bar_x, sy), Vec2::new(2.5, seg_h));
-        let col = if s == active_seg {
-            colors.accent
-        } else {
-            Color32::from_rgba_unmultiplied(
-                colors.accent.r(),
-                colors.accent.g(),
-                colors.accent.b(),
-                64,
-            )
-        };
-        ui.painter()
-            .rect_filled(seg_rect, CornerRadius::same(1), col);
-    }
-
-    let close_w = if can_unpin { 36.0 } else { 10.0 };
-    let click_rect = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top()),
-        Pos2::new(rect.right() - close_w, rect.bottom()),
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        look::named(colors, "historyPinnedBg"),
     );
+    paint_message_bar_parts(ui.painter(), rect, index, count, colors);
+
+    let button = if many {
+        Some(&st::history_pinned_show_all)
+    } else {
+        can_unpin.then_some(&st::history_reply_cancel)
+    };
+    let button_w = button.map_or(0.0, |button| button.width.raw() as f32);
+    let click_rect = rect.with_max_x(rect.right() - button_w);
     let click_resp = ui.interact(
         click_rect,
         Id::unique("tg_pinned_bar_click"),
@@ -792,44 +869,51 @@ pub fn paint_pinned_bar(
     );
     if click_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(click_rect, CornerRadius::ZERO, colors.bar_bg_over);
     }
 
-    let text_x = bar_x + 12.0;
-    let title = if pinned.len() > 1 {
-        format!("Pinned Message #{}", pinned.len() - idx)
+    // `WithPinnedTitle`.
+    let title = if index + 1 >= count {
+        tg_lang::tr::lng_pinned_message()
+    } else if count == 2 {
+        tg_lang::tr::lng_pinned_previous()
     } else {
-        "Pinned Message".to_owned()
+        format!("{} #{}", tg_lang::tr::lng_pinned_message(), index + 1)
     };
     click_resp.widget_info(|| {
         WidgetInfo::labeled(Role::Button, true, format!("{title}: {}", current.preview))
     });
+    let text_x = rect.left() + 2.0 * st::msg_reply_bar_skip.raw() as f32;
+    let top = rect.top() + st::msg_reply_padding.top.raw() as f32;
+    let width = (click_rect.right() - text_x - st::msg_reply_padding.right.raw() as f32).max(40.0);
+    let title_font = font_id_from_style(st::semibold_text_style.font);
+    let title = tg_ui::elide::elide_end(ui.painter(), &title, &title_font, width);
     ui.painter().text(
-        Pos2::new(text_x, rect.top() + 7.0),
+        Pos2::new(text_x, top),
         Align2::LEFT_TOP,
         title,
-        FontId::proportional(12.5),
+        title_font,
         colors.active_text_fg,
     );
-    let clip_w = (click_rect.right() - text_x - 8.0).max(40.0);
-    let preview_clip = ui.painter().with_clip_rect(Rect::from_min_size(
-        Pos2::new(text_x, rect.top() + 24.0),
-        Vec2::new(clip_w, 19.0),
-    ));
+    let text_top = top + PINNED_TITLE_LINE;
+    let clip = Rect::from_min_max(
+        Pos2::new(text_x, text_top - 1.0),
+        Pos2::new(text_x + width, rect.bottom()),
+    );
+    let preview_clip = ui.painter().with_clip_rect(clip);
     // `MediaPoll::toPreview` / `MediaTodoList::toPreview`: the pinned text starts with the
     // `dialogsMiniPollIcon` / `dialogsMiniTodoListIcon` icon emoji, not the "📊 " marker.
     let (marker, preview_text) = match split_media_marker(&current.preview) {
         Some((icon, rest)) => (Some(icon), rest),
         None => (None, current.preview.as_str()),
     };
+    let text_fg = look::named(colors, "historyComposeAreaFg");
     let mut preview_x = text_x;
     if let Some(icon) = marker {
         preview_x += paint_media_marker(
             &preview_clip,
-            Pos2::new(text_x, rect.top() + 24.0),
+            Pos2::new(text_x, text_top),
             icon,
-            colors.sub_text_fg,
+            text_fg,
             &tg_ui::tg_style::DefaultPaletteResolver,
         );
     }
@@ -847,59 +931,49 @@ pub fn paint_pinned_bar(
         preview_text,
         0,
         &spoilers,
-        tg_ui::fonts::italic_if(FontId::proportional(12.5), current.preview_italic),
-        colors.sub_text_fg,
-        colors.sub_text_fg,
-        f32::INFINITY,
+        tg_ui::fonts::italic_if(
+            font_id_from_style(st::default_text_style.font),
+            current.preview_italic,
+        ),
+        text_fg,
+        text_fg,
+        text_x + width - preview_x,
     );
     preview_line.paint(
         &preview_clip,
-        Pos2::new(preview_x, rect.top() + 24.0),
-        colors.sub_text_fg,
+        Pos2::new(preview_x, text_top),
+        text_fg,
         colors.msg_in_date_fg,
     );
-
-    if click_resp
-        .on_hover_text("Click to jump to pinned message")
-        .clicked()
-    {
+    if click_resp.clicked() {
         event = Some(PinnedBarEvent::JumpAndCycle(current.msg_id));
     }
 
-    if can_unpin {
-        let close_rect = Rect::from_center_size(
-            Pos2::new(rect.right() - 20.0, rect.center().y),
-            Vec2::splat(26.0),
-        );
-        let close_resp = ui.interact(
-            close_rect,
+    if let Some(button) = button {
+        let (label, then) = if many {
+            (
+                tg_lang::tr::lng_settings_events_pinned(),
+                PinnedBarEvent::ShowAll,
+            )
+        } else {
+            (
+                "Unpin message".to_owned(),
+                PinnedBarEvent::Unpin(current.msg_id),
+            )
+        };
+        let resp = look::icon_button(
+            ui,
+            Pos2::new(rect.right() - button_w, rect.top()),
             Id::unique("tg_pinned_bar_unpin"),
-            Sense::click(),
+            button,
+            None,
+            &label,
+            colors,
         );
-        close_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Unpin message"));
-        if close_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(close_rect.center(), 13.0, colors.bar_bg_over);
-        }
-        paint_icon(
-            ui.painter(),
-            close_rect.shrink(6.0),
-            IconKind::Close,
-            colors.sub_text_fg,
-        );
-        if close_resp.on_hover_text("Unpin message").clicked() {
-            event = Some(PinnedBarEvent::Unpin(current.msg_id));
+        if resp.clicked() {
+            event = Some(then);
         }
     }
-
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left(), rect.bottom()),
-            Pos2::new(rect.right(), rect.bottom()),
-        ],
-        Stroke::new(1.0, colors.divider),
-    );
 
     event
 }
@@ -1220,65 +1294,28 @@ pub fn paint_scroll_to_bottom_button(
     unread_count: u32,
     colors: &HistoryColors,
 ) -> bool {
-    let diameter = 42.0;
-    let center = Pos2::new(
-        list_rect.right() - 16.0 - diameter * 0.5,
-        list_rect.bottom() - 14.0 - diameter * 0.5,
+    let style = &st::history_to_down;
+    let margin = st::history_to_down_position;
+    let button = Pos2::new(
+        list_rect.right() - (margin.x + style.width).raw() as f32,
+        list_rect.bottom() - (margin.y + style.height).raw() as f32,
     );
-    let btn_rect = Rect::from_center_size(center, Vec2::splat(diameter));
-
-    let resp = ui.interact(btn_rect, Id::unique("tg_hist_scroll_down"), Sense::click());
+    let circle = look::corner_button_circle(button);
+    let resp = ui.interact(circle, Id::unique("tg_hist_scroll_down"), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Scroll to bottom"));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-
-    let shadow = BoxShadow::new(BoxShadowStyle {
-        blur_radius: 6.0,
-        offset: Point::new(0.0, 2.0),
-        opacity: 0.22,
-    });
-    shadow.paint(ui.ctx(), ui.painter(), btn_rect, diameter * 0.5);
-
-    let bg = if resp.hovered() {
-        colors.to_down_bg_over
-    } else {
-        colors.to_down_bg
-    };
-    ui.painter().circle_filled(center, diameter * 0.5, bg);
-    ui.painter()
-        .circle_stroke(center, diameter * 0.5, Stroke::new(0.5, colors.divider));
-
-    // Downward chevron icon
-    let chev = Stroke::new(2.0, colors.to_down_fg);
-    ui.painter().add(Shape::line(
-        vec![
-            Pos2::new(center.x - 6.5, center.y - 2.5),
-            Pos2::new(center.x, center.y + 4.0),
-            Pos2::new(center.x + 6.5, center.y - 2.5),
-        ],
-        chev,
-    ));
-
-    // Unread counter badge floating above the button
-    if unread_count > 0 {
-        let ui_colors = colors.ui_colors();
-        let badge_style = UnreadBadgeStyle {
-            align: Align::Center,
-            ..UnreadBadgeStyle::default()
-        };
-        paint_unread_badge(
-            ui.painter(),
-            &unread_count.to_string(),
-            Pos2::new(center.x, btn_rect.top() - 9.0),
-            &badge_style,
-            UnreadBadgeKind::Dialogs,
-            4,
-            &ui_colors,
-        );
-    }
-
-    resp.on_hover_text("Scroll to bottom").clicked()
+    look::paint_corner_button(
+        ui.painter(),
+        circle,
+        style,
+        resp.hovered(),
+        resp.is_pointer_button_down_on(),
+        unread_count,
+        colors,
+    );
+    resp.clicked()
 }
 
 /// Paints the in-chat join-requests bar (`ui/chat/requests_bar.cpp`, height `44px`),
@@ -1774,13 +1811,14 @@ mod tests {
                 let _ = paint_selection_top_bar(ui, bar, 1_000, scheduled, &colors);
             });
             words.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
-            assert!(words.len() >= 3, "{words:?}");
+            // Scheduled messages that cannot go together have two buttons.
+            assert!(words.len() >= 2, "{words:?}");
             for pair in words.windows(2) {
                 let apart = pair[1].1.left() - pair[0].1.right();
                 assert!(apart >= 8.0, "{width}: {words:?}");
             }
             assert!(bar.contains_rect(words[words.len() - 1].1), "{words:?}");
-            let sends = words.iter().any(|(text, _)| text.starts_with("Send"));
+            let sends = words.iter().any(|(text, _)| text.starts_with("SEND"));
             assert_eq!(sends, scheduled == Some(true), "{words:?}");
         }
     }

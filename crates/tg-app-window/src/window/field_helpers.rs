@@ -271,6 +271,7 @@ impl FieldHelpers {
         self.place = place;
         panel.selector_mut().set_emoji_only(self.for_files);
         history.set_files_emoji_panel_open(self.for_files && panel.is_open());
+        history.set_emoji_panel_open(!self.for_files && panel.is_open());
         if !panel.is_rendered() {
             return notes;
         }

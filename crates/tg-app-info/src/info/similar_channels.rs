@@ -131,7 +131,7 @@ fn similar_channel_row(ui: &mut Ui, ch: &SimilarChannelEntry, colors: &dyn Color
     );
 
     let text_x = av_rect.max.x + 12.0;
-    let title_fg = colors.color("windowBoldFg");
+    let title_fg = colors.color("contactsNameFg");
     let title_galley = ui.painter().layout_no_wrap(
         ch.title.clone(),
         font_id_from_style(st::semibold_font),

@@ -1,5 +1,6 @@
 //! Linux versions of the platform services (X11 and Wayland desktops).
 
+pub(crate) mod appearance;
 #[cfg(test)]
 mod bus_message_tests;
 pub mod desktop;

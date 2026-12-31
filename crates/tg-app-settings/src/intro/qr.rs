@@ -6,22 +6,26 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    Color32, ColorImage, CornerRadius, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use tg_api::login::QrLoginState;
 use tg_lang::tr;
+use tg_ui::style::{FontSpec, px};
+use tg_ui::tg_style::st;
 
 use crate::intro::style::{
-    INTRO_QR_BG_RADIUS, INTRO_QR_BG_SKIP, INTRO_QR_CENTER_SIZE, INTRO_QR_MAX_SIZE, TgforkIconCache,
-    link_button,
+    INTRO_QR_CENTER_SIZE, INTRO_QR_MAX_SIZE, LabelSide, StepPlace, TgforkIconCache,
+    colored_step_label, step_error, step_label, step_link,
 };
 use tg_app_core::settings::backend::PasskeyHybridQrStatus;
 use tg_app_core::stand_in::theme::Palette;
 
 /// QR error-correction redundancy matching `Qr::Redundancy::Quartile` in `intro_qr.cpp:82`.
 const QR_EC_LEVEL: EcLevel = EcLevel::Q;
+
+/// How many pixels of the picture go to one pixel of the page.
+const QR_DPR: u32 = 2;
 
 /// Computes the cleared center module count matching `Qr::ReplaceElements` in `qr_generate.cpp:25-38`.
 #[must_use]
@@ -455,7 +459,7 @@ impl QrStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         qr_state: &QrLoginState,
         error_text: &str,
         now: Instant,
@@ -469,7 +473,7 @@ impl QrStepState {
             if hybrid_uri != self.cached_hybrid_url
                 && !hybrid_uri.is_empty()
                 && let Some((rgba, w, h)) =
-                    render_tdesktop_qr_rgba(&hybrid_uri, INTRO_QR_MAX_SIZE, 2, None)
+                    render_tdesktop_qr_rgba(&hybrid_uri, INTRO_QR_MAX_SIZE, QR_DPR, None)
             {
                 let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 self.hybrid_texture = Some(ui.ctx().load_texture(
@@ -480,91 +484,53 @@ impl QrStepState {
                 self.cached_hybrid_url = hybrid_uri;
             }
 
-            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                let qr_logical = INTRO_QR_MAX_SIZE as f32;
-                let card_side = qr_logical + 2.0 * INTRO_QR_BG_SKIP;
-                let (card_rect, _) = ui.allocate_exact_size(Vec2::splat(card_side), Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(
-                    card_rect,
-                    CornerRadius::same(INTRO_QR_BG_RADIUS),
-                    Color32::WHITE,
-                );
-                painter.rect_stroke(
-                    card_rect,
-                    CornerRadius::same(INTRO_QR_BG_RADIUS),
-                    Stroke::new(1.0, palette.divider),
-                    StrokeKind::Outside,
-                );
-                if let Some(tex) = &self.hybrid_texture {
-                    let qr_rect =
-                        Rect::from_center_size(card_rect.center(), Vec2::splat(qr_logical));
-                    painter.image(
-                        tex.id(),
-                        qr_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+            let (status, status_color) = match &self.hybrid_qr_status {
+                PasskeyHybridQrStatus::Scanning | PasskeyHybridQrStatus::Idle => (
+                    tr::lng_passkey_cable_bluetooth(),
+                    palette.window_active_text_fg,
+                ),
+                PasskeyHybridQrStatus::NoBluetooth => {
+                    (tr::lng_passkey_cable_no_bluetooth(), palette.attention_fg)
                 }
-
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(tr::lng_passkey_cable_login_title())
-                        .size(19.5)
-                        .strong()
-                        .color(palette.window_bold_fg),
-                );
-                ui.add_space(6.0);
-                let about_w = card_width.min(310.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(about_w, 0.0),
-                    Layout::top_down(Align::Center),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(tr::lng_passkey_cable_login_about())
-                                    .size(13.0)
-                                    .color(palette.window_sub_text_fg),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(8.0);
-                        let (status_text, status_color) = match &self.hybrid_qr_status {
-                            PasskeyHybridQrStatus::Scanning | PasskeyHybridQrStatus::Idle => (
-                                tr::lng_passkey_cable_bluetooth(),
-                                palette.window_active_text_fg,
-                            ),
-                            PasskeyHybridQrStatus::NoBluetooth => {
-                                (tr::lng_passkey_cable_no_bluetooth(), palette.attention_fg)
-                            }
-                            PasskeyHybridQrStatus::Connecting { tunnel_domain } => (
-                                format!("{} ({tunnel_domain})", tr::lng_passkey_cable_connecting()),
-                                Color32::from_rgb(0x1E, 0x82, 0x42),
-                            ),
-                            PasskeyHybridQrStatus::Completed => (
-                                "Passkey verified".to_owned(),
-                                Color32::from_rgb(0x1E, 0x82, 0x42),
-                            ),
-                            PasskeyHybridQrStatus::Error(_) => {
-                                (tr::lng_passkey_cable_error(), palette.attention_fg)
-                            }
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status_text)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(status_color),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-                ui.add_space(12.0);
-                if link_button(ui, &tr::lng_cancel(), palette).clicked() {
-                    action = Some(QrStepAction::CancelPasskeyHybridQr);
+                PasskeyHybridQrStatus::Connecting { tunnel_domain } => (
+                    format!("{} ({tunnel_domain})", tr::lng_passkey_cable_connecting()),
+                    Color32::from_rgb(0x1E, 0x82, 0x42),
+                ),
+                PasskeyHybridQrStatus::Completed => (
+                    "Passkey verified".to_owned(),
+                    Color32::from_rgb(0x1E, 0x82, 0x42),
+                ),
+                PasskeyHybridQrStatus::Error(_) => {
+                    (tr::lng_passkey_cable_error(), palette.attention_fg)
                 }
-            });
+            };
+            paint_qr_card(ui, place, self.hybrid_texture.as_ref());
+            show_title(ui, place, &tr::lng_passkey_cable_login_title(), palette);
+            let width = px(st::intro_qr_labels_width);
+            let about = step_label(
+                ui,
+                place.center(st::intro_qr_steps_top),
+                LabelSide::Center,
+                width,
+                &tr::lng_passkey_cable_login_about(),
+                &st::intro_qr_step,
+                palette,
+            );
+            let below = Pos2::new(about.center().x.round(), about.bottom() + 8.0);
+            colored_step_label(
+                ui,
+                below,
+                LabelSide::Center,
+                width,
+                &status,
+                &st::intro_qr_step,
+                status_color,
+                palette,
+            );
+            let cancel = place.center(st::intro_qr_skip_top);
+            if step_link(ui, cancel, LabelSide::Center, &tr::lng_cancel(), palette).clicked() {
+                action = Some(QrStepAction::CancelPasskeyHybridQr);
+            }
             return action;
         }
 
@@ -589,7 +555,7 @@ impl QrStepState {
             if let Some((rgba, w, h)) = render_tdesktop_qr_rgba(
                 &qr_state.qr_url,
                 INTRO_QR_MAX_SIZE,
-                2,
+                QR_DPR,
                 Some((&icon_rgba, center_size)),
             ) {
                 let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -602,129 +568,140 @@ impl QrStepState {
             }
         }
 
-        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            // White rounded QR card (`introQrMaxSize + 2 * introQrBackgroundSkip`)
-            let qr_logical = INTRO_QR_MAX_SIZE as f32;
-            let card_side = qr_logical + 2.0 * INTRO_QR_BG_SKIP;
-            let (card_rect, _) = ui.allocate_exact_size(Vec2::splat(card_side), Sense::hover());
-
-            let painter = ui.painter();
-            painter.rect_filled(
-                card_rect,
-                CornerRadius::same(INTRO_QR_BG_RADIUS),
+        let card = paint_qr_card(ui, place, self.texture.as_ref());
+        if self.texture.is_none() {
+            // The ring around our icon while `auth.exportLoginToken` is on its way.
+            let icon = icon_cache.texture(ui.ctx(), INTRO_QR_CENTER_SIZE * 2);
+            let size = INTRO_QR_CENTER_SIZE as f32;
+            ui.painter().image(
+                icon.id(),
+                Rect::from_center_size(card.center(), Vec2::splat(size)),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            painter.rect_stroke(
-                card_rect,
-                CornerRadius::same(INTRO_QR_BG_RADIUS),
-                Stroke::new(1.0, palette.divider),
-                StrokeKind::Outside,
+            let elapsed = now.saturating_duration_since(self.spinner_started);
+            paint_loading_arc(
+                ui.painter(),
+                card.center(),
+                size * 0.5 + px(st::radial_line),
+                elapsed.as_secs_f32(),
+                palette.window_bg_active,
             );
+            ui.ctx().request_repaint();
+        }
 
-            let qr_rect = Rect::from_center_size(card_rect.center(), Vec2::splat(qr_logical));
-            if let Some(tex) = &self.texture {
-                painter.image(
-                    tex.id(),
-                    qr_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                // Loading radial ring around Rustgram icon while awaiting `auth.exportLoginToken`.
-                let icon_tex = icon_cache.texture(ui.ctx(), INTRO_QR_CENTER_SIZE * 2);
-                let icon_rect = Rect::from_center_size(
-                    card_rect.center(),
-                    Vec2::splat(INTRO_QR_CENTER_SIZE as f32),
-                );
-                painter.image(
-                    icon_tex.id(),
-                    icon_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                let elapsed = now
-                    .saturating_duration_since(self.spinner_started)
-                    .as_secs_f32();
-                paint_loading_arc(
-                    painter,
-                    card_rect.center(),
-                    INTRO_QR_CENTER_SIZE as f32 * 0.5 + 6.0,
-                    elapsed,
-                    Color32::from_rgb(0x40, 0xA7, 0xE3),
-                );
-                ui.ctx().request_repaint();
-            }
+        show_title(ui, place, &tr::lng_intro_qr_title(), palette);
 
-            ui.add_space(16.0);
-
-            // Title (`tr::lng_intro_qr_title()`)
-            ui.label(
-                RichText::new(tr::lng_intro_qr_title())
-                    .size(19.5)
-                    .strong()
-                    .color(palette.window_bold_fg),
+        let margins = st::intro_qr_step_margins;
+        let text_left = px(margins.left);
+        let steps_width = px(st::intro_qr_labels_width);
+        let corner = place.center(st::intro_qr_steps_top);
+        let left = (corner.x - steps_width / 2.0).round();
+        let mut top = corner.y;
+        let steps = [
+            tr::lng_intro_qr_step1(),
+            tr::lng_intro_qr_step2(),
+            tr::lng_intro_qr_step3(),
+        ];
+        let space = ui.painter().layout_no_wrap(
+            " ".to_owned(),
+            FontSpec::from_tg(st::normal_font).font_id(),
+            palette.window_fg,
+        );
+        for (index, text) in steps.iter().enumerate() {
+            top += px(margins.top);
+            let corner = Pos2::new(left + text_left, top);
+            let width = steps_width - text_left;
+            let style = &st::intro_qr_step;
+            let shown = step_label(ui, corner, LabelSide::Left, width, text, style, palette);
+            let number = ui.painter().layout_no_wrap(
+                format!("{}.", index + 1),
+                FontSpec::semibold(px(st::normal_font.size)).font_id(),
+                palette.window_fg,
             );
-            ui.add_space(14.0);
+            let number_left = (corner.x - number.size().x - space.size().x).round();
+            let number_corner = Pos2::new(number_left, top);
+            ui.painter()
+                .galley(number_corner, number, palette.window_fg);
+            top = shown.bottom() + px(margins.bottom);
+        }
 
-            // Numbered steps (`lng_intro_qr_step1..3`) matching `introQrLabelsWidth = 292px`
-            let steps_width = card_width.min(292.0);
-            let steps = [
-                tr::lng_intro_qr_step1(),
-                tr::lng_intro_qr_step2(),
-                tr::lng_intro_qr_step3(),
-            ];
-            ui.allocate_ui_with_layout(
-                Vec2::new(steps_width, 84.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    for (idx, step_text) in steps.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}.", idx + 1))
-                                    .size(13.5)
-                                    .strong()
-                                    .color(palette.window_bold_fg),
-                            );
-                            ui.label(RichText::new(step_text).size(13.5).color(palette.window_fg));
-                        });
-                        ui.add_space(6.0);
-                    }
-                },
-            );
+        let error = place.center(st::intro_qr_error_top);
+        step_error(ui, error, LabelSide::Center, error_text, palette);
 
-            // Centered error slot (`introQrErrorTop`)
-            ui.add_space(6.0);
-            if !error_text.is_empty() {
-                ui.label(
-                    RichText::new(error_text)
-                        .size(12.5)
-                        .color(palette.attention_fg),
-                );
-                ui.add_space(8.0);
-            } else {
-                ui.add_space(18.0);
+        let links = place.center(st::intro_qr_skip_top);
+        let phone = tr::lng_intro_qr_phone();
+        if step_link(ui, links, LabelSide::Center, &phone, palette).clicked() {
+            action = Some(QrStepAction::SwitchToPhone);
+        }
+        if self.passkey_supported {
+            // `1.5 * st::normalFont->height` from link to link.
+            let step = (1.5 * FontSpec::from_tg(st::normal_font).line_height()).floor();
+            let passkey = links + Vec2::new(0.0, step);
+            let label = tr::lng_intro_qr_passkey();
+            if step_link(ui, passkey, LabelSide::Center, &label, palette).clicked() {
+                action = Some(QrStepAction::LoginWithPasskey);
             }
-
-            // "Log in using phone number" link (`tr::lng_intro_qr_phone()`)
-            if link_button(ui, &tr::lng_intro_qr_phone(), palette).clicked() {
-                action = Some(QrStepAction::SwitchToPhone);
+            let other_device = passkey + Vec2::new(0.0, step);
+            let label = tr::lng_passkey_cable_login_title();
+            if step_link(ui, other_device, LabelSide::Center, &label, palette).clicked() {
+                action = Some(QrStepAction::LoginWithPasskeyHybridQr);
             }
-
-            // "Log in using passkey" link (`tr::lng_intro_qr_passkey()`, `intro_qr.cpp:374`)
-            if self.passkey_supported {
-                ui.add_space(6.0);
-                if link_button(ui, &tr::lng_intro_qr_passkey(), palette).clicked() {
-                    action = Some(QrStepAction::LoginWithPasskey);
-                }
-                ui.add_space(4.0);
-                if link_button(ui, &tr::lng_passkey_cable_login_title(), palette).clicked() {
-                    action = Some(QrStepAction::LoginWithPasskeyHybridQr);
-                }
-            }
-        });
+        }
 
         action
     }
+}
+
+/// The code on its white card (`PrepareQrWidget`), a card of the usual size while there is none.
+fn paint_qr_card(ui: &Ui, place: &StepPlace, texture: Option<&TextureHandle>) -> Rect {
+    const USUAL_MODULES: u32 = 41;
+    let skip = px(st::intro_qr_background_skip);
+    let widget = INTRO_QR_MAX_SIZE as f32 + 2.0 * skip;
+    let center = place.center(st::intro_qr_top) + Vec2::new(0.0, widget / 2.0);
+    let size = texture.map_or(
+        (INTRO_QR_MAX_SIZE / USUAL_MODULES * USUAL_MODULES) as f32,
+        |texture| texture.size()[0] as f32 / QR_DPR as f32,
+    );
+    let corner = center - Vec2::splat(size / 2.0);
+    let corner = Pos2::new(corner.x.floor(), corner.y.floor());
+    let code = Rect::from_min_size(corner, Vec2::splat(size));
+    let radius = CornerRadius::same(px(st::intro_qr_background_radius) as u8);
+    ui.painter()
+        .rect_filled(code.expand(skip), radius, Color32::WHITE);
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            code,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    code
+}
+
+/// The title below the code; a second line of it grows upwards (`QrWidget::setupControls`).
+fn show_title(ui: &mut Ui, place: &StepPlace, title: &str, palette: &Palette) {
+    let style = &st::intro_qr_title;
+    let font = FontSpec::from_tg(style.style.font);
+    let width = px(st::intro_qr_title_width);
+    let height = ui
+        .painter()
+        .layout(
+            title.to_owned(),
+            font.font_id(),
+            palette.window_bold_fg,
+            width,
+        )
+        .size()
+        .y;
+    let one_line = ui
+        .painter()
+        .layout_no_wrap("A".to_owned(), font.font_id(), palette.window_bold_fg)
+        .size()
+        .y;
+    let corner = place.center(st::intro_qr_title_top) - Vec2::new(0.0, height - one_line);
+    step_label(ui, corner, LabelSide::Center, width, title, style, palette);
 }
 
 fn paint_loading_arc(
@@ -745,5 +722,8 @@ fn paint_loading_arc(
             center.y + radius * a.sin(),
         ));
     }
-    painter.add(egui::Shape::line(points, Stroke::new(2.5, color)));
+    painter.add(egui::Shape::line(
+        points,
+        Stroke::new(px(st::radial_line), color),
+    ));
 }

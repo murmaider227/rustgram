@@ -607,6 +607,113 @@ fn wp66_update_contact_note_set_and_clear() {
 }
 
 #[test]
+fn edit_contact_sends_both_names_and_a_changed_note() {
+    let _background = crate::window_waits::as_background();
+    let (rt, rpc, mut live) = make_live_session();
+    // 203 is no contact, and the bar over the chat offers to add them.
+    let u203 = from_data_peer(DataPeerId::from_user(DataUserId(203)));
+    let known = InfoBackend::contact_to_edit(&live, u203).expect("known");
+    assert!(!known.is_contact && !known.asks_to_share_phone);
+    let empty = tl_enums::Updates::Updates(tl_types::Updates {
+        updates: Vec::new(),
+        users: Vec::new(),
+        chats: Vec::new(),
+        date: 1_700_000_100,
+        seq: 0,
+    });
+    rpc.enqueue_ok(tl_fns::contacts::AddContact::CONSTRUCTOR_ID, &empty);
+    let edit = tg_app_core::info::backend::ContactEdit {
+        first_name: "Gam".to_owned(),
+        last_name: "Ma".to_owned(),
+        note: Some(UiText::simple("From the club")),
+        share_phone: false,
+    };
+    InfoBackend::save_contact(&mut live, u203, &edit).expect("saved");
+    let calls = rpc.recorded_of(tl_fns::contacts::AddContact::CONSTRUCTOR_ID);
+    let wanted = tl_fns::contacts::AddContact {
+        add_phone_privacy_exception: false,
+        id: tl_enums::InputUser::InputUser(tl_types::InputUser {
+            user_id: 203,
+            access_hash: 2003,
+        }),
+        first_name: "Gam".to_owned(),
+        last_name: "Ma".to_owned(),
+        phone: known.phone,
+        note: Some(tl_enums::TextWithEntities::TextWithEntities(
+            tl_types::TextWithEntities {
+                text: "From the club".to_owned(),
+                entities: Vec::new(),
+            },
+        )),
+    };
+    assert_eq!(calls, [wanted.to_bytes()]);
+    rt.block_on(async {
+        let s = live.runtime().session().read().await;
+        let user = s.user(DataUserId(203)).expect("u203");
+        assert_eq!(user.common.name, "Gam Ma");
+        assert_eq!(user.note.text, "From the club");
+        assert!(
+            !user
+                .common
+                .bar_settings
+                .contains(PeerBarSettings::ADD_CONTACT)
+        );
+    });
+
+    // Nothing was changed when the server refuses.
+    rpc.enqueue_rpc_error(
+        tl_fns::contacts::AddContact::CONSTRUCTOR_ID,
+        400,
+        "CONTACT_NAME_EMPTY",
+    );
+    let refused = tg_app_core::info::backend::ContactEdit {
+        first_name: "Other".to_owned(),
+        ..edit
+    };
+    let error = InfoBackend::save_contact(&mut live, u203, &refused).expect_err("refused");
+    assert!(error.contains("CONTACT_NAME_EMPTY"), "{error}");
+    let known = InfoBackend::contact_to_edit(&live, u203).expect("known");
+    assert_eq!(known.first_name, "Gam");
+}
+
+#[test]
+fn a_shared_contact_goes_to_every_chosen_chat_with_the_comment() {
+    let _background = crate::window_waits::as_background();
+    let (rt, rpc, mut live) = make_live_session();
+    let user = |bare| from_data_peer(DataPeerId::from_user(DataUserId(bare)));
+    // The number is hidden: there is nothing to share.
+    rt.block_on(async {
+        let mut s = live.runtime().session().write().await;
+        s.user_mut(DataUserId(201)).expect("u201").phone.clear();
+    });
+    assert!(InfoBackend::share_contact(&mut live, user(201), &[user(202)], "").is_err());
+    rt.block_on(async {
+        let mut s = live.runtime().session().write().await;
+        s.user_mut(DataUserId(201)).expect("u201").phone = "9996621234".to_owned();
+    });
+    InfoBackend::share_contact(&mut live, user(201), &[user(202), user(203)], " hi ").expect("ok");
+    let ctor = tl_fns::messages::SendMedia::CONSTRUCTOR_ID;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rpc.recorded_of(ctor).len() < 2 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let sent: Vec<_> = rpc
+        .recorded_of(ctor)
+        .iter()
+        .map(|raw| tl_fns::messages::SendMedia::from_bytes(raw).expect("a request"))
+        .collect();
+    assert_eq!(sent.len(), 2);
+    for request in sent {
+        assert_eq!(request.message, "hi");
+        let tl_enums::InputMedia::Contact(contact) = request.media else {
+            panic!("no contact: {:?}", request.media);
+        };
+        assert_eq!(contact.first_name, "Alpha");
+        assert!(contact.phone_number.ends_with("1234"));
+    }
+}
+
+#[test]
 fn wp66_get_birthdays_filters_self_and_blocked_and_caches_per_day() {
     let _background = crate::window_waits::as_background();
     let (rt, rpc, live) = make_live_session();

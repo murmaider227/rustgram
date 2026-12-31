@@ -26,8 +26,9 @@ pub mod tabbed_selector;
 use std::sync::OnceLock;
 
 use egui::{Color32, Painter, Rect};
+use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
-use tg_ui::tg_style::Icon;
+use tg_ui::tg_style::{Icon, st};
 use tg_ui::tg_theme::{EmbeddedType, Palette as ThemePalette};
 use tg_ui::theme::ThemeManager;
 
@@ -66,6 +67,45 @@ pub(crate) fn paint_helper_icon(
         theme_palette_for_dark(dark),
         color_override,
     )
+}
+
+/// The name of a set over its stickers or emoji in `room`; behind it the badge "edit" when the set
+/// is an own one (`StickersSetFlag::AmCreator`).
+pub(crate) fn paint_set_title(
+    painter: &Painter,
+    at: egui::Pos2,
+    title: &str,
+    room: f32,
+    header_top: f32,
+    is_own: bool,
+    color: Color32,
+) {
+    use egui::Vec2;
+    let skip = st::stickers_featured_unread_skip.scaled() as f32;
+    let layout = |text: String, font: egui::FontId| painter.layout_no_wrap(text, font, color);
+    let badge = is_own.then(|| {
+        let font = font_id_from_style(st::stickers_header_badge_font);
+        layout(tg_lang::tr::lng_stickers_creator_badge(), font)
+    });
+    let taken = badge.as_ref().map_or(0.0, |badge| {
+        badge.size().x + skip + st::stickers_header_badge_font_skip.scaled() as f32
+    });
+    let font = font_id_from_style(st::emoji_pan_header_font);
+    let title = tg_ui::elide::elide_end(painter, title, &font, (room - taken).max(0.0));
+    let title = layout(title, font);
+    let left = at.x + title.size().x + skip;
+    painter.galley(at, title, color);
+    if let Some(badge) = badge {
+        let size = badge.size();
+        let top = header_top + st::stickers_header_badge_font_top.scaled() as f32;
+        let pill = Rect::from_min_size(
+            egui::Pos2::new(left, top),
+            Vec2::new(size.x + size.y, size.y),
+        );
+        let fill = color.gamma_multiply(0.15);
+        painter.rect_filled(pill, size.y / 2.0, fill);
+        painter.galley(pill.min + Vec2::new(size.y / 2.0, 0.0), badge, color);
+    }
 }
 
 /// Builds a stand-in [`tg_app_core::stand_in::theme::Palette`] populated from `ThemeManager`'s Day/Night tokens

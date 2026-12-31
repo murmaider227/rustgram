@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+mod batch;
 mod brush;
 pub mod color;
 mod corner_radius;

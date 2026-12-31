@@ -650,12 +650,39 @@ fn a_click_past_the_reactions_gives_the_keys_back() {
 /// A panel with emoji that is open in the chat goes with the page that covers it.
 #[test]
 fn the_panel_of_the_chat_is_not_over_a_page() {
-    check("the panel and then a page", 1, |app| {
-        let panel = window(app).main_widget_mut().tabbed_panel_mut();
-        panel.show_immediate();
-        frames(app, 4);
-        AppThemesHost::open(&ctx(app), None);
-    });
+    let mut app = app();
+    // In a window for two columns the panel floats over the chat.
+    app.set_size(Vec2::new(860.0, 820.0));
+    frames(&mut app, 4);
+    let panel = window(&mut app).main_widget_mut().tabbed_panel_mut();
+    panel.show_immediate();
+    frames(&mut app, 4);
+    assert!(!window(&mut app).main_widget_mut().tabbed_panel_docked());
+    AppThemesHost::open(&ctx(&app), None);
+    frames(&mut app, 6);
+    assert!(is_over(&app));
+    escape(&mut app);
+    assert!(!is_over(&app) && in_chat(&mut app));
+    let panel = window(&mut app).main_widget_mut().tabbed_panel_mut();
+    assert!(!panel.is_open(), "the panel went with the page");
+}
+
+/// The third column of a wide window has room for one: the emoji take the place of the profile, and
+/// the profile takes theirs (`HistoryWidget::toggleTabbedSelectorMode`).
+#[test]
+fn the_emoji_and_the_profile_take_turns_at_the_side() {
+    let mut app = app();
+    let panel = window(&mut app).main_widget_mut().tabbed_panel_mut();
+    panel.show_immediate();
+    frames(&mut app, 4);
+    assert!(!has_side(&mut app));
+    assert!(window(&mut app).main_widget_mut().tabbed_panel_docked());
+
+    let session = window(&mut app).session_mut().expect("session");
+    session.toggle_peer_info(CHAT);
+    frames(&mut app, 4);
+    assert!(has_side(&mut app));
+    assert!(!window(&mut app).main_widget_mut().tabbed_panel_docked());
 }
 
 /// The search in the column at the side has Escape while it has the keyboard, not while one

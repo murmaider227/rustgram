@@ -30,7 +30,7 @@ use crate::convert::{known_peer_ids, to_data_msg, to_data_peer};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use crate::stats::statistical_graph_from_tl;
-use tg_app_core::history::backend::{PollAttachment, PollOption};
+use tg_app_core::history::backend::PollAttachment;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Default timeout for synchronous poll reload / poll stats RPCs.
@@ -77,33 +77,6 @@ fn poll_hash_cache_for(live: &LiveSession) -> Arc<Mutex<PollHashCache>> {
     created
 }
 
-fn poll_data_to_attachment(poll: &PollData) -> PollAttachment {
-    let options = poll
-        .answers
-        .iter()
-        .map(|ans| {
-            let tally = poll.results.results.iter().find(|r| r.option == ans.option);
-            PollOption {
-                text: ans.text.text.clone(),
-                votes: tally.map_or(0, |t| t.voters.max(0) as u32),
-                chosen: tally.is_some_and(|t| t.chosen),
-                correct: tally.is_some_and(|t| t.correct),
-            }
-        })
-        .collect();
-    PollAttachment {
-        question: poll.question.text.clone(),
-        is_quiz: poll.quiz,
-        is_anonymous: !poll.public_voters,
-        multiple_choice: poll.multiple_choice,
-        closed: poll.closed,
-        options,
-        total_voters: poll.results.total_voters.unwrap_or(0).max(0) as u32,
-        explanation: poll.results.solution.as_ref().map(|s| s.text.clone()),
-        sending: Vec::new(),
-    }
-}
-
 /// Applies a single `UpdateMessagePoll` onto a mutable `PollData` while respecting
 /// `PollResults::min` (`data_poll.cpp:187-235`: when `min == true`, preserve previously
 /// known `chosen` flags on matching options).
@@ -119,6 +92,7 @@ fn apply_tl_poll_update_to_data(
         poll.public_voters = tl_p.public_voters;
         poll.multiple_choice = tl_p.multiple_choice;
         poll.quiz = tl_p.quiz;
+        poll.hides_results = tl_p.hide_results_until_close;
         poll.close_period = tl_p.close_period;
         poll.close_date = tl_p.close_date;
         poll.answers = tl_p
@@ -350,7 +324,9 @@ impl LiveSession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             apply_poll_updates_to_session(&mut s, full_id, &updates, &mut cache_guard);
             s.message(full_id).and_then(|m| match m.media() {
-                Some(MessageMedia::Poll(p)) => Some(poll_data_to_attachment(p)),
+                Some(MessageMedia::Poll(p)) => {
+                    Some(crate::poll_attachment::poll_attachment(&s, p, None))
+                }
                 _ => None,
             })
         });

@@ -275,13 +275,7 @@ impl CallsTopBar {
         // Overlapping speaker avatars (`groupCallTopBarUserpics`: size 28, shift 8).
         let mut x = mute_rect.right() + 14.0;
         for member in group.members.iter().take(3) {
-            paint_peer_avatar(
-                &painter,
-                Pos2::new(x, rect.center().y),
-                12.0,
-                &member.peer,
-                9.5,
-            );
+            paint_peer_avatar(&painter, Pos2::new(x, rect.center().y), 12.0, &member.peer);
             x += 18.0;
         }
 

@@ -11,14 +11,15 @@ use tg_app_core::info::later::LaterJob;
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 
 use crate::info::backend::{
-    CommonGroupEntry, CreateChannelRequest, CreateGroupRequest, DownloadEntry, EmojiUserpicRequest,
-    InfoBackend, InfoPeerKind, InviteImporterInfo, InviteImportersList, InviteLinkInfo,
-    InviteLinkRequest, InviteLinksList, JoinRequestsSummary, LanguageEntry, MediaItem, MemberEntry,
-    MemberRole, OwnershipTransferCheck, OwnershipTransferError, PeerColorSettings, PeerProfile,
-    PeerReactionsConfig, PeerUsername, PeerVerificationStatus, PersonalChannelOption,
-    ProfileBalanceInfo, ProfileMainTab, ProfilePeerGiftsPage, ProfilePhotoRef, ProfileStoriesPage,
-    ProfileStoryAlbum, ReportReason, SavedMusicTrack, SharedMediaCounts, SharedMediaTab,
-    SimilarChannelsResult, TermsOfServiceData, UpdatePeerColorRequest, UpdatePeerInfoRequest,
+    CommonGroupEntry, ContactEdit, ContactToEdit, CreateChannelRequest, CreateGroupRequest,
+    DownloadEntry, EmojiUserpicRequest, InfoBackend, InfoPeerKind, InviteImporterInfo,
+    InviteImportersList, InviteLinkInfo, InviteLinkRequest, InviteLinksList, JoinRequestsSummary,
+    LanguageEntry, MediaItem, MemberEntry, MemberRole, OwnershipTransferCheck,
+    OwnershipTransferError, PeerColorSettings, PeerProfile, PeerReactionsConfig, PeerUsername,
+    PeerVerificationStatus, PersonalChannelOption, ProfileBalanceInfo, ProfileMainTab,
+    ProfilePeerGiftsPage, ProfilePhotoRef, ProfileStoriesPage, ProfileStoryAlbum, ReportReason,
+    SavedMusicTrack, SharedMediaCounts, SharedMediaTab, SimilarChannelsResult, TermsOfServiceData,
+    UpdatePeerColorRequest, UpdatePeerInfoRequest,
 };
 use crate::info::communities_mock::CommunitiesMockStore;
 use crate::info::peer_mgmt_mock::PeerManagementMockStore;
@@ -261,6 +262,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: false,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 4,
                 videos: 0,
                 files: 2,
@@ -325,6 +327,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: false,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 6,
                 videos: 0,
                 files: 4,
@@ -452,6 +455,7 @@ impl MockBackend {
                 bot_reads_all_messages: false,
                 has_mini_app: false,
                 media_counts: SharedMediaCounts {
+                    polls: 0,
                     photos_videos: 2,
                     videos: 0,
                     files: 1,
@@ -506,6 +510,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: true,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 2,
                 videos: 0,
                 files: 3,
@@ -680,6 +685,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: false,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 6,
                 videos: 0,
                 files: 4,
@@ -765,6 +771,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: false,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 4,
                 videos: 0,
                 files: 2,
@@ -819,6 +826,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: false,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 6,
                 videos: 0,
                 files: 3,
@@ -902,6 +910,7 @@ impl MockBackend {
             bot_reads_all_messages: false,
             has_mini_app: false,
             media_counts: SharedMediaCounts {
+                polls: 0,
                 photos_videos: 3,
                 videos: 0,
                 files: 1,
@@ -1109,7 +1118,7 @@ impl MockBackend {
         }
     }
 
-    fn peer_mut(&mut self, peer_id: PeerId) -> Option<&mut PeerProfile> {
+    pub(crate) fn peer_mut(&mut self, peer_id: PeerId) -> Option<&mut PeerProfile> {
         self.peers.iter_mut().find(|p| p.id == peer_id)
     }
 }
@@ -3085,6 +3094,37 @@ impl InfoBackend for MockBackend {
         String,
     > {
         self.peer_mgmt.import_no_paid_messages_token(peer_id, token)
+    }
+
+    fn contact_to_edit(&self, peer_id: PeerId) -> Option<ContactToEdit> {
+        let peer = self.peer_profile(peer_id)?;
+        (peer.kind == InfoPeerKind::User)
+            .then(|| ContactToEdit::of_profile(&peer, self.contact_note(peer_id)))
+    }
+
+    fn save_contact(&mut self, peer_id: PeerId, edit: &ContactEdit) -> Result<(), String> {
+        self.server.refused()?;
+        let peer = self
+            .peer_mut(peer_id)
+            .ok_or_else(|| "Peer not found.".to_owned())?;
+        peer.title = edit.full_name();
+        peer.is_contact = true;
+        if let Some(note) = edit.note.clone() {
+            self.peer_mgmt.update_contact_note(peer_id, note);
+        }
+        Ok(())
+    }
+
+    fn share_contact(
+        &mut self,
+        person: PeerId,
+        targets: &[PeerId],
+        comment: &str,
+    ) -> Result<(), String> {
+        self.server.refused()?;
+        let shared = (person, targets.to_vec(), comment.trim().to_owned());
+        self.peer_mgmt.shared_contacts.push(shared);
+        Ok(())
     }
 
     fn contact_note(&self, peer_id: PeerId) -> Option<tg_text::TextWithEntities> {

@@ -3,6 +3,7 @@
 //! (TGB-2879) and message search results carry their media preview (TGB-2878).
 
 use std::path::PathBuf;
+use tg_app_core::dialogs::removal::{ChatToRemove, ChatsRemoval};
 
 use egui::{Pos2, Vec2};
 use egui_kittest::Harness;
@@ -108,10 +109,19 @@ fn delete_chat_finish_blocks_the_bot_before_deleting() {
     let mut h = build_harness(AppTestState::main_workspace(), SIZE);
     let mock = h.state_mut().controller.mock_session_mut();
     assert!(!mock.is_peer_blocked(bot));
-    tg_app_info::boxes::delete_chat::before_delete_conversation(mock, bot, true, false);
+    let removal = ChatsRemoval {
+        chats: vec![ChatToRemove {
+            peer_id: bot,
+            revoke: false,
+            stop_bot: true,
+            remove_from_folders: false,
+        }],
+        just_clear: true,
+    };
+    removal.now(mock).expect("cleared");
     assert!(mock.is_peer_blocked(bot), "Stop and block bot blocks it");
     // Blocking twice never unblocks (`blockedPeers().block`).
-    tg_app_info::boxes::delete_chat::before_delete_conversation(mock, bot, true, false);
+    removal.now(mock).expect("cleared");
     assert!(mock.is_peer_blocked(bot));
     assert!(
         !mock.folders_including_peer(bot).is_empty(),

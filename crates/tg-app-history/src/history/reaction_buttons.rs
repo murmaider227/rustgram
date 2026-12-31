@@ -201,6 +201,8 @@ pub fn paint_reaction_userpics(
             Vec2::splat(USERPIC_SIZE),
         );
         painter.circle_filled(pic.center(), USERPIC_SIZE * 0.5 + USERPIC_STROKE, bg);
+        // The ring is cut out of the picture along its edge, half of it inside.
+        let pic = pic.shrink(USERPIC_STROKE * 0.75);
         if !tg_ui::userpic_images::paint_userpic_image_in_shape(painter, pic, peer.0) {
             tg_ui::userpic::EmptyUserpic::for_peer(peer.bare(), name, ui_colors)
                 .paint_for_peer(painter, pic, peer.0);

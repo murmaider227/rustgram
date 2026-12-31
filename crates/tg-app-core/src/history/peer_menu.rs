@@ -112,6 +112,28 @@ pub struct PeerMenuCaps {
     pub mute_until: Option<i32>,
     /// The chat's notification sound is off (`NotifySound::none`).
     pub silent: bool,
+    /// Channels are moved between Chats and News (`Api::UsesNewsSubscription`).
+    pub uses_news: bool,
+    /// The account follows the channel in News only (`ChannelData::inNews`).
+    pub in_news: bool,
+    /// The chat may go into the archive or out of it (`Window::CanArchive`).
+    pub can_archive: bool,
+    /// It is there (`Window::IsArchived`).
+    pub archived: bool,
+    /// The channel takes gifts (`ChannelData::stargiftsAvailable`).
+    pub gifts_available: bool,
+}
+
+/// Where a channel the account follows goes (`ApiWrap::moveChannelToNews`, `joinChannel`,
+/// `leaveChannel` in the menus of `HistoryView::ChannelBarButton`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelMove {
+    /// "Remove from Chats": it stays in News.
+    OutOfChats,
+    /// "Add to Chats" for one that is in News.
+    IntoChats,
+    /// "Remove from News": the account leaves it.
+    OutOfNews,
 }
 
 impl PeerMenuCaps {
@@ -135,6 +157,8 @@ impl PeerMenuCaps {
             can_delete_messages: info.can_delete,
             can_create_polls: summary.can_send && kind != PeerMenuKind::User,
             muted: summary.muted,
+            uses_news: kind == PeerMenuKind::Broadcast,
+            can_archive: true,
             ..Self::default()
         }
     }

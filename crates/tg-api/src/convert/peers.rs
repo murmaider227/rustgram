@@ -1456,6 +1456,7 @@ pub fn apply_tl_chat(session: &mut Session, tl_chat: &tl_enums::Chat) -> Option<
             flags.set(ChannelFlags::FORUM, d.forum && d.megagroup);
             flags.set(ChannelFlags::FORUM_TABS, d.forum_tabs);
             flags.set(ChannelFlags::AUTO_TRANSLATION, d.autotranslation);
+            flags.set(ChannelFlags::IN_NEWS, d.in_news && d.broadcast);
             flags.set(ChannelFlags::MONOFORUM, d.monoforum);
             // Match `Data::Session::processChat` + `ChannelData::setMonoforumLink`
             // (`data/data_session.cpp:1219,1240-1242`, `data/data_channel.cpp:369-390`):
@@ -1472,6 +1473,10 @@ pub fn apply_tl_chat(session: &mut Session, tl_chat: &tl_enums::Chat) -> Option<
                 // only updated from non-min channels (`data/data_session.cpp:1106-1237`).
                 ch.date = d.date;
                 flags.set(ChannelFlags::CREATOR, d.creator);
+                if flags.contains(ChannelFlags::LEFT) != d.left {
+                    // Another way in than the one before (`ChatParticipants::requestSelf`).
+                    (ch.joined, ch.joined_known) = (None, false);
+                }
                 flags.set(ChannelFlags::LEFT, d.left);
                 // Match `Data::Session::processChat` (`data/data_session.cpp:1161, 1213-1217`):
                 // do not overwrite `STORIES_HIDDEN` when `stories_hidden_min` is set.

@@ -110,6 +110,7 @@ use tg_app_core::stand_in::types::{
     FolderFilter, MessageItem, MsgId, PeerId, PeerSummary,
 };
 use tg_app_core::stories::backend::StoriesPosting;
+use tg_app_core::user_error::LimitBoxKind;
 
 /// Default timeout for synchronous RPC invocations triggered from UI trait methods.
 pub(crate) const LIVE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -125,6 +126,7 @@ pub(super) struct LiveSessionCache {
     open_histories: HashMap<PeerId, usize>,
     pub(super) proxy_enabled: bool,
     pub(super) archive_collapsed: bool,
+    pub(super) archive_in_main_menu: bool,
     pub(super) phone_hidden: bool,
     pub(super) photo_color_index: Option<u8>,
     pub(super) photo_label: Option<String>,
@@ -139,6 +141,8 @@ pub(super) struct LiveSessionCache {
     pub(crate) dialogs_preload: crate::dialogs_loading::DialogsPreload,
     /// Requests started together for opened chats ([`crate::open_chat_prefetch`]).
     pub(super) open_chat: crate::open_chat_prefetch::OpenChatRequests,
+    /// Channels the server was asked about how the account got in.
+    pub(super) joined_asked: crate::joined_line::JoinedAsked,
     pub(crate) history_loaded_peers: HashSet<DataPeerId>,
     /// Basic groups whose messages the server refused to give.
     pub(crate) refused_groups: HashSet<DataPeerId>,
@@ -246,6 +250,7 @@ impl LiveSessionCache {
             open_histories: HashMap::new(),
             proxy_enabled: false,
             archive_collapsed: false,
+            archive_in_main_menu: false,
             phone_hidden: false,
             photo_color_index: None,
             photo_label: None,
@@ -254,6 +259,7 @@ impl LiveSessionCache {
             main_dialogs_pending: false,
             dialogs_preload: crate::dialogs_loading::DialogsPreload::default(),
             open_chat: crate::open_chat_prefetch::OpenChatRequests::default(),
+            joined_asked: crate::joined_line::JoinedAsked::default(),
             history_loaded_peers: HashSet::new(),
             refused_groups: HashSet::new(),
             history_requests: HashMap::new(),
@@ -452,6 +458,10 @@ pub struct LiveSession {
     /// Files saved, opened or uploaded in the background.
     pub(crate) transfers: crate::transfers::Transfers,
     pub(crate) profile_reads: crate::saved_music::ProfileReads,
+    /// Chats that are gone from the screen and can come back.
+    pub(crate) removals: crate::removal_hold::Removals,
+    /// What the requests of this handle about chats wait for.
+    pub(crate) removal_hold: Option<crate::removal_hold::Hold>,
     /// The upload this handle works for (only in the thread of a transfer).
     pub(crate) upload_watch: Option<crate::transfers::Watch>,
     /// What the payments screen was about when it asked (only in the background).
@@ -505,6 +515,8 @@ impl Clone for LiveSession {
             profile_photos: self.profile_photos.clone(),
             transfers: self.transfers.clone(),
             profile_reads: self.profile_reads.clone(),
+            removals: self.removals.clone(),
+            removal_hold: self.removal_hold.clone(),
             upload_watch: self.upload_watch.clone(),
             payment_targets: self.payment_targets,
             checkout: self.checkout.clone(),
@@ -516,6 +528,12 @@ impl Clone for LiveSession {
 }
 
 impl LiveSession {
+    /// Unread of all chats but `open` ([`crate::convert::app_unread_badge_state_besides`]).
+    #[must_use]
+    pub fn unread_state_besides(&self, open: PeerId) -> UnreadBadgeState {
+        self.read_session(|s| crate::convert::app_unread_badge_state_besides(s, to_data_peer(open)))
+    }
+
     /// Creates a new [`LiveSession`] wrapping a running [`SessionRuntime`].
     #[must_use]
     pub fn new(runtime: Arc<SessionRuntime<ErasedRpcClient>>, session_id: u64) -> Self {
@@ -566,6 +584,8 @@ impl LiveSession {
             profile_photos: crate::profile_photos::ProfilePhotos::default(),
             transfers: crate::transfers::Transfers::default(),
             profile_reads: crate::saved_music::ProfileReads::default(),
+            removals: crate::removal_hold::Removals::default(),
+            removal_hold: None,
             upload_watch: None,
             payment_targets: None,
             checkout: None,
@@ -1560,6 +1580,15 @@ impl LiveSession {
             messages.sort_by_key(|full_id| !full_id.msg.is_server());
             messages.into_iter().find_map(|full_id| {
                 let msg = session.message(full_id)?;
+                if let Some(picture) = crate::convert::page_picture(msg) {
+                    let is_it = match &picture {
+                        MessageMedia::Photo(photo) => photo.id.0 == id.0,
+                        MessageMedia::Document(document) => document.id.0 == id.0,
+                        _ => false,
+                    };
+                    let found = is_it.then(|| message_media_to_location(&picture)).flatten();
+                    return found.map(|loc| (full_id.peer, msg.id, loc));
+                }
                 let media = msg.media()?.shown().into_iter().find(|media| match media {
                     MessageMedia::Photo(p) => p.id.0 == id.0,
                     MessageMedia::Document(d) => d.id.0 == id.0,
@@ -2398,6 +2427,7 @@ impl DialogsBackend for LiveSession {
             let shown = slice.entries.iter().map(|row| to_data_peer(row.peer_id));
             let shown: Vec<DataPeerId> = shown.collect();
             crate::reply_targets::resolve_last_messages(self, &shown);
+            crate::joined_line::ask(self, &shown, false);
         }
         // Scrolled past the loaded chats: like `Widget::setLoadMoreCallback`
         // (`dialogs_widget.cpp:548-561`) ask for the next page of the shown list.
@@ -2534,10 +2564,15 @@ impl DialogsBackend for LiveSession {
             if peers.is_empty() {
                 return None;
             }
-            let preview_titles = peers
+            // `kShowChatNamesCount` in `data/data_folder.cpp`.
+            let shown = &peers[..peers.len().min(8)];
+            let preview_titles = shown
                 .iter()
-                .take(4)
                 .map(|&pid| peer_display_title(s, pid))
+                .collect();
+            let preview_unread = shown
+                .iter()
+                .map(|&pid| s.chat_list_badges_state(pid).unread)
                 .collect();
             // Unread chats, those in pages that are not here too (`Folder::chatListBadgesState`).
             let badges = s.archive().badges_state(s.badge_settings());
@@ -2546,6 +2581,7 @@ impl DialogsBackend for LiveSession {
                 unread_count: badges.unread_counter.max(0) as u32,
                 all_muted: badges.unread_muted,
                 preview_titles,
+                preview_unread,
                 collapsed,
             })
         })
@@ -2561,6 +2597,18 @@ impl DialogsBackend for LiveSession {
     fn set_archive_collapsed(&mut self, collapsed: bool) {
         if let Ok(mut c) = self.cache.lock() {
             c.archive_collapsed = collapsed;
+            c.session_settings_dirty = true;
+        }
+        self.bridge.state().mark_views_changed();
+    }
+
+    fn archive_in_main_menu(&self) -> bool {
+        self.cache.lock().is_ok_and(|c| c.archive_in_main_menu)
+    }
+
+    fn set_archive_in_main_menu(&mut self, in_menu: bool) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.archive_in_main_menu = in_menu;
             c.session_settings_dirty = true;
         }
         self.bridge.state().mark_views_changed();
@@ -2587,11 +2635,36 @@ impl DialogsBackend for LiveSession {
         }
     }
 
+    fn pinned_chats(&self) -> Vec<PeerId> {
+        self.read_session(|s| {
+            let order = s.main_list().pinned().order().iter();
+            let chats = order.filter_map(|key| match key {
+                DialogKey::History(peer) => Some(from_data_peer(*peer)),
+                _ => None,
+            });
+            chats.collect()
+        })
+    }
+
+    fn pin_refusal(&self, chats: &[PeerId], list: DialogListQuery) -> Option<LimitBoxKind> {
+        self.pins_refused(chats, list)
+    }
+
+    fn can_create_folder(&self) -> bool {
+        let limit = if tg_app_core::chat_helpers::backend::ChatHelpersBackend::is_premium(self) {
+            self.config_number("dialog_filters_limit_premium", 30.0)
+        } else {
+            self.config_number("dialog_filters_limit_default", 10.0)
+        };
+        let count = self.read_session(|s| s.filters().list().iter().filter(|f| f.id != 0).count());
+        (count as f64) < limit
+    }
+
     fn toggle_pin(&mut self, peer_id: PeerId, list: DialogListQuery) -> bool {
         let fid = match list {
-            DialogListQuery::Archive => return self.toggle_chat_pin(peer_id, true),
+            DialogListQuery::Archive => return self.toggle_pin_for_wasted(peer_id, true),
             DialogListQuery::Filter(fid) if fid == FilterId::ALL => {
-                return self.toggle_chat_pin(peer_id, false);
+                return self.toggle_pin_for_wasted(peer_id, false);
             }
             DialogListQuery::Filter(fid) => fid,
         };
@@ -2947,6 +3020,18 @@ impl DialogsBackend for LiveSession {
 
     fn delete_chat(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
         self.delete_whole_chat(peer_id, revoke)
+    }
+
+    fn remove_chats_with_undo(
+        &mut self,
+        removal: &tg_app_core::dialogs::removal::ChatsRemoval,
+        hold: std::time::Duration,
+    ) -> Result<(), String> {
+        crate::removal_hold::remove_chats(self, removal, hold)
+    }
+
+    fn finish_removal(&mut self, undo: bool) {
+        self.finish_held_removal(undo);
     }
 
     fn clear_history_for(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
@@ -3376,6 +3461,8 @@ impl HistoryBackend for LiveSession {
         // `Media::Stories::CanPostStory` asks the config too.
         let posting = tg_app_core::stories::backend::StoriesBackend::stories_posting(self);
         caps.can_post_stories &= posting != StoriesPosting::Disabled;
+        caps.uses_news = caps.kind == tg_app_core::history::peer_menu::PeerMenuKind::Broadcast
+            && crate::channel_mgmt::news_available(self);
         Some(caps)
     }
 
@@ -4271,6 +4358,18 @@ impl HistoryBackend for LiveSession {
     fn load_draft(&self, peer_id: PeerId) -> Option<DraftMessage> {
         let data_peer = to_data_peer(peer_id);
         self.read_session(|s| s.history(data_peer).and_then(draft_from_history))
+    }
+
+    fn joined_line(&self, peer_id: PeerId) -> Option<HistoryMessage> {
+        self.read_session(|s| crate::joined_line::message(s, peer_id))
+    }
+
+    fn move_channel(
+        &mut self,
+        peer_id: PeerId,
+        to: tg_app_core::history::peer_menu::ChannelMove,
+    ) -> Result<(), String> {
+        crate::channel_mgmt::move_channel(self, peer_id, to)
     }
 
     fn dismiss_contact_status(&mut self, peer_id: PeerId) {
@@ -7468,6 +7567,62 @@ impl InfoBackend for LiveSession {
         })
     }
 
+    fn profile_offers(&self, peer_id: PeerId) -> tg_app_core::info::backend::ProfileOffers {
+        let mut offers = self.read_session(|s| crate::profile_offers::profile_offers(s, peer_id));
+        // `Media::Stories::CanPostStory` asks the config too.
+        let posting = tg_app_core::stories::backend::StoriesBackend::stories_posting(self);
+        offers.can_add_story &= posting != StoriesPosting::Disabled;
+        offers
+    }
+
+    fn contact_to_edit(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::info::backend::ContactToEdit> {
+        crate::contacts_extras::contact_to_edit(self, peer_id)
+    }
+
+    fn save_contact(
+        &mut self,
+        peer_id: PeerId,
+        edit: &tg_app_core::info::backend::ContactEdit,
+    ) -> Result<(), String> {
+        crate::contacts_extras::save_contact(self, peer_id, edit)
+    }
+
+    fn share_contact(
+        &mut self,
+        person: PeerId,
+        targets: &[PeerId],
+        comment: &str,
+    ) -> Result<(), String> {
+        crate::contacts_extras::share_contact(self, person, targets, comment)
+    }
+
+    fn share_inside(&self, peer: PeerId) -> Option<tg_app_core::info::share_inside::ShareInside> {
+        crate::communities::share_inside(self, peer)
+    }
+
+    fn is_community(&self, peer: PeerId) -> bool {
+        crate::communities::is_community(self, peer)
+    }
+
+    fn share_into_topic(
+        &mut self,
+        peer: PeerId,
+        topic: MsgId,
+        content: &tg_app_core::info::share_inside::ShareContent,
+    ) -> Result<usize, String> {
+        tg_app_core::info::share_inside::share_into_topic(self, peer, topic, content)
+    }
+
+    fn can_share_into(&self, peer_id: PeerId) -> bool {
+        self.read_session(|s| {
+            let other = tg_data::ChatBannedRights::SEND_PLAIN;
+            s.can_send_any_of(to_data_peer(peer_id), other, false)
+        })
+    }
+
     fn contact_note(&self, peer_id: PeerId) -> Option<tg_text::TextWithEntities> {
         crate::contacts_extras::contact_note(self, peer_id)
     }
@@ -8809,8 +8964,10 @@ impl MediaBackend for LiveSession {
             return self.profile_photo_item(item);
         }
         self.read_session(|s| {
-            message_to_viewer_media_items(s, s.message(message_of(item))?)
+            let message = s.message(message_of(item))?;
+            message_to_viewer_media_items(s, message)
                 .into_iter()
+                .chain(crate::convert::page_picture_item(s, message))
                 .find(|found| found.id == item.id)
         })
     }
@@ -8821,6 +8978,16 @@ impl MediaBackend for LiveSession {
             return photos;
         }
         self.read_session(|s| {
+            // The picture of a web page or of a poll has no neighbours.
+            let mut holders = s.messages_with_media(item_id.0).into_iter().peekable();
+            if holders.peek().is_some()
+                && holders.all(|id| {
+                    let message = s.message(id);
+                    message.is_some_and(|m| crate::convert::page_picture(m).is_some())
+                })
+            {
+                return Vec::new();
+            }
             let parts = crate::old_part::parts_of(s, DataPeerId(peer_id));
             // Self-destructing media is never a neighbour (`MediaPhoto::sharedMediaTypes`): it
             // opens alone and counts as viewed then.
@@ -9221,6 +9388,7 @@ fn live_pending_mini_app_urls() -> &'static Mutex<HashMap<(usize, u64), String>>
 
 impl tg_app_core::session_api::AppSession for LiveSession {
     fn prepare_open_chat(&self, peer_id: PeerId) {
+        crate::joined_line::ask(self, &[to_data_peer(peer_id)], true);
         crate::open_chat_prefetch::start(self, to_data_peer(peer_id));
     }
 
@@ -9281,7 +9449,11 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
         self.read_session(|s| {
-            let items = message_to_viewer_media_items(s, s.message(id)?);
+            let message = s.message(id)?;
+            if let Some(picture) = crate::convert::page_picture_item(s, message) {
+                return Some(picture.id);
+            }
+            let items = message_to_viewer_media_items(s, message);
             // Only a paid post has several items in one message.
             let part = if items.len() > 1 { album_index } else { None };
             items.get(part.unwrap_or(0)).map(|item| item.id)

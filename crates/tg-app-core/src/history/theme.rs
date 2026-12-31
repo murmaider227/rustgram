@@ -301,16 +301,23 @@ impl HistoryColors {
     #[must_use]
     pub fn ui_colors(&self) -> HistoryUiColors {
         HistoryUiColors {
-            base: DayPalette::new(),
+            base: day_palette(),
             colors: *self,
         }
     }
 }
 
+/// The day palette under every [`HistoryUiColors`], built once: a painted message asks for its
+/// colours on every frame.
+fn day_palette() -> &'static DayPalette {
+    static PALETTE: std::sync::OnceLock<DayPalette> = std::sync::OnceLock::new();
+    PALETTE.get_or_init(DayPalette::new)
+}
+
 /// Adapter implementing `tg_ui::stand_in::Colors` so `tg-ui` widgets respect Day & Night themes.
 #[derive(Debug, Clone)]
 pub struct HistoryUiColors {
-    base: DayPalette,
+    base: &'static DayPalette,
     colors: HistoryColors,
 }
 

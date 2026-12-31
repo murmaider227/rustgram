@@ -643,6 +643,7 @@ pub fn message_media_from_tl(media: &tl_enums::MessageMedia) -> MessageMedia {
                 multiple_choice: poll.multiple_choice,
                 quiz: poll.quiz,
                 creator: poll.creator,
+                hides_results: poll.hide_results_until_close,
                 close_period: poll.close_period,
                 close_date: poll.close_date,
                 results,

@@ -24,6 +24,7 @@ mod gift_premium;
 pub mod gift_resale;
 mod gift_transfer;
 pub mod giveaways_ui;
+pub mod limit_picture;
 pub use tg_app_core::payments::marketplace_backend;
 pub mod mock;
 pub mod mock_marketplace;
@@ -1764,8 +1765,7 @@ impl AppPaymentsHost {
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen_rect, 1.0);
                 if over.beside(resp.clicked()) && guard.screen_host.may_close() {
                     close_requested = true;
                 }

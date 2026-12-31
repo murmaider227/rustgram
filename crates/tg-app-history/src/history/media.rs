@@ -13,10 +13,8 @@ use egui::{
     Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_history::consts::{
-    HISTORY_POLL_ANSWERS_SKIP, HISTORY_POLL_QUESTION_TOP, HISTORY_POLL_SUBTITLE_SKIP,
-    HISTORY_POLL_TOTAL_VOTES_SKIP, HISTORY_TRANSCRIBE_SIZE, HISTORY_TRANSCRIBE_SKIP,
-    MSG_FILE_LAYOUT, MSG_FILE_THUMB_LAYOUT, MSG_FILE_TOP_MINUS, MSG_PADDING, MSG_WAVEFORM_MAX,
-    MSG_WAVEFORM_MIN,
+    HISTORY_TRANSCRIBE_SIZE, HISTORY_TRANSCRIBE_SKIP, MSG_FILE_LAYOUT, MSG_FILE_THUMB_LAYOUT,
+    MSG_FILE_TOP_MINUS, MSG_PADDING, MSG_WAVEFORM_MAX, MSG_WAVEFORM_MIN,
 };
 use tg_history::{
     BubbleCornerRounding, BubbleRounding, GroupedMediaLayout, MediaLayout, RectParts,
@@ -28,14 +26,15 @@ use tg_ui::painter::image_prepare;
 
 use crate::history::backend::{
     AlbumItem, DocumentAttachment, GameAttachment, GiveawayAttachment, GiveawayResultsAttachment,
-    HistoryMedia, HistoryMessage, PhotoAttachment, PollAttachment, StickerAttachment,
-    StoryAttachment, TranscribeLimitsView, TranscribeUiEntry, VideoAttachment,
-    VideoStreamAttachment, VoiceAttachment, WidgetAttachment,
+    HistoryMedia, HistoryMessage, PhotoAttachment, StickerAttachment, StoryAttachment,
+    TranscribeLimitsView, TranscribeUiEntry, VideoAttachment, VideoStreamAttachment,
+    VoiceAttachment, WidgetAttachment,
 };
 use crate::history::inline_media::{
     HistoryMediaRuntime, LottieFrameState, MSG_FILE_OVER_DURATION_SECS, MediaDownloadAction,
     PhotoLink, is_music_document, paint_music_document_bubble, paint_round_video_inline,
 };
+use crate::history::look;
 use crate::history::photo_frame::{PhotoFit, cover_uv};
 use crate::history::theme::HistoryColors;
 use crate::history::voice_view::{
@@ -511,7 +510,24 @@ fn paint_history_media_internal(
         HistoryMedia::Sticker(sticker) => {
             paint_sticker(ui, msg_id, sticker, rect, assets, runtime, sticker_overlay)
         }
-        HistoryMedia::Poll(poll) => paint_poll(ui, msg_id, poll, rect, outgoing, colors),
+        HistoryMedia::Poll(poll) => {
+            let info_skip = 0.0;
+            let bubble = if outgoing {
+                colors.msg_out_bg
+            } else {
+                colors.msg_in_bg
+            };
+            crate::history::poll_view::PollView::new(
+                ui.painter(),
+                poll,
+                None,
+                rect.width(),
+                true,
+                info_skip,
+                colors,
+            )
+            .show(ui, msg_id, rect.min, None, outgoing, bubble, colors)
+        }
         HistoryMedia::Location(loc) => paint_location(ui, msg_id, loc, rect, colors),
         HistoryMedia::Contact(contact) => paint_contact(ui, msg_id, contact, rect, colors),
         HistoryMedia::RoundVideo(rv) => {
@@ -889,7 +905,7 @@ pub(super) fn paint_preview_photo(
         );
     }
     if let Some(secs) = photo.video_secs.filter(|_| !small) {
-        paint_play_circle(ui.painter(), rect.center(), 24.0);
+        paint_play_circle(ui.painter(), rect.center(), PLAY_RADIUS);
         paint_video_badge(ui.painter(), rect, &format_duration(secs));
     }
 }
@@ -1188,19 +1204,14 @@ fn paint_video_badge(painter: &Painter, rect: Rect, text: &str) {
     );
 }
 
+/// Half of `st::msgFileSize`.
+const PLAY_RADIUS: f32 = 22.0;
+
 fn paint_play_circle(painter: &Painter, center: Pos2, radius: f32) {
-    painter.circle_filled(
-        center,
-        radius,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 124),
-    );
-    let r = radius * 0.42;
-    let pts = vec![
-        Pos2::new(center.x - r * 0.55, center.y - r * 0.88),
-        Pos2::new(center.x + r * 0.95, center.y),
-        Pos2::new(center.x - r * 0.55, center.y + r * 0.88),
-    ];
-    painter.add(Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
+    // `msgDateImgBg` under `historyFileThumbPlay`: the same in day and night.
+    let bg = Color32::from_rgba_unmultiplied(0, 0, 0, 0x54);
+    painter.circle_filled(center, radius, bg);
+    look::paint_play_icon(painter, center, false, Color32::WHITE);
 }
 
 fn paint_video(
@@ -1327,7 +1338,7 @@ fn paint_video(
         let over = f32::from(u8::from(resp.hovered()));
         HistoryMediaRuntime::paint_photo_download(ui.painter(), rect, over);
     } else if !inline_playing && !on_its_way {
-        paint_play_circle(ui.painter(), rect.center(), 24.0);
+        paint_play_circle(ui.painter(), rect.center(), PLAY_RADIUS);
     }
 
     if resp.hovered() || cornered.is_some_and(|c| c.hovered) {
@@ -1726,28 +1737,7 @@ fn paint_voice(
     ui.painter()
         .circle_filled(btn_rect.center(), btn_size * 0.5, active_color);
     let c = btn_rect.center();
-    if is_playing {
-        let bar_w = 3.2;
-        let bar_h = 13.0;
-        ui.painter().rect_filled(
-            Rect::from_center_size(Pos2::new(c.x - 3.5, c.y), Vec2::new(bar_w, bar_h)),
-            CornerRadius::same(1),
-            Color32::WHITE,
-        );
-        ui.painter().rect_filled(
-            Rect::from_center_size(Pos2::new(c.x + 3.5, c.y), Vec2::new(bar_w, bar_h)),
-            CornerRadius::same(1),
-            Color32::WHITE,
-        );
-    } else {
-        let pts = vec![
-            Pos2::new(c.x - 4.0, c.y - 7.5),
-            Pos2::new(c.x + 8.0, c.y),
-            Pos2::new(c.x - 4.0, c.y + 7.5),
-        ];
-        ui.painter()
-            .add(Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
-    }
+    look::paint_play_icon(ui.painter(), c, is_playing, Color32::WHITE);
 
     let btn_resp = ui.interact(
         btn_rect,
@@ -2433,233 +2423,6 @@ fn paint_sticker(
         return sticker.set.map(MediaInteraction::OpenStickerSet);
     }
     None
-}
-
-/// A turning arc in the circle of an answer.
-fn paint_vote_on_its_way(ui: &Ui, center: Pos2, color: Color32) {
-    let turn = (ui.input(|i| i.time) % 1.2 / 1.2) as f32 * std::f32::consts::TAU;
-    let points: Vec<Pos2> = (0..=16)
-        .map(|i| center + 8.0 * Vec2::angled(turn + i as f32 / 16.0 * std::f32::consts::PI))
-        .collect();
-    ui.painter()
-        .add(egui::Shape::line(points, Stroke::new(2.0, color)));
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(33));
-}
-
-fn paint_poll(
-    ui: &mut Ui,
-    msg_id: MsgId,
-    poll: &PollAttachment,
-    rect: Rect,
-    outgoing: bool,
-    colors: &HistoryColors,
-) -> Option<MediaInteraction> {
-    let left = rect.left() + MSG_PADDING.left as f32;
-    let inner_w = (rect.width() - MSG_PADDING.horizontal() as f32).max(80.0);
-    let accent = if outgoing && !colors.is_night {
-        colors.wave_out_active
-    } else {
-        colors.accent
-    };
-    let sub_fg = if outgoing {
-        colors.msg_out_date_fg
-    } else {
-        colors.sub_text_fg
-    };
-
-    let mut y = rect.top() + HISTORY_POLL_QUESTION_TOP as f32;
-
-    // Question
-    let q_galley = ui.painter().layout(
-        poll.question.clone(),
-        FontId::proportional(14.0),
-        colors.bold_fg,
-        inner_w,
-    );
-    let q_h = q_galley.size().y;
-    ui.painter()
-        .galley(Pos2::new(left, y), q_galley, colors.bold_fg);
-    y += q_h + HISTORY_POLL_SUBTITLE_SKIP as f32;
-
-    // Subtitle ("Anonymous Poll" / "Quiz")
-    let subtitle = match (poll.is_quiz, poll.is_anonymous, poll.closed) {
-        (true, _, true) => "Quiz (Closed)",
-        (true, true, false) => "Anonymous Quiz",
-        (true, false, false) => "Quiz",
-        (false, _, true) => "Final Results",
-        (false, true, false) => "Anonymous Poll",
-        (false, false, false) => "Poll",
-    };
-    ui.painter().text(
-        Pos2::new(left, y),
-        Align2::LEFT_TOP,
-        subtitle,
-        FontId::proportional(12.0),
-        sub_fg,
-    );
-    y += 18.0 + HISTORY_POLL_ANSWERS_SKIP as f32;
-
-    let show_results = poll.closed || poll.options.iter().any(|o| o.chosen);
-    let total_votes: u32 = poll.options.iter().map(|o| o.votes).sum::<u32>().max(1);
-    let mut voted_option = None;
-
-    for (idx, opt) in poll.options.iter().enumerate() {
-        let pct = ((f64::from(opt.votes) / f64::from(total_votes)) * 100.0).round() as u32;
-        let text_left = left + 32.0;
-        let text_w = (inner_w - 32.0).max(40.0);
-        let opt_galley = ui.painter().layout(
-            opt.text.clone(),
-            FontId::proportional(13.0),
-            colors.text_fg,
-            text_w,
-        );
-        let row_h = (opt_galley.size().y + 18.0).max(36.0);
-        let row_rect = Rect::from_min_size(Pos2::new(left, y), Vec2::new(inner_w, row_h));
-
-        let resp = ui.interact(
-            row_rect,
-            Id::unique(("tg_poll_opt", msg_id.0, idx)),
-            Sense::click(),
-        );
-        if resp.hovered() && !poll.closed {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter().rect_filled(
-                row_rect,
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18),
-            );
-        }
-
-        // Left column: percentage or radio circle
-        let left_center = Pos2::new(left + 13.0, row_rect.center().y - 2.0);
-        if show_results {
-            ui.painter().text(
-                left_center,
-                Align2::CENTER_CENTER,
-                format!("{pct}%"),
-                FontId::proportional(11.5),
-                if opt.chosen { accent } else { colors.bold_fg },
-            );
-            if opt.chosen {
-                ui.painter().circle_filled(
-                    Pos2::new(left + 13.0, row_rect.bottom() - 8.0),
-                    4.0,
-                    accent,
-                );
-            }
-        } else {
-            ui.painter()
-                .circle_stroke(left_center, 8.0, Stroke::new(1.5, sub_fg));
-            // `Poll::paintRadio` with `_sendingAnimation`: the vote is on its way.
-            if poll.sending.contains(&idx) {
-                paint_vote_on_its_way(ui, left_center, accent);
-            }
-        }
-
-        // Option text
-        ui.painter()
-            .galley(Pos2::new(text_left, y + 5.0), opt_galley, colors.text_fg);
-
-        // Progress bar track
-        let bar_y = row_rect.bottom() - 7.0;
-        let bar_track = Rect::from_min_size(Pos2::new(text_left, bar_y), Vec2::new(text_w, 4.0));
-        ui.painter().rect_filled(
-            bar_track,
-            CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40),
-        );
-        if show_results {
-            let fill_w = (bar_track.width() * (pct as f32 / 100.0)).max(if opt.votes > 0 {
-                6.0
-            } else {
-                0.0
-            });
-            let bar_fill = Rect::from_min_size(bar_track.min, Vec2::new(fill_w, 4.0));
-            ui.painter()
-                .rect_filled(bar_fill, CornerRadius::same(2), accent);
-        }
-
-        // The first answer to a quiz counts (`Poll::sendMultiOptions`, `sendingVotes`).
-        let answered = poll.is_quiz && !poll.sending.is_empty();
-        if resp.clicked() && !poll.closed && !answered {
-            voted_option = Some(idx);
-        }
-
-        y += row_h + 2.0;
-    }
-
-    y += HISTORY_POLL_TOTAL_VOTES_SKIP as f32;
-    let footer = if !poll.is_anonymous && poll.total_voters > 0 {
-        if poll.total_voters == 1 {
-            "1 vote · View results".to_owned()
-        } else {
-            format!("{} votes · View results", poll.total_voters)
-        }
-    } else if poll.total_voters == 1 {
-        "1 vote".to_owned()
-    } else {
-        format!("{} votes", poll.total_voters)
-    };
-    let footer_rect = Rect::from_min_size(Pos2::new(left, y), Vec2::new(inner_w, 18.0));
-    let footer_color = if !poll.is_anonymous && poll.total_voters > 0 {
-        accent
-    } else {
-        sub_fg
-    };
-    ui.painter().text(
-        Pos2::new(left, y),
-        Align2::LEFT_TOP,
-        footer,
-        FontId::proportional(12.0),
-        footer_color,
-    );
-    let mut open_voters = false;
-    if !poll.is_anonymous && poll.total_voters > 0 {
-        let f_resp = ui.interact(
-            footer_rect,
-            Id::unique(("tg_poll_voters_btn", msg_id.0)),
-            Sense::click(),
-        );
-        if f_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if f_resp.on_hover_text("View poll voters").clicked() {
-            open_voters = true;
-        }
-    }
-
-    // Show quiz explanation banner once the user has voted in quiz mode.
-    if poll.is_quiz
-        && show_results
-        && let Some(ref expl) = poll.explanation
-        && !expl.is_empty()
-    {
-        tg_app_core::ui_icons::paint_style_tinted(
-            ui.painter(),
-            Rect::from_center_size(Pos2::new(left + 78.0, y + 6.5), Vec2::splat(13.0)),
-            tg_ui::tg_style::st::menu_icon_info,
-            accent,
-        );
-        ui.painter().text(
-            Pos2::new(left + 88.0, y),
-            Align2::LEFT_TOP,
-            expl,
-            FontId::proportional(11.5),
-            accent,
-        );
-    }
-
-    // Subtle border separator if poll sits inside bubble.
-    let _ = StrokeKind::Inside;
-
-    if open_voters {
-        return Some(MediaInteraction::OpenPollVoters(msg_id));
-    }
-    voted_option.map(|option_index| MediaInteraction::VotePoll {
-        msg_id,
-        option_index,
-    })
 }
 
 fn paint_location(

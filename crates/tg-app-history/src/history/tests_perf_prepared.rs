@@ -318,7 +318,7 @@ fn an_uncounted_change_is_shown_within_a_second() {
 }
 
 /// Input makes the chat read again at once: an action the user takes is read back on the same
-/// and the next frame, whatever the backend does with its version.
+/// and the next frame, whatever the backend does with its version. The wheel is no such action.
 #[test]
 fn input_makes_the_chat_read_again() {
     let ctx = new_context();
@@ -332,11 +332,23 @@ fn input_makes_the_chat_read_again() {
     for step in 0..4 {
         let before = backend.pinned_calls.get();
         let mut input = raw_input(2.0 + step as f64 / 60.0);
-        if step == 1 {
-            input
-                .events
-                .push(egui::Event::PointerMoved(pos2(40.0, 400.0)));
-        }
+        input.events.push(if step == 1 {
+            egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }
+        } else {
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }
+        });
         let mut out = ctx.run_ui(input, |ui| {
             CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 let _ = widget.show_with_backend(
@@ -360,7 +372,7 @@ fn input_makes_the_chat_read_again() {
     assert_eq!(reads[2], 1, "the frame after input reads: {reads:?}");
     assert!(
         reads[0] + reads[3] <= 1,
-        "idle frames keep the result: {reads:?}"
+        "frames that only scroll keep the result: {reads:?}"
     );
 }
 

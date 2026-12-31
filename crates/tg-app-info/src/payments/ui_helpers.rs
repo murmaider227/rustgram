@@ -543,11 +543,6 @@ pub fn paint_avatar(
     initials: &str,
 ) {
     painter.circle_filled(center, radius, bg);
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        initials,
-        FontId::proportional((radius * 0.78).max(10.0)),
-        Color32::WHITE,
-    );
+    let rect = Rect::from_center_size(center, Vec2::splat(2.0 * radius));
+    tg_ui::userpic::paint_initials(painter, rect, initials, Color32::WHITE);
 }

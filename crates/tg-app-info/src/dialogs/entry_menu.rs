@@ -40,7 +40,8 @@ pub enum EntryMenuRow {
     /// Horizontal separator.
     Separator,
     /// `AddSeparatorAndShiftUp`: the full-width `expandedMenuSeparator` band. The menu opens
-    /// shifted up so the middle of this band is at the click point.
+    /// shifted up so the middle of this band is at the click point, when it follows the first row
+    /// ("Open in new window").
     ExpandedSeparator,
 }
 
@@ -151,6 +152,10 @@ pub struct EntryMenu {
 const EXPANDED_SEPARATOR_PADDING: f32 = 4.0;
 const EXPANDED_SEPARATOR_WIDTH: f32 = 6.0;
 
+/// From the pointer to the corner of a menu it opens: the window of the menu starts at the
+/// pointer and has its shadow around it (`PopupMenu::prepareGeometryFor`).
+pub(crate) const CURSOR_SHIFT: Vec2 = Vec2::new(5.0, 2.0);
+
 struct Metrics {
     row_h: f32,
     sep_h: f32,
@@ -195,13 +200,14 @@ fn measure(ctx: &egui::Context, rows: &[EntryMenuRow], style: &PopupMenuStyle) -
     let mut width = menu.width_min;
     let mut y = style.scroll_padding.top;
     let mut top_shift = None;
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         match row {
             EntryMenuRow::Separator => y += sep_h,
             EntryMenuRow::ExpandedSeparator => {
-                top_shift.get_or_insert(
-                    y + EXPANDED_SEPARATOR_PADDING + (EXPANDED_SEPARATOR_WIDTH / 2.0).floor(),
-                );
+                let shifts = index == 1;
+                let middle =
+                    y + EXPANDED_SEPARATOR_PADDING + (EXPANDED_SEPARATOR_WIDTH / 2.0).floor();
+                top_shift = top_shift.or(shifts.then_some(middle));
                 y += 2.0 * EXPANDED_SEPARATOR_PADDING + EXPANDED_SEPARATOR_WIDTH;
             }
             EntryMenuRow::Item(item) => {
@@ -467,6 +473,13 @@ impl EntryMenu {
         self.unshifted = true;
     }
 
+    /// How big the menu with these `rows` is, for one that opens over what was clicked.
+    #[must_use]
+    pub fn size(ctx: &egui::Context, rows: &[EntryMenuRow], style: &PopupMenuStyle) -> Vec2 {
+        let metrics = measure(ctx, rows, style);
+        Vec2::new(metrics.width, metrics.height)
+    }
+
     /// Closes the menu.
     pub fn close(&mut self) {
         self.open = false;
@@ -512,7 +525,7 @@ impl EntryMenu {
         let left = if self.unshifted {
             self.anchor.x - metrics.width
         } else {
-            self.anchor.x
+            self.anchor.x + CURSOR_SHIFT.x
         };
         let pos = Pos2::new(
             left.min(screen.max.x - metrics.width - 4.0)
@@ -521,7 +534,7 @@ impl EntryMenu {
                 - if self.unshifted {
                     0.0
                 } else {
-                    metrics.top_shift
+                    metrics.top_shift - CURSOR_SHIFT.y
                 })
             .min(screen.max.y - metrics.height - 4.0)
             .max(screen.min.y + 4.0),

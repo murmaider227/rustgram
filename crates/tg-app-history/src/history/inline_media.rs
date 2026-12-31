@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Sense, Shape,
-    Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_audio::{
     AudioDataSource, AudioInput, AudioMsgId, AudioResult, AudioType, DocumentId,
@@ -1493,7 +1493,7 @@ impl HistoryMediaRuntime {
         let mut song_entries = Vec::new();
 
         for msg in messages {
-            let Some(ref media) = msg.media else {
+            let Some(media) = super::inner::file_media(msg) else {
                 continue;
             };
             if msg.extra.ttl_seconds.is_some_and(|ttl| ttl > 0) {
@@ -2680,25 +2680,8 @@ pub fn paint_music_document_bubble(
     let c = btn_rect.center();
     if sent {
         paint_cancel_cross(ui.painter(), c, Color32::WHITE);
-    } else if is_playing {
-        ui.painter().rect_filled(
-            Rect::from_center_size(Pos2::new(c.x - 3.6, c.y), Vec2::new(3.2, 13.0)),
-            CornerRadius::same(1),
-            Color32::WHITE,
-        );
-        ui.painter().rect_filled(
-            Rect::from_center_size(Pos2::new(c.x + 3.6, c.y), Vec2::new(3.2, 13.0)),
-            CornerRadius::same(1),
-            Color32::WHITE,
-        );
     } else {
-        let pts = vec![
-            Pos2::new(c.x - 4.0, c.y - 7.5),
-            Pos2::new(c.x + 8.0, c.y),
-            Pos2::new(c.x - 4.0, c.y + 7.5),
-        ];
-        ui.painter()
-            .add(Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
+        crate::history::look::paint_play_icon(ui.painter(), c, is_playing, Color32::WHITE);
     }
 
     let now_secs = ui.input(|i| i.time);

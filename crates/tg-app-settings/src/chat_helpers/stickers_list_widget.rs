@@ -13,7 +13,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Pos2, Rect, ScrollArea, Sense,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
-use tg_chat::stickers::{FAVED_SET_ID, RECENT_SET_ID};
+use tg_chat::stickers::{FAVED_SET_ID, RECENT_SET_ID, StickersSetFlags};
 use tg_chat::{DocumentId, StickerSetId};
 use tg_lang::tr;
 use tg_lottie::{Composition, FrameBuffer, Size as LottieSize, render_composition_into};
@@ -25,9 +25,9 @@ use crate::chat_helpers::backend::{
     StickerMedia,
 };
 use crate::chat_helpers::emoji_list_widget::{
-    EMOJI_FOOTER_HEIGHT, EMOJI_HEADER_HEIGHT, EMOJI_MOOD_GROUPS, MoodIconCache, emoji_list_margin,
-    footer_slot_rect, list_rect_below_search, paint_footer_background, paint_footer_icon,
-    paint_footer_selection, render_tabbed_search, theme_color,
+    EMOJI_FOOTER_HEIGHT, EMOJI_HEADER_HEIGHT, MoodIconCache, emoji_list_margin, footer_slot_rect,
+    list_rect_below_search, paint_footer_background, paint_footer_icon, paint_footer_selection,
+    render_tabbed_search, theme_color,
 };
 use crate::chat_helpers::gift_box_pack::{GiftBoxPack, GiftBoxPackKind};
 use crate::chat_helpers::paint_helper_icon;
@@ -316,7 +316,8 @@ impl StickerMediaCache {
         self.texture_with(ctx, doc_id, time_secs, |id| backend.sticker_media(id))
     }
 
-    fn texture_with(
+    /// [`Self::texture_for_sized`] of a sticker that `fetch` has.
+    pub(super) fn texture_with(
         &mut self,
         ctx: &egui::Context,
         doc_id: DocumentId,
@@ -377,7 +378,8 @@ impl StickerMediaCache {
                 let handle = ctx.load_texture(
                     format!("tg_sticker_static_{}", doc_id.0),
                     img,
-                    TextureOptions::LINEAR,
+                    // 512 px pictures in cells of 68.
+                    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                 );
                 let out = (handle.id(), handle.size_vec2(), false);
                 self.static_textures.insert(doc_id, handle);
@@ -584,10 +586,21 @@ impl StickersListWidget {
         }
     }
 
+    /// The groups right of the search field: those the server has for stickers
+    /// (`TabbedSearchType::Stickers`).
+    pub fn refresh_mood_groups(&mut self, backend: &dyn ChatHelpersBackend, now: f64) {
+        if self
+            .mood_icons
+            .refresh(backend, now, |b| b.sticker_groups())
+        {
+            self.active_group = None;
+        }
+    }
+
     /// Selects (or clears) an emoji group of the search row; stickers are then filtered by
     /// the group's emoji like tdesktop's `TabbedSearch` group buttons.
     pub fn set_active_group(&mut self, group: Option<usize>) {
-        self.active_group = group.filter(|&g| g < EMOJI_MOOD_GROUPS.len());
+        self.active_group = group.filter(|&g| g < self.mood_icons.groups().len());
         self.search_query.clear();
         self.focused_index = None;
         self.clear_remote_search_state();
@@ -612,7 +625,7 @@ impl StickersListWidget {
             return typed.to_owned();
         }
         self.active_group
-            .and_then(|g| EMOJI_MOOD_GROUPS.get(g))
+            .and_then(|g| self.mood_icons.groups().get(g))
             .map(|g| g.icon.to_owned())
             .unwrap_or_default()
     }
@@ -984,6 +997,8 @@ impl StickersListWidget {
                         Frame::NONE
                             .inner_margin(emoji_list_margin())
                             .show(ui, |ui| {
+                                // `enumerateSections`: a set starts where the one before it ends.
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 if !self.effective_query().is_empty() {
                                     let query_trimmed = self.effective_query();
                                     self.sync_remote_search(&query_trimmed, backend);
@@ -1112,6 +1127,7 @@ impl StickersListWidget {
                                                     &sec.title,
                                                     sec.stickers.len(),
                                                     true,
+                                                    false,
                                                     backend,
                                                     palette,
                                                     &mut event,
@@ -1140,6 +1156,7 @@ impl StickersListWidget {
                                             &sec.title,
                                             sec.stickers.len(),
                                             false,
+                                            sec.flags.contains(StickersSetFlags::AM_CREATOR),
                                             backend,
                                             palette,
                                             &mut event,
@@ -1219,6 +1236,7 @@ impl StickersListWidget {
                                                 &sec.title,
                                                 sec.stickers.len(),
                                                 true,
+                                                false,
                                                 backend,
                                                 palette,
                                                 &mut event,
@@ -1313,6 +1331,7 @@ impl StickersListWidget {
         title: &str,
         count: usize,
         is_featured: bool,
+        is_own: bool,
         backend: &mut dyn ChatHelpersBackend,
         palette: &Palette,
         event_out: &mut Option<StickersListEvent>,
@@ -1324,26 +1343,35 @@ impl StickersListWidget {
         let left = (pan.header_left.0 - pan.margin.left.0 - pan.padding.left.0).max(0) as f32;
         let text_top = rect.top() + pan.header_top.0 as f32;
 
-        ui.painter().text(
-            Pos2::new(rect.left() + left, text_top),
-            Align2::LEFT_TOP,
-            title,
-            if is_featured {
-                font_id_from_style(st::stickers_trending_header_font)
-            } else {
-                font_id_from_style(st::emoji_pan_header_font)
-            },
-            if is_featured {
-                theme_color(ui.ctx(), "stickersTrendingHeaderFg", palette.window_bold_fg)
-            } else {
-                theme_color(ui.ctx(), "emojiPanHeaderFg", palette.window_sub_text_fg)
-            },
-        );
-        // `stickerPanRemoveSet` (20 x 20 small close button) right-aligned on the title line.
+        // `removeButtonRect`: `stickerPanRemoveSet`, 20 x 20, at the end of the last column.
+        let columns = Columns::of(width.max(STICKER_CELL_SIZE));
         let remove_rect = Rect::from_min_size(
-            Pos2::new(rect.right() - 20.0, text_top - 3.0),
+            Pos2::new(
+                rect.left() + columns.rows_left + columns.cols as f32 * columns.cell_w - 20.0,
+                rect.top() + ((rect.height() - 20.0) / 2.0).floor(),
+            ),
             Vec2::splat(20.0),
         );
+        let title_at = Pos2::new(rect.left() + left, text_top);
+        if is_featured {
+            ui.painter().text(
+                title_at,
+                Align2::LEFT_TOP,
+                title,
+                font_id_from_style(st::stickers_trending_header_font),
+                theme_color(ui.ctx(), "stickersTrendingHeaderFg", palette.window_bold_fg),
+            );
+        } else {
+            super::paint_set_title(
+                ui.painter(),
+                title_at,
+                title,
+                remove_rect.left() - title_at.x,
+                rect.top(),
+                is_own,
+                theme_color(ui.ctx(), "emojiPanHeaderFg", palette.window_sub_text_fg),
+            );
+        }
 
         if is_featured {
             let installed = backend.is_set_installed(set_id);
@@ -1561,11 +1589,13 @@ impl StickersListWidget {
     ) -> Option<StickersListEvent> {
         let mut chosen = None;
         let avail_w = ui.available_width().max(STICKER_CELL_SIZE);
-        // `StickersListWidget::resizeGetHeight`: as many `stickerPanWidthMin` columns as fit.
-        let cols = ((avail_w / STICKER_CELL_SIZE).floor() as usize).max(1);
+        let Columns {
+            cols,
+            cell_w,
+            rows_left,
+        } = Columns::of(avail_w);
         self.columns = cols;
-        let cell_w = avail_w / cols as f32;
-        let cell_h = STICKER_CELL_SIZE;
+        let cell_h = cell_w;
         let rows = docs.len().div_ceil(cols);
         let total_h = rows as f32 * cell_h;
 
@@ -1589,7 +1619,7 @@ impl StickersListWidget {
                 let item_idx = base_idx + local_i;
                 let cell_rect = Rect::from_min_size(
                     Pos2::new(
-                        grid_rect.left() + col as f32 * cell_w,
+                        grid_rect.left() + rows_left + col as f32 * cell_w,
                         grid_rect.top() + row as f32 * cell_h,
                     ),
                     Vec2::new(cell_w, cell_h),
@@ -1615,7 +1645,8 @@ impl StickersListWidget {
                     );
                 }
 
-                let draw_side = cell_w.min(cell_h) - 12.0;
+                // `boundingBoxSize`.
+                let draw_side = cell_w - 2.0 * st::round_radius_small.0 as f32;
                 let draw_rect = Rect::from_center_size(cell_rect.center(), Vec2::splat(draw_side));
 
                 if let Some((tex_id, tex_size, animated)) =
@@ -1788,6 +1819,35 @@ impl StickersListWidget {
             }
         }
         ui.set_clip_rect(unclipped);
+    }
+}
+
+/// The columns of a list `avail_w` wide (`StickersListWidget::countDesiredHeight`): as many
+/// `stickerPanWidthMin` as fit, square cells in whole pixels, the row in the middle of the panel
+/// with the scroll bar's room at the right.
+struct Columns {
+    cols: usize,
+    cell_w: f32,
+    /// From the left of the list.
+    rows_left: f32,
+}
+
+impl Columns {
+    fn of(avail_w: f32) -> Self {
+        let pan = &st::default_emoji_pan;
+        let inner = avail_w + (pan.padding.left.0 + pan.padding.right.0) as f32;
+        let row_w = inner - (st::sticker_pan_padding.0 - pan.margin.left.0) as f32;
+        let cols = ((row_w / STICKER_CELL_SIZE).floor() as usize).max(1);
+        let cell_w = (row_w / cols as f32).floor();
+        let scroll_w = st::emoji_scroll.width.0 as f32;
+        let full = pan.margin.left.0 as f32 + inner + scroll_w;
+        let used = cols as f32 * cell_w;
+        let rows_right = ((full - used) / 2.0).floor().max(scroll_w);
+        Self {
+            cols,
+            cell_w,
+            rows_left: full - used - rows_right - (pan.margin.left.0 + pan.padding.left.0) as f32,
+        }
     }
 }
 

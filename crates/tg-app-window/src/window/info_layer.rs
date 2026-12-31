@@ -13,10 +13,10 @@ use tg_app_info::info::{InfoWrapEvent, InfoWrapWidget};
 use tg_ui::tg_style::st;
 use tg_ui::theme::Colors;
 
-use crate::window::main_widget::show_info_page;
 use crate::window::main_widget::{
     MainWidgetAction, SETTINGS_LAYER_MIN_WIDTH, SETTINGS_LAYER_WIDTH,
 };
+use crate::window::main_widget::{fit_layer_height, show_info_page};
 use crate::window::section::{InfoTab, SectionMemento, SectionShow};
 use crate::window::session_controller::SessionController;
 
@@ -67,8 +67,23 @@ pub fn render_info_layer(
     actions: &mut Vec<MainWidgetAction>,
 ) {
     let ctx = ui.ctx().clone();
-    let layer = info_layer_rect(body);
+    let full = info_layer_rect(body);
+    let layer = info.page_extent().map_or(full, |page| {
+        fit_layer_height(body, full, page.height, page.scrolled)
+    });
     let radius = st::box_radius.0.clamp(0, 32) as u8;
+    let bottom = if layer.bottom() >= body.bottom() {
+        0
+    } else {
+        radius
+    };
+    let corners = CornerRadius {
+        nw: radius,
+        ne: radius,
+        sw: bottom,
+        se: bottom,
+    };
+    let page = layer.with_max_y(layer.bottom() - f32::from(bottom));
     let area_id = Id::unique("tg_info_layer");
     let mut events = Vec::new();
     let over = tg_ui::over::Over::page(&ctx, "tg_info_layer");
@@ -82,12 +97,10 @@ pub fn render_info_layer(
         .show(&ctx, |ui| {
             ui.set_clip_rect(body);
             let backdrop = ui.interact(body, area_id.with("backdrop"), Sense::click());
-            ui.painter()
-                .rect_filled(body, CornerRadius::ZERO, palette.layer_backdrop);
-            ui.painter()
-                .rect_filled(layer, CornerRadius::same(radius), palette.window_bg);
-            ui.scope_builder(UiBuilder::new().max_rect(layer), |ui| {
-                ui.set_clip_rect(layer);
+            tg_ui::dim::dim(ui.painter(), body, 1.0);
+            ui.painter().rect_filled(layer, corners, palette.window_bg);
+            ui.scope_builder(UiBuilder::new().max_rect(page), |ui| {
+                ui.set_clip_rect(page);
                 events = crate::window::main_widget::show_info_with_sound_toggle(
                     info,
                     peer_id,

@@ -819,15 +819,106 @@ fn birthday_box(
     busy: bool,
     colors: &dyn Colors,
 ) -> (Pressed, Option<BoxClick>) {
-    const NO_YEAR: &str = "—";
     let pressed = saving_box(
         "info_birthday",
         tr::lng_settings_birthday_title(),
         busy,
         true,
     )
-    .left_button(BoxButton::attention(tr::lng_settings_birthday_reset()).enabled(!busy))
-    .show(
+    .left_button(BoxButton::attention(tr::lng_settings_birthday_reset()).enabled(!busy));
+    let pressed = date_box(ctx, pressed, [day, month, year], error, busy, colors);
+    let click = match pressed {
+        Pressed::Button(0) => chosen_date([day, month, year], error).map(Some),
+        // Its left button.
+        Pressed::Button(usize::MAX) => Some(None),
+        _ => None,
+    };
+    (pressed, click.map(BoxClick::Birthday))
+}
+
+/// The date of `EditBirthdayBox` as it is chosen now.
+fn chosen_date(
+    [day, month, year]: [&mut String; 3],
+    error: &mut Option<String>,
+) -> Option<Birthday> {
+    let year = match year.trim() {
+        "" => Some(None),
+        typed => typed.parse().ok().map(Some),
+    };
+    let chosen = (day.trim().parse().ok(), month.trim().parse().ok(), year);
+    if let (Some(day), Some(month), Some(year)) = chosen {
+        Some(Birthday { day, month, year })
+    } else {
+        *error = Some(strings::BIRTHDAY_INVALID_ERROR.to_owned());
+        None
+    }
+}
+
+/// «Suggest Date of Birth» of a person (`EditBirthdayType::Suggest`).
+#[derive(Debug, Clone)]
+pub struct SuggestBirthdayBox {
+    title: String,
+    day: String,
+    month: String,
+    year: String,
+    error: Option<String>,
+}
+
+/// What was answered in a [`SuggestBirthdayBox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestedBirthday {
+    /// Nothing yet.
+    Open,
+    /// The box is closed.
+    Closed,
+    /// This date is suggested.
+    Date(Birthday),
+}
+
+impl SuggestBirthdayBox {
+    /// The box about the person called `name`. It starts with today, without a year.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let today = tg_app_core::dates::local_date(tg_app_core::dates::now_unix());
+        Self {
+            title: tr::lng_suggest_birthday_box_title(name),
+            day: today.day.to_string(),
+            month: today.month.to_string(),
+            year: String::new(),
+            error: None,
+        }
+    }
+
+    /// Draws the box over the window.
+    pub fn show(&mut self, ctx: &Context, colors: &dyn Colors) -> SuggestedBirthday {
+        let suggest = BoxButton::new(tr::lng_suggest_birthday_box_confirm());
+        let look = SettingsBox::new("suggest_birthday", self.title.clone())
+            .button(suggest)
+            .button(BoxButton::new(tr::lng_cancel()));
+        let date = [&mut self.day, &mut self.month, &mut self.year];
+        let pressed = date_box(ctx, look, date, &mut self.error, false, colors);
+        if pressed.closes(1) {
+            return SuggestedBirthday::Closed;
+        }
+        let date = [&mut self.day, &mut self.month, &mut self.year];
+        let chosen = (pressed == Pressed::Button(0))
+            .then(|| chosen_date(date, &mut self.error))
+            .flatten();
+        chosen.map_or(SuggestedBirthday::Open, SuggestedBirthday::Date)
+    }
+}
+
+/// The three lists of `EditBirthdayBox`.
+fn date_box(
+    ctx: &Context,
+    look: SettingsBox<'_>,
+    [day, month, year]: [&mut String; 3],
+    error: &mut Option<String>,
+    busy: bool,
+    colors: &dyn Colors,
+) -> Pressed {
+    const NO_YEAR: &str = "—";
+    look.show(
         ctx,
         colors,
         |_| {},
@@ -861,26 +952,7 @@ fn birthday_box(
             box_error(ui, error.as_deref(), colors);
             ui.add_space(16.0);
         },
-    );
-    let click = match pressed {
-        Pressed::Button(0) => {
-            let year = match year.trim() {
-                "" => Some(None),
-                typed => typed.parse().ok().map(Some),
-            };
-            let chosen = (day.trim().parse().ok(), month.trim().parse().ok(), year);
-            if let (Some(day), Some(month), Some(year)) = chosen {
-                Some(BoxClick::Birthday(Some(Birthday { day, month, year })))
-            } else {
-                *error = Some(strings::BIRTHDAY_INVALID_ERROR.to_owned());
-                None
-            }
-        }
-        // Its left button.
-        Pressed::Button(usize::MAX) => Some(BoxClick::Birthday(None)),
-        _ => None,
-    };
-    (pressed, click)
+    )
 }
 
 fn choice(

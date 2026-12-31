@@ -178,16 +178,34 @@ fn compose_extras_registry() -> &'static Mutex<HashMap<usize, ComposeExtrasState
 fn with_compose_extras<R>(
     live: &LiveSession,
     f: impl FnOnce(&mut ComposeExtrasLiveState) -> R,
-) -> R
-where
-{
-    let key = Arc::as_ptr(live.bridge_state()) as usize;
+) -> R {
+    with_extras_of(live.bridge_state(), f)
+}
+
+/// The quick reaction of the account (`reactions_default` of the server's config,
+/// `Reactions::applyFavorite`).
+pub(crate) fn take_default_reaction(
+    session: &Arc<LiveBridgeState>,
+    reaction: Option<&tl_enums::Reaction>,
+) {
+    let key = reaction.map(tl_reaction_to_display).unwrap_or_default();
+    if !key.is_empty() {
+        with_extras_of(session, |state| state.default_reaction = key);
+        session.notify_ui();
+    }
+}
+
+fn with_extras_of<R>(
+    session: &Arc<LiveBridgeState>,
+    f: impl FnOnce(&mut ComposeExtrasLiveState) -> R,
+) -> R {
+    let key = Arc::as_ptr(session) as usize;
     let mut map = compose_extras_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.retain(|_, entry| entry.owner.strong_count() > 0);
     let entry = map.entry(key).or_insert_with(|| ComposeExtrasStateEntry {
-        owner: Arc::downgrade(live.bridge_state()),
+        owner: Arc::downgrade(session),
         state: ComposeExtrasLiveState::default(),
     });
     f(&mut entry.state)

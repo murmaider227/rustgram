@@ -516,12 +516,7 @@ pub fn execute_workspace_command(
         }
         ShortcutCommand::ArchiveChat => {
             if let Some(pid) = controller.active_focused_peer() {
-                let archived = controller.session_backend_mut().toggle_archive(pid);
-                controller.show_toast(if archived {
-                    "Chat archived."
-                } else {
-                    "Chat unarchived."
-                });
+                controller.toggle_archived(pid);
                 true
             } else {
                 false
@@ -920,8 +915,7 @@ impl IntroProxyModal {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, CornerRadius::ZERO, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(resp.clicked()) {
                     action = Some(IntroProxyAction::Closed);
                 }

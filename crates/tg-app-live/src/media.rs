@@ -290,6 +290,9 @@ pub fn message_media_to_location(media: &MessageMedia) -> Option<ResolvedMediaLo
     match media {
         MessageMedia::Photo(photo) => Some(photo_to_location(photo)),
         MessageMedia::Document(doc) => Some(document_to_location(doc)),
+        MessageMedia::Poll(poll) => {
+            message_media_to_location(&poll.attached_media.as_deref()?.to_media()?)
+        }
         _ => None,
     }
 }
@@ -439,6 +442,11 @@ impl UpdatedFileReferences {
             }
             tl_enums::MessageMedia::WebPage(w) => {
                 self.push_webpage(&w.webpage);
+            }
+            tl_enums::MessageMedia::Poll(poll) => {
+                if let Some(media) = &poll.attached_media {
+                    self.push_message_media(media);
+                }
             }
             tl_enums::MessageMedia::Game(g) => {
                 let tl_enums::Game::Game(game) = &g.game;
@@ -609,6 +617,14 @@ impl UpdatedFileReferences {
                     }
                     MessageMedia::Document(d) => {
                         if let Some(fresh) = self.documents.get(&d.id.0) {
+                            d.file_reference = fresh.clone();
+                        }
+                    }
+                    MessageMedia::Poll(poll) => {
+                        let above = poll.attached_media.as_deref_mut();
+                        if let Some(d) = above.and_then(|above| above.document.as_mut())
+                            && let Some(fresh) = self.documents.get(&d.id.0)
+                        {
                             d.file_reference = fresh.clone();
                         }
                     }
@@ -2487,7 +2503,7 @@ impl<C: RpcClient + Clone + 'static> LiveAudioDataSource<C> {
         block_on_runtime(&self.handle, async move {
             let guard = session.read().await;
             if let Some(msg) = guard.message(target.context_id)
-                && let Some(MessageMedia::Document(doc)) = msg.media()
+                && let Some(doc) = msg.file()
                 && doc.id == target.document_id
             {
                 return Some(document_to_location(doc));
@@ -2495,7 +2511,7 @@ impl<C: RpcClient + Clone + 'static> LiveAudioDataSource<C> {
             // Fallback scan across loaded histories for matching document_id.
             for peer_id in known_peer_ids(&guard) {
                 for msg in stored_messages_ordered(&guard, peer_id) {
-                    if let Some(MessageMedia::Document(doc)) = msg.media()
+                    if let Some(doc) = msg.file()
                         && doc.id == target.document_id
                     {
                         return Some(document_to_location(doc));
@@ -2657,7 +2673,7 @@ impl PlaylistProvider for LivePlaylistProvider {
                     .collect()
             };
             for msg in messages {
-                let Some(MessageMedia::Document(doc)) = msg.media() else {
+                let Some(doc) = msg.file() else {
                     continue;
                 };
                 let matches_type = match audio_type {
@@ -3022,7 +3038,7 @@ fn resolve_listen_document(
         (input, origin, location)
     };
     if let Some(msg) = session.message(track_id.context_id)
-        && let Some(MessageMedia::Document(doc)) = msg.media()
+        && let Some(doc) = msg.file()
         && doc.id == track_id.document_id
     {
         return Some(build(
@@ -3033,7 +3049,7 @@ fn resolve_listen_document(
     }
     for pid in known_peer_ids(session) {
         for msg in stored_messages_ordered(session, pid) {
-            if let Some(MessageMedia::Document(doc)) = msg.media()
+            if let Some(doc) = msg.file()
                 && doc.id == track_id.document_id
             {
                 return Some(build(doc, pid.0, msg.id.0 as i32));

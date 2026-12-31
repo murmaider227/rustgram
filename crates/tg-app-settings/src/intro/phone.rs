@@ -9,15 +9,20 @@ use std::time::Instant;
 
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo,
+    accesskit::Role,
 };
 use tg_lang::{CountriesInstance, tr};
 
 use crate::intro::style::{
-    ACTIVE_LINE_FG, ACTIVE_LINE_FG_ERROR, INTRO_COUNTRY_CODE_WIDTH, INTRO_COUNTRY_WIDTH,
-    INTRO_NEXT_BUTTON_WIDTH, INTRO_PHONE_WIDTH, ShakeAnimation, link_button, primary_intro_button,
+    LabelSide, ShakeAnimation, StepPlace, link_button, next_button, show_step_head, step_error,
+    step_link,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_ui::icons::paint_style_icon;
+use tg_ui::style::{InputFieldStyle, px, resolve_color};
+use tg_ui::tg_style::{DefaultPaletteResolver, st};
+use tg_ui::widgets::input_field::InputField;
 
 /// Maximum local phone tail digits (`kMaxPhoneTailLength` in `special_fields.cpp`).
 const MAX_PHONE_TAIL_LENGTH: usize = 32;
@@ -375,234 +380,99 @@ impl PhoneStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         error_text: &str,
         now: Instant,
         palette: &Palette,
     ) -> Option<PhoneStepAction> {
         let mut action = None;
-        let width = card_width.min(INTRO_COUNTRY_WIDTH);
         let shake_dx = self.shake.offset(now);
         if self.shake.is_animating(now) {
             ui.ctx().request_repaint();
         }
 
-        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            ui.label(
-                RichText::new(tr::lng_phone_title())
-                    .size(18.0)
-                    .strong()
-                    .color(palette.window_bold_fg),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(tr::lng_phone_desc())
-                    .size(13.5)
-                    .color(palette.window_sub_text_fg),
-            );
-            ui.add_space(22.0);
+        show_step_head(
+            ui,
+            place,
+            &tr::lng_phone_title(),
+            &tr::lng_phone_desc(),
+            palette,
+        );
 
-            // Country selector dropdown button (`CountryInput` in `countryinput.cpp`)
-            let (country_rect, country_resp) =
-                ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
-            if country_resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let painter = ui.painter();
-            let flag = CountriesInstance::flag_emoji_by_iso2(&self.selected_iso2);
-            let display = if flag.is_empty() {
-                self.country_display.clone()
+        let country_corner = place.field(st::intro_step_field_top);
+        if self
+            .show_country_field(ui, country_corner, palette)
+            .clicked()
+        {
+            self.picker_open = true;
+            self.picker_query.clear();
+            self.picker_selected = 0;
+            self.focus_picker_search = true;
+        }
+
+        let row = country_corner
+            + Vec2::new(
+                shake_dx,
+                px(st::intro_country.height_min) + px(st::intro_phone_top),
+            );
+        let mut code_draft = self.code_input.clone();
+        let code = show_number_field(
+            ui,
+            "intro_phone_code_field",
+            row,
+            &mut code_draft,
+            &st::intro_country_code,
+            true,
+            false,
+            palette,
+        );
+        code.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr::lng_country_code()));
+        let code_enter = code.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if code_draft != self.code_input {
+            self.on_code_edited(&code_draft);
+        }
+
+        let phone_left = px(st::intro_country.width) - px(st::intro_phone.width);
+        let mut phone_draft = self.phone_input.clone();
+        let phone = show_number_field(
+            ui,
+            "intro_phone_part_field",
+            row + Vec2::new(phone_left, 0.0),
+            &mut phone_draft,
+            &st::intro_phone,
+            false,
+            !error_text.is_empty(),
+            palette,
+        );
+        phone.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr::lng_phone_number()));
+        if self.focus_phone && !self.picker_open {
+            phone.request_focus();
+            self.focus_phone = false;
+        }
+        let phone_enter = phone.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if phone_draft != self.phone_input {
+            self.on_phone_edited(&phone_draft);
+        }
+        self.paint_missing_digits(ui, &phone, palette);
+
+        let error = place.center(st::intro_error_top);
+        step_error(ui, error, LabelSide::Center, error_text, palette);
+
+        let next = next_button(ui, place, &tr::lng_intro_next(), palette);
+        if next.clicked() || phone_enter {
+            action = Some(PhoneStepAction::Submit(self.full_number()));
+        } else if code_enter {
+            if self.calling_code().len() > 1 && self.phone_input.is_empty() {
+                self.focus_phone = true;
             } else {
-                format!("{flag}  {}", self.country_display)
-            };
-            painter.text(
-                Pos2::new(country_rect.left() + 3.0, country_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                display,
-                FontId::proportional(15.5),
-                palette.window_fg,
-            );
-            // Dropdown chevron on the right
-            let chev_center = Pos2::new(country_rect.right() - 12.0, country_rect.center().y);
-            painter.line_segment(
-                [
-                    Pos2::new(chev_center.x - 4.5, chev_center.y - 2.0),
-                    Pos2::new(chev_center.x, chev_center.y + 2.5),
-                ],
-                Stroke::new(1.6, palette.window_sub_text_fg),
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(chev_center.x, chev_center.y + 2.5),
-                    Pos2::new(chev_center.x + 4.5, chev_center.y - 2.0),
-                ],
-                Stroke::new(1.6, palette.window_sub_text_fg),
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(country_rect.left(), country_rect.bottom() - 1.0),
-                    Pos2::new(country_rect.right(), country_rect.bottom() - 1.0),
-                ],
-                Stroke::new(1.0, palette.divider),
-            );
-            if country_resp.clicked() {
-                self.picker_open = true;
-                self.picker_query.clear();
-                self.picker_selected = 0;
-                self.focus_picker_search = true;
-            }
-
-            ui.add_space(10.0);
-
-            // Row: Country Code (`64px`) + gap (`11px`) + Formatted Phone (`225px`)
-            let code_w = INTRO_COUNTRY_CODE_WIDTH.min(width * 0.24);
-            let gap = (width - code_w - INTRO_PHONE_WIDTH).clamp(8.0, 14.0);
-            let phone_w = (width - code_w - gap).max(120.0);
-            let row_top = ui.cursor().min;
-            ui.allocate_space(Vec2::new(width, 40.0));
-
-            let code_rect = Rect::from_min_size(
-                Pos2::new(row_top.x + shake_dx, row_top.y),
-                Vec2::new(code_w, 38.0),
-            );
-            let phone_rect = Rect::from_min_size(
-                Pos2::new(row_top.x + code_w + gap + shake_dx, row_top.y),
-                Vec2::new(phone_w, 38.0),
-            );
-
-            // Code input
-            let mut code_draft = self.code_input.clone();
-            let mut code_focused = false;
-            let mut code_enter = false;
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(code_rect.shrink2(Vec2::new(2.0, 6.0))),
-                |ui| {
-                    let resp = ui.add_sized(
-                        Vec2::new(code_w - 4.0, 26.0),
-                        TextEdit::singleline(&mut code_draft)
-                            .id_salt("intro_phone_code_field")
-                            .frame(Frame::NONE)
-                            .font(FontId::proportional(15.5))
-                            .text_color(palette.window_fg),
-                    );
-                    code_focused = resp.has_focus();
-                    code_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                },
-            );
-            if code_draft != self.code_input {
-                self.on_code_edited(&code_draft);
-            }
-
-            // Phone part input + additional `−` placeholder overlay
-            let mut phone_draft = self.phone_input.clone();
-            let mut phone_focused = false;
-            let mut phone_enter = false;
-            let phone_inner = phone_rect.shrink2(Vec2::new(6.0, 6.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(phone_inner), |ui| {
-                let placeholder_str = if self.additional_placeholder.is_empty() {
-                    tr::lng_phone_number()
-                } else {
-                    self.additional_placeholder.clone()
-                };
-                let resp = ui.add_sized(
-                    phone_inner.size(),
-                    TextEdit::singleline(&mut phone_draft)
-                        .id_salt("intro_phone_part_field")
-                        .frame(Frame::NONE)
-                        .font(FontId::proportional(15.5))
-                        .text_color(palette.window_fg)
-                        .hint_text(
-                            RichText::new(placeholder_str)
-                                .size(15.5)
-                                .color(palette.window_sub_text_fg),
-                        ),
-                );
-                if self.focus_phone && !self.picker_open {
-                    resp.request_focus();
-                    self.focus_phone = false;
-                }
-                phone_focused = resp.has_focus();
-                phone_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            });
-            if phone_draft != self.phone_input {
-                self.on_phone_edited(&phone_draft);
-            }
-
-            // Paint underlines for code & phone fields
-            let has_err = !error_text.is_empty();
-            let (code_col, code_w_stroke) = if code_focused {
-                (ACTIVE_LINE_FG, 2.0)
-            } else {
-                (palette.divider, 1.0)
-            };
-            let (phone_col, phone_w_stroke) = if has_err {
-                (ACTIVE_LINE_FG_ERROR, 2.0)
-            } else if phone_focused {
-                (ACTIVE_LINE_FG, 2.0)
-            } else {
-                (palette.divider, 1.0)
-            };
-            ui.painter().line_segment(
-                [
-                    Pos2::new(code_rect.left(), code_rect.bottom() - 2.0),
-                    Pos2::new(code_rect.right(), code_rect.bottom() - 2.0),
-                ],
-                Stroke::new(code_w_stroke, code_col),
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(phone_rect.left(), phone_rect.bottom() - 2.0),
-                    Pos2::new(phone_rect.right(), phone_rect.bottom() - 2.0),
-                ],
-                Stroke::new(phone_w_stroke, phone_col),
-            );
-
-            // Centered error slot (`setErrorCentered(true)` in `intro_phone.cpp:98`)
-            ui.add_space(14.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 22.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    if !error_text.is_empty() {
-                        ui.label(
-                            RichText::new(error_text)
-                                .size(12.5)
-                                .color(palette.attention_fg),
-                        );
-                    }
-                },
-            );
-            ui.add_space(10.0);
-
-            // Next button (`tr::lng_intro_next()`)
-            let next_btn = primary_intro_button(
-                ui,
-                width.min(INTRO_NEXT_BUTTON_WIDTH),
-                &tr::lng_intro_next(),
-                palette,
-            );
-            if next_btn.clicked() || phone_enter {
                 action = Some(PhoneStepAction::Submit(self.full_number()));
-            } else if code_enter {
-                if self.calling_code().len() > 1 && self.phone_input.is_empty() {
-                    self.focus_phone = true;
-                } else {
-                    action = Some(PhoneStepAction::Submit(self.full_number()));
-                }
             }
+        }
 
-            // "Quick log in using QR code" link (`PhoneWidget::setupQrLogin`)
-            ui.add_space(22.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 24.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    if link_button(ui, &tr::lng_phone_to_qr(), palette).clicked() {
-                        action = Some(PhoneStepAction::SwitchToQr);
-                    }
-                },
-            );
-        });
+        let link = place.center(st::intro_qr_login_link_top);
+        if step_link(ui, link, LabelSide::Center, &tr::lng_phone_to_qr(), palette).clicked() {
+            action = Some(PhoneStepAction::SwitchToQr);
+        }
 
         // Country Picker Box modal overlay (`CountrySelectBox`)
         if self.picker_open {
@@ -639,6 +509,66 @@ impl PhoneStepState {
         action
     }
 
+    /// The field that opens the list of countries (`CountryInput::paintEvent`).
+    fn show_country_field(&self, ui: &mut Ui, corner: Pos2, palette: &Palette) -> Response {
+        let style = InputFieldStyle::from_tg(&st::intro_country, palette);
+        let size = Vec2::new(px(st::intro_country.width), style.height_min);
+        let rect = Rect::from_min_size(corner, size);
+        let id = ui.scope_id().with("intro_country_field");
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let name = &self.country_display;
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+
+        let line_top = Pos2::new(rect.left(), rect.bottom() - style.border);
+        let line = Rect::from_min_max(line_top, rect.max);
+        let painter = ui.painter();
+        painter.rect_filled(line, CornerRadius::ZERO, style.border_fg);
+        let icon = st::intro_country_icon;
+        if let Ok(icon_size) = icon.scaled_size() {
+            let icon_size = Vec2::new(icon_size.width as f32, icon_size.height as f32);
+            let position = st::intro_country_icon_position;
+            let icon_corner = Pos2::new(
+                rect.right() - icon_size.x - px(position.x),
+                rect.top() + px(position.y),
+            );
+            let place = Rect::from_min_size(icon_corner, icon_size);
+            let color = resolve_color(tg_ui::tg_style::ColorRef::new("menuIconFg"), palette);
+            paint_style_icon(painter, place, icon, &DefaultPaletteResolver, Some(color));
+        }
+        let text = painter.layout_no_wrap(name.clone(), style.style.font.font_id(), style.text_fg);
+        let text_corner = rect.min + Vec2::new(style.text_margins.left, style.text_margins.top);
+        let clip = rect.shrink2(Vec2::new(style.text_margins.right, 0.0));
+        painter
+            .with_clip_rect(clip)
+            .galley(text_corner, text, style.text_fg);
+        response
+    }
+
+    /// The digits still to type, as dashes after the typed ones
+    /// (`PhonePartInput::paintAdditionalPlaceholder`).
+    fn paint_missing_digits(&self, ui: &Ui, field: &Response, palette: &Palette) {
+        let typed = self.phone_input.chars().count();
+        let missing: String = self.additional_placeholder.chars().skip(typed).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let style = InputFieldStyle::from_tg(&st::intro_phone, palette);
+        let font = style.style.font.font_id();
+        let painter = ui.painter_at(field.rect);
+        let typed = self.phone_input.clone();
+        let typed = painter.layout_no_wrap(typed, font.clone(), style.text_fg);
+        let corner = field.rect.min + Vec2::new(typed.size().x, 0.0);
+        painter.text(
+            corner,
+            egui::Align2::LEFT_TOP,
+            missing,
+            font,
+            style.placeholder_fg,
+        );
+    }
+
     fn show_country_picker_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
         let over = tg_ui::over::Over::page(ctx, "intro_country_picker");
         let screen = ctx.content_rect();
@@ -647,8 +577,7 @@ impl PhoneStepState {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, 0.0, palette.layer_backdrop);
+                tg_ui::dim::dim(ui.painter(), screen, 1.0);
                 if over.beside(bg_resp.clicked()) {
                     self.picker_open = false;
                 }
@@ -810,6 +739,40 @@ impl PhoneStepState {
     }
 }
 
+/// A field of the number. Its line is in the middle of the margins, as in a `QLineEdit`.
+#[allow(clippy::too_many_arguments)]
+fn show_number_field(
+    ui: &mut Ui,
+    id: &str,
+    corner: Pos2,
+    value: &mut String,
+    style_st: &'static tg_ui::tg_style::structs::InputField,
+    is_centered: bool,
+    has_error: bool,
+    palette: &Palette,
+) -> Response {
+    let mut style = InputFieldStyle::from_tg(style_st, palette);
+    let width = px(style_st.width);
+    let font = style.style.font;
+    let text = ui
+        .painter()
+        .layout_no_wrap(value.clone(), font.font_id(), style.text_fg);
+    let free = style.height_min - style.text_margins.vertical() - text.size().y;
+    style.text_margins.top += (free / 2.0).max(0.0).round();
+    if is_centered {
+        style.text_margins.left = ((width - text.size().x) / 2.0).max(0.0).floor();
+        style.text_margins.right = 0.0;
+    }
+    let rect = Rect::from_min_size(corner, Vec2::new(width, style.height_min));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        InputField::single_line(id, value, "", style)
+            .error(has_error)
+            .width(width)
+            .show(ui)
+    })
+    .inner
+}
+
 fn build_picker_entries(countries: &CountriesInstance) -> Vec<CountryPickerEntry> {
     let mut entries = Vec::with_capacity(countries.list().len());
     for info in countries.list() {
@@ -844,8 +807,7 @@ pub(crate) fn show_simple_inform_modal(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, palette.layer_backdrop);
+            tg_ui::dim::dim(ui.painter(), screen, 1.0);
             if over.beside(resp.clicked()) {
                 dismissed = true;
             }

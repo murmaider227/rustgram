@@ -16,7 +16,7 @@ use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::labels::divider_bar;
 
 use crate::info::actions::{INFO_SECTION_SKIP, ProfileActionsView};
-use crate::info::backend::{InfoBackend, STILL_LOADING};
+use crate::info::backend::{InfoBackend, STILL_LOADING, SharedMediaCounts};
 use crate::info::story_grid::{centered_note, list_note};
 use crate::info::wrap_widget::{InfoWrapEvent, InfoWrapWidget};
 
@@ -51,11 +51,16 @@ impl InfoWrapWidget {
         let chats = backend.saved_chats(peer_id);
         let query = query.trim().to_lowercase();
         if query.is_empty() {
-            ui.add_space(INFO_SECTION_SKIP);
             let mut action = None;
-            let has_media = backend.peer_profile(peer_id).is_some_and(|peer| {
-                ProfileActionsView::show_media_counts(ui, &peer, colors, &mut action)
-            });
+            // Without media the rows are hidden with the skips around them (`MultiSlideTracker`).
+            let peer = backend.peer_profile(peer_id);
+            let has_media = peer
+                .as_ref()
+                .is_some_and(|peer| peer.media_counts != SharedMediaCounts::default());
+            if let Some(peer) = peer.filter(|_| has_media) {
+                ui.add_space(INFO_SECTION_SKIP);
+                ProfileActionsView::show_media_counts(ui, &peer, colors, &mut action);
+            }
             if let Some(action) = action
                 && let Some(peer) = backend.peer_profile(peer_id)
             {
@@ -70,9 +75,8 @@ impl InfoWrapWidget {
             } else if has_media {
                 ui.add_space(INFO_SECTION_SKIP);
             }
-            if has_media || !tags.is_empty() {
-                divider_bar(ui, 8.0, colors);
-            }
+            divider_bar(ui, 8.0, colors);
+            ui.add_space(INFO_SECTION_SKIP);
         }
         let fits = |chat: &&SavedChatRow| {
             query.is_empty()
@@ -174,6 +178,20 @@ fn show_tags(ui: &mut Ui, tags: &[SavedTag], colors: &dyn Colors) -> Option<Stri
     clicked
 }
 
+/// `EmptyUserpic::PaintMyNotes`.
+fn paint_my_notes(ui: &Ui, photo: Rect, colors: &dyn Colors) {
+    let top = colors.color("historyPeerSavedMessagesBg");
+    let bottom = colors.color("historyPeerSavedMessagesBg2");
+    tg_ui::userpic::paint_vertical_gradient_circle(ui.painter(), photo, top, bottom);
+    tg_ui::icons::paint_style_icon(
+        ui.painter(),
+        photo,
+        st::dialogs_my_notes_userpic,
+        &tg_ui::theme::ColorsResolver(colors),
+        Some(egui::Color32::WHITE),
+    );
+}
+
 /// One saved chat (`Dialogs::Ui::RowPainter` of a sublist). Returns whether it was clicked.
 fn chat_row(ui: &mut Ui, chat: &SavedChatRow, colors: &dyn Colors) -> bool {
     let size = Vec2::new(ui.available_width(), ROW_HEIGHT);
@@ -194,7 +212,7 @@ fn chat_row(ui: &mut Ui, chat: &SavedChatRow, colors: &dyn Colors) -> bool {
     }
     let photo = Rect::from_min_size(rect.min + Vec2::new(10.0, 8.0), Vec2::splat(PHOTO));
     if chat.is_my_notes {
-        EmptyUserpic::paint_saved_messages(ui.painter(), photo, colors);
+        paint_my_notes(ui, photo, colors);
     } else {
         let index = (chat.peer_id.bare() % 7) as u8;
         EmptyUserpic::for_color_index(index, &title, colors).paint_circle_or_photo(
@@ -232,7 +250,7 @@ fn chat_row(ui: &mut Ui, chat: &SavedChatRow, colors: &dyn Colors) -> bool {
     let preview_ink = colors.color("dialogsTextFg");
     let pin = if chat.is_pinned { 24.0 } else { 0.0 };
     let preview = chat.preview.replace('\n', " ");
-    text(line(32.0, right - pin), &preview, preview_font, preview_ink);
+    text(line(34.0, right - pin), &preview, preview_font, preview_ink);
     if chat.is_pinned {
         let area =
             Rect::from_center_size(Pos2::new(right - 8.0, rect.top() + 42.0), Vec2::splat(18.0));

@@ -21,7 +21,7 @@ use tg_app::chat_helpers::emoji_list_widget::{
 use tg_app::chat_helpers::mock::MockChatHelpersBackend;
 use tg_app::dialogs::backend::{DialogListQuery, DialogsBackend};
 use tg_app::dialogs::inner::dialog_context_menu_items;
-use tg_app::info::backend::InfoBackend;
+use tg_app::info::backend::{InfoBackend, ProfileOffers};
 use tg_app::info::cover::{CoverButton, cover_buttons};
 use tg_app::info::mock::{MockBackend, mock_peers};
 use tg_app::media::overlay::{MediaOverlayWidget, default_save_directory};
@@ -212,20 +212,26 @@ fn wp76_profile_cover_buttons_follow_tdesktop() {
         .peer_profile(mock_peers::USER_MIRA)
         .expect("user profile");
     assert_eq!(
-        cover_buttons(&user, false),
-        vec![CoverButton::Message, CoverButton::Mute, CoverButton::Call],
-        "full profile: Message, Mute, Call (max three)"
+        cover_buttons(&user, &ProfileOffers::of_kind(user.kind), true, false),
+        vec![
+            CoverButton::Message,
+            CoverButton::Mute,
+            CoverButton::Call,
+            CoverButton::More
+        ],
+        "full profile: Message, Mute, Call (max three) and More"
     );
     assert_eq!(
-        cover_buttons(&user, true),
+        cover_buttons(&user, &ProfileOffers::of_kind(user.kind), true, true),
         vec![CoverButton::Message, CoverButton::Mute, CoverButton::Gift],
-        "side column never shows Call (`!isSide`)"
+        "side column never shows Call or More (`!isSide`)"
     );
     let bot = backend
         .peer_profile(mock_peers::BOT_BUILD)
         .expect("bot profile");
     assert!(
-        !cover_buttons(&bot, false).contains(&CoverButton::Call),
+        !cover_buttons(&bot, &ProfileOffers::of_kind(bot.kind), true, false)
+            .contains(&CoverButton::Call),
         "bots cannot be called"
     );
 }

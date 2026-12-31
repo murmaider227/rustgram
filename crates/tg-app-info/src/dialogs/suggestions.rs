@@ -9,16 +9,23 @@
 //!   `suggestion_unreviewed_auth.cpp`.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, CursorIcon, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use tg_history::elide_text_right;
+use egui::text::LayoutJob;
+use egui::{
+    Color32, CornerRadius, CursorIcon, Galley, Key, Painter, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
+};
+use tg_ui::effects::ripple::{RippleMask, update_and_paint_ripple};
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::icons::paint_style_icon;
+use tg_ui::painter::BoxShadow;
+use tg_ui::style::{BoxShadowStyle, RippleAnimationStyle};
 use tg_ui::tg_style::st;
 use tg_ui::theme::Colors;
-use tg_ui::userpic::userpic_colors;
+use tg_ui::userpic::EmptyUserpic;
 
-use crate::dialogs::layout::{DialogColors, measure_text_i32};
+use crate::dialogs::layout::{DialogColors, paint_text_from_top};
+use crate::dialogs::widget::icon_button_at;
 use tg_app_core::core_types::dto::contacts_extras::ContactBirthdayEntry;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::PeerId;
@@ -185,57 +192,63 @@ impl PromoSuggestionsState {
 /// to structured [`PromoSuggestion`] entries.
 #[must_use]
 pub fn suggestion_from_server_key(key: &str, peer_id: Option<PeerId>) -> Option<PromoSuggestion> {
+    // The server's other keys ("VALIDATE_PHONE_NUMBER", "AUTOARCHIVE_POPULAR") have their places
+    // in the settings; the chat list has no card for them (`dialogs/suggestions/`).
     let (priority, kind, title, description) = match key {
         "USERPIC_SETUP" => (
             SuggestionPriority::UserpicSetup,
             PromoSuggestionKind::UserpicSetup,
-            "Add a Profile Photo",
-            "Make it easier for friends to recognize you.",
+            tg_lang::tr::lng_dialogs_suggestions_userpics_title(),
+            tg_lang::tr::lng_dialogs_suggestions_userpics_about(),
         ),
-        "PREMIUM_ANNUAL" | "PREMIUM_UPGRADE" | "PREMIUM_RESTORE" => (
+        // The title names a discount that is not known here.
+        "PREMIUM_ANNUAL" => (
             SuggestionPriority::PremiumOffer,
             PromoSuggestionKind::PremiumOffer,
-            "Telegram Premium",
-            "Unlock double limits, faster downloads, and more.",
+            "Telegram Premium".to_owned(),
+            tg_lang::tr::lng_dialogs_suggestions_premium_annual_about(),
+        ),
+        "PREMIUM_UPGRADE" => (
+            SuggestionPriority::PremiumOffer,
+            PromoSuggestionKind::PremiumOffer,
+            "Telegram Premium".to_owned(),
+            tg_lang::tr::lng_dialogs_suggestions_premium_upgrade_about(),
+        ),
+        "PREMIUM_RESTORE" => (
+            SuggestionPriority::PremiumOffer,
+            PromoSuggestionKind::PremiumOffer,
+            "Telegram Premium".to_owned(),
+            tg_lang::tr::lng_dialogs_suggestions_premium_restore_about(),
         ),
         "BIRTHDAY_SETUP" => (
             SuggestionPriority::BirthdaySetup,
             PromoSuggestionKind::BirthdaySetup,
-            "Add Your Birthday",
-            "Let your contacts know when to congratulate you.",
+            tg_lang::tr::lng_dialogs_suggestions_birthday_title(),
+            tg_lang::tr::lng_dialogs_suggestions_birthday_about(),
         ),
         "BIRTHDAY_CONTACTS_TODAY" => (
             SuggestionPriority::BirthdayContacts,
             PromoSuggestionKind::BirthdayContacts,
-            "Contact Birthday Today",
-            "Send a gift or wish them a happy birthday.",
+            "Contact Birthday Today".to_owned(),
+            tg_lang::tr::lng_dialogs_suggestions_birthday_contacts_about(),
         ),
         "STARS_SUBSCRIPTION_LOW_BALANCE" => (
             SuggestionPriority::LowCreditsSubs,
             PromoSuggestionKind::LowCreditsSubs,
-            "Low Telegram Stars Balance",
-            "Top up your Stars to keep subscriptions active.",
+            "Low Telegram Stars Balance".to_owned(),
+            tg_lang::tr::lng_dialogs_suggestions_credits_sub_low_about(),
         ),
         "PREMIUM_GRACE" => (
             SuggestionPriority::PremiumGrace,
             PromoSuggestionKind::PremiumGrace,
-            "Premium Subscription Expiring",
-            "Update your payment method to keep Premium.",
+            tg_lang::tr::lng_dialogs_suggestions_premium_grace_title(),
+            tg_lang::tr::lng_dialogs_suggestions_premium_grace_about(),
         ),
         "GIFT_AUCTIONS" => (
             SuggestionPriority::GiftAuctions,
             PromoSuggestionKind::GiftAuctions,
-            "Active Gift Auctions",
-            "Check your bids on limited Star Gifts.",
-        ),
-        "AUTOARCHIVE_POPULAR"
-        | "VALIDATE_PASSWORD"
-        | "VALIDATE_PHONE_NUMBER"
-        | "UNREVIEWED_AUTH" => (
-            SuggestionPriority::UnreviewedAuth,
-            PromoSuggestionKind::UnreviewedAuth,
-            "Security Check",
-            "Review your account security and active logins.",
+            "Active Gift Auctions".to_owned(),
+            "Check your bids on limited Star Gifts.".to_owned(),
         ),
         _ => return None,
     };
@@ -244,167 +257,309 @@ pub fn suggestion_from_server_key(key: &str, peer_id: Option<PeerId>) -> Option<
         key: key.to_owned(),
         priority,
         kind,
-        title: title.to_owned(),
-        description: description.to_owned(),
+        title,
+        description,
         peer_id,
         dismissible: true,
     })
 }
 
-/// Renders the active top-bar promo suggestion banner above the dialogs list.
+/// How the card is laid out in a column `width` wide (`TopBarSuggestionContent::draw`,
+/// `fullHeightFor` in `dialogs/ui/dialogs_top_bar_suggestion_content.cpp`).
+struct CardLayout {
+    title: Arc<Galley>,
+    about: Arc<Galley>,
+    /// Left of the texts, from the left of the column.
+    text_left: f32,
+    title_top: f32,
+    about_top: f32,
+    height: f32,
+}
+
+/// Contacts with a birthday today that get a userpic on the card.
+const MAX_CARD_USERPICS: usize = 3;
+
+/// Height of a line of `size` px Open Sans (`style::font::height`).
+fn font_height(font: tg_ui::tg_style::Font) -> f32 {
+    (font.scaled_size() as f32 * 1.3618).round()
+}
+
+fn card_userpics(active: &PromoSuggestion, state: &PromoSuggestionsState) -> usize {
+    if active.kind == PromoSuggestionKind::BirthdayContacts {
+        state.today_birthdays().len().min(MAX_CARD_USERPICS)
+    } else {
+        0
+    }
+}
+
+fn card_layout(
+    painter: &Painter,
+    state: &PromoSuggestionsState,
+    active: &PromoSuggestion,
+    width: f32,
+    colors: &DialogColors<'_>,
+) -> CardLayout {
+    let margins = st::dialogs_top_bar_suggestion_margins;
+    let pad = st::msg_reply_padding.top.0 as f32;
+    let userpics = card_userpics(active, state);
+    let left_padding = if userpics > 0 {
+        let style = &st::dialogs_top_bar_suggestion_userpics;
+        let strip = style.size.0 + (userpics as i32 - 1) * (style.size.0 - style.shift.0);
+        (2 * st::dialogs_top_bar_suggestion_icon_padding.0 + strip) as f32
+    } else {
+        st::dialogs_top_bar_left_padding.0 as f32
+    };
+    let close = if active.dismissible {
+        st::dialogs_cancel_search_in_peer.width.0 as f32
+    } else {
+        0.0
+    };
+    let text_left = margins.left.0 as f32 + left_padding;
+    let available = (width - text_left - margins.right.0 as f32 - close).max(1.0);
+    let title_font = st::dialogs_top_bar_suggestion_title_style.font;
+    let about_font = st::dialogs_top_bar_suggestion_about_style.font;
+    let lay = |text: &str, font, color, max_rows| {
+        let mut job =
+            LayoutJob::simple(text.to_owned(), font_id_from_style(font), color, available);
+        job.wrap.max_rows = max_rows;
+        painter.layout_job(job)
+    };
+    let title = lay(&active.title, title_font, colors.color("windowFg"), 2);
+    let about_h = font_height(about_font);
+    // The line that leaves less than three more of `sponsoredMessageBarMaxHeight` is cut.
+    let max_card = st::sponsored_message_bar_max_height.0 as f32;
+    let max_rows = ((max_card / about_h - 3.0).floor() as usize + 1).max(1);
+    let about = lay(
+        &active.description,
+        about_font,
+        colors.sub_text_fg(),
+        max_rows,
+    );
+    let mut about_top = pad + font_height(st::semibold_font);
+    if title.rows.len() > 1 {
+        about_top += font_height(title_font);
+    }
+    let card = (about_top + about.rows.len() as f32 * about_h + pad).min(max_card);
+    CardLayout {
+        title,
+        about,
+        text_left,
+        title_top: margins.top.0 as f32 + pad,
+        about_top: margins.top.0 as f32 + about_top,
+        height: card + (margins.top.0 + margins.bottom.0) as f32,
+    }
+}
+
+/// Height of the card over the chat list, `0` without a suggestion. The list keeps this much
+/// room above its first row and scrolls under the card (`MountTopBarSuggestion`).
+#[must_use]
+pub fn top_bar_suggestion_height(
+    painter: &Painter,
+    state: &PromoSuggestionsState,
+    width: f32,
+    palette: &Palette,
+) -> f32 {
+    let colors = DialogColors::new(palette);
+    state.active().map_or(0.0, |active| {
+        card_layout(painter, state, active, width, &colors).height
+    })
+}
+
+/// The bubble the card is painted on (`PaintSuggestionBubbleBackground`, `PaintPillBackground`).
+fn paint_card_background(painter: &Painter, outer: Rect, card: Rect, colors: &DialogColors<'_>) {
+    let bg = colors.color("dialogsBg");
+    // Rows that scroll under the card fade out behind its upper half (`PaintTopFade`).
+    let fade = Rect::from_min_max(outer.min, Pos2::new(outer.right(), card.center().y));
+    let mut mesh = egui::Mesh::default();
+    for (pos, color) in [
+        (fade.left_top(), bg),
+        (fade.right_top(), bg),
+        (fade.right_bottom(), Color32::TRANSPARENT),
+        (fade.left_bottom(), Color32::TRANSPARENT),
+    ] {
+        mesh.colored_vertex(pos, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+
+    let radius = card_radius(card);
+    BoxShadow::new(BoxShadowStyle::from_tg(
+        &st::dialogs_top_bar_suggestion_shadow,
+    ))
+    .paint(painter.ctx(), painter, card, radius);
+    let corner = CornerRadius::same(radius as u8);
+    painter.rect_filled(card, corner, bg);
+    // `PaintPillOutline`.
+    let light =
+        (u16::from(bg.r().max(bg.g()).max(bg.b())) + u16::from(bg.r().min(bg.g()).min(bg.b()))) / 2
+            >= 128;
+    if light {
+        painter.rect_stroke(
+            card,
+            corner,
+            Stroke::new(0.6, Color32::from_black_alpha(20)),
+            StrokeKind::Outside,
+        );
+    } else {
+        for (alpha, from, till) in [(40.0, 0.0, 0.5), (20.0, 1.0, 0.5)] {
+            // White that fades from the upper and from the lower edge to the middle.
+            const STEPS: usize = 8;
+            for step in 0..STEPS {
+                let at = |s: usize| from + (till - from) * (s as f32 / STEPS as f32);
+                let (y0, y1) = (
+                    card.top() + card.height() * at(step),
+                    card.top() + card.height() * at(step + 1),
+                );
+                let band =
+                    Rect::from_x_y_ranges(card.x_range().expand(1.0), y0.min(y1)..=y0.max(y1));
+                let share = 1.0 - (step as f32 + 0.5) / STEPS as f32;
+                painter
+                    .with_clip_rect(painter.clip_rect().intersect(band))
+                    .rect_stroke(
+                        card,
+                        corner,
+                        Stroke::new(1.0, Color32::from_white_alpha((alpha * share) as u8)),
+                        StrokeKind::Inside,
+                    );
+            }
+        }
+    }
+}
+
+/// `PillRadius`, not more than half of the card.
+fn card_radius(card: Rect) -> f32 {
+    let one_line = 2.0 * st::msg_reply_padding.top.0 as f32
+        + font_height(st::semibold_font)
+        + font_height(st::dialogs_top_bar_suggestion_about_style.font);
+    (one_line / 2.0)
+        .floor()
+        .min((card.width() / 2.0).floor())
+        .min((card.height() / 2.0).floor())
+}
+
+/// Renders the active top-bar promo suggestion card at the top of `place`, over the chat list.
 ///
 /// Mirrors `Dialogs::TopBarSuggestionContent` (`dialogs_top_bar_suggestion_content.cpp`).
 pub fn render_top_bar_suggestion(
     ui: &mut Ui,
+    place: Rect,
     state: &mut PromoSuggestionsState,
     palette: &Palette,
 ) -> Option<SuggestionAction> {
     let active = state.active()?.clone();
     let colors = DialogColors::new(palette);
-    let avail_w = ui.available_width().max(160.0);
-    let banner_h = 54.0;
-
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, banner_h), Sense::hover());
-    let card = outer.shrink2(Vec2::new(8.0, 4.0));
-
-    let close_size = 24.0;
-    let close_rect = Rect::from_min_size(
-        Pos2::new(
-            card.right() - close_size - 6.0,
-            card.center().y - close_size * 0.5,
-        ),
-        Vec2::splat(close_size),
+    let layout = card_layout(ui.painter(), state, &active, place.width(), &colors);
+    let outer = Rect::from_min_size(place.min, Vec2::new(place.width(), layout.height));
+    let margins = st::dialogs_top_bar_suggestion_margins;
+    let card = Rect::from_min_max(
+        outer.min + Vec2::new(margins.left.0 as f32, margins.top.0 as f32),
+        outer.max - Vec2::new(margins.right.0 as f32, margins.bottom.0 as f32),
     );
-    let body_rect = if active.dismissible {
-        Rect::from_min_max(card.min, Pos2::new(close_rect.left() - 4.0, card.max.y))
-    } else {
-        card
-    };
 
     let body_resp = ui.interact(
-        body_rect,
+        outer,
         ui.scope_id().with(("promo_suggestion_body", &active.key)),
         Sense::click(),
     );
     body_resp
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, active.title.clone()));
-    let close_resp = if active.dismissible {
-        let resp = ui.interact(
-            close_rect,
-            ui.scope_id().with(("promo_suggestion_close", &active.key)),
-            Sense::click(),
-        );
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                format!("Dismiss {}", active.title),
-            )
-        });
-        Some(resp)
-    } else {
-        None
-    };
-
-    let bg = if body_resp.hovered() {
-        colors.color("windowBgOver")
-    } else {
-        colors.color("windowBgRipple")
-    };
-    ui.painter().rect_filled(card, CornerRadius::same(8), bg);
-    let border_stroke = if body_resp.has_focus() {
-        Stroke::new(1.5, colors.color("windowBgActive"))
-    } else {
-        Stroke::new(1.0, colors.color("shadowFg"))
-    };
-    ui.painter().rect_stroke(
-        card,
-        CornerRadius::same(8),
-        border_stroke,
-        egui::StrokeKind::Inside,
-    );
-
-    if body_resp.hovered() || close_resp.as_ref().is_some_and(egui::Response::hovered) {
+    if body_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    // Leading contact avatar stack for Today's Birthdays (`suggestion_birthday_contacts.cpp:92-134`).
-    let mut text_left = card.left() + 12.0;
-    if active.kind == PromoSuggestionKind::BirthdayContacts && !state.today_birthdays().is_empty() {
-        let count = state.today_birthdays().len().min(3);
-        let dia = 26.0_f32;
-        let step = 16.0_f32;
-        let radius = dia * 0.5;
-        let start_x = card.left() + 10.0 + radius;
-        let center_y = card.center().y;
-        let ring_bg = bg;
-        for (idx, entry) in state.today_birthdays().iter().take(count).enumerate().rev() {
-            let cx = start_x + idx as f32 * step;
-            let center = Pos2::new(cx, center_y);
-            let color_idx = (entry.peer_id.bare() % 7) as u8;
-            let bottom_col = userpic_colors(color_idx, &colors).color2;
-            if count > 1 {
-                ui.painter().circle_filled(center, radius + 1.5, ring_bg);
-            }
-            ui.painter().circle_filled(center, radius, bottom_col);
-            let initial = entry
-                .display_name
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_owned());
-            ui.painter().text(
-                center,
-                Align2::CENTER_CENTER,
-                initial,
-                egui::FontId::proportional(11.5),
-                Color32::WHITE,
-            );
-        }
-        let stack_w = dia + (count.saturating_sub(1)) as f32 * step;
-        text_left = card.left() + 10.0 + stack_w + 8.0;
+    paint_card_background(ui.painter(), outer, card, &colors);
+    update_and_paint_ripple(
+        ui.painter(),
+        body_resp.id,
+        card,
+        RippleMask::RoundRect(card_radius(card)),
+        &RippleAnimationStyle::from_tg(&st::default_ripple_animation_bg_over, &colors),
+        body_resp.is_pointer_button_down_on(),
+        None,
+    );
+    if body_resp.has_focus() {
+        ui.painter().rect_stroke(
+            card,
+            CornerRadius::same(card_radius(card) as u8),
+            Stroke::new(1.5, colors.color("windowBgActive")),
+            StrokeKind::Inside,
+        );
     }
 
-    let text_max_w = (body_rect.right() - text_left - 6.0).max(24.0) as i32;
-    let title_font = font_id_from_style(st::semibold_font);
-    let desc_font = font_id_from_style(st::normal_font);
-    let elided_title = elide_text_right(&active.title, text_max_w, |s| {
-        measure_text_i32(ui.painter(), s, title_font.clone())
-    });
-    let elided_desc = elide_text_right(&active.description, text_max_w, |s| {
-        measure_text_i32(ui.painter(), s, desc_font.clone())
-    });
+    // Userpics of the contacts whose birthday it is (`suggestion_birthday_contacts.cpp`).
+    let userpics = card_userpics(&active, state);
+    if userpics > 0 {
+        let style = &st::dialogs_top_bar_suggestion_userpics;
+        let size = style.size.0 as f32;
+        let step = (style.size.0 - style.shift.0) as f32;
+        let left = card.left() + st::dialogs_top_bar_suggestion_icon_padding.0 as f32;
+        let top = card.top() + ((card.height() - size) / 2.0).floor();
+        for (idx, entry) in state
+            .today_birthdays()
+            .iter()
+            .take(userpics)
+            .enumerate()
+            .rev()
+        {
+            let place =
+                Rect::from_min_size(Pos2::new(left + idx as f32 * step, top), Vec2::splat(size));
+            if idx > 0 {
+                ui.painter().circle_filled(
+                    place.center(),
+                    size * 0.5 + style.stroke.0 as f32 * 0.5,
+                    colors.color("dialogsBg"),
+                );
+            }
+            EmptyUserpic::for_peer(entry.peer_id.bare(), &entry.display_name, &colors)
+                .paint_circle_or_photo(ui.painter(), place, entry.peer_id.0);
+        }
+    }
 
-    ui.painter().text(
-        Pos2::new(text_left, card.top() + 15.0),
-        Align2::LEFT_CENTER,
-        elided_title,
-        title_font,
-        colors.color("windowFg"),
-    );
-    ui.painter().text(
-        Pos2::new(text_left, card.top() + 33.0),
-        Align2::LEFT_CENTER,
-        elided_desc,
-        desc_font,
-        colors.sub_text_fg(),
-    );
-
-    if let Some(close_r) = close_resp {
-        paint_style_icon(
+    let texts = [
+        (
+            &layout.title,
+            layout.title_top,
+            st::dialogs_top_bar_suggestion_title_style.font,
+        ),
+        (
+            &layout.about,
+            layout.about_top,
+            st::dialogs_top_bar_suggestion_about_style.font,
+        ),
+    ];
+    for (galley, top, font) in texts {
+        paint_text_from_top(
             ui.painter(),
-            close_rect,
-            st::box_title_close_icon,
-            &colors,
-            Some(if close_r.hovered() || close_r.has_focus() {
-                colors.color("windowFg")
-            } else {
-                colors.sub_text_fg()
-            }),
+            outer.min + Vec2::new(layout.text_left, top),
+            Arc::clone(galley),
+            font.scaled_size() as f32,
+            Color32::PLACEHOLDER,
         );
-        let close_kb = close_r.has_focus()
-            && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
-        if close_r.clicked() || close_kb {
+    }
+
+    if active.dismissible {
+        // `setRightIcon(RightIcon::Close)`.
+        let style = &st::dialogs_cancel_search_in_peer;
+        let (area, shift) = (style.ripple_area_size.0 as f32, style.ripple_area_position);
+        let padding = card_radius(Rect::EVERYTHING) - (area / 2.0).floor();
+        let size = Vec2::new(style.width.0 as f32, style.height.0 as f32);
+        let close_rect = Rect::from_min_size(
+            Pos2::new(
+                card.right() - padding + shift.x.0 as f32 - size.x,
+                card.top() + ((card.height() - area) / 2.0).floor() - shift.y.0 as f32,
+            ),
+            size,
+        );
+        let close = icon_button_at(
+            ui,
+            close_rect,
+            ui.scope_id().with(("promo_suggestion_close", &active.key)),
+            style,
+            &format!("Dismiss {}", active.title),
+            &colors,
+        );
+        if close.clicked() {
             state.mark_dismissed(&active.key);
             return Some(SuggestionAction::Dismiss {
                 key: active.key,

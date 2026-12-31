@@ -17,7 +17,9 @@ use tg_ui::widgets::buttons::IconKind;
 use tg_ui::widgets::labels::divider_bar;
 use tg_ui::widgets::menu::MenuItem;
 
-use crate::info::actions::{ProfileAction, ProfileActionsView};
+use crate::info::actions::{
+    ChatRole, INFO_SECTION_SKIP, ProfileAction, ProfileActionsView, can_share_contact,
+};
 use crate::info::backend::{
     InfoBackend, InfoPeerKind, PeerProfile, ProfilePhotoRef, SharedMediaTab,
 };
@@ -38,12 +40,11 @@ use crate::info::mute_menu::{MuteMenuCommand, ProfileMuteMenu};
 use crate::info::peer_gifts::PeerGifts;
 use crate::info::profile_controls::{
     ContactNoteDraft, ContactNoteOutcome, ContactPhotoDraft, ContactPhotoOutcome,
-    DeleteContactDraft, DeleteContactOutcome, DeleteOwnPhotoDraft, DeleteOwnPhotoOutcome,
-    PersonalChannelAction, PersonalChannelSection, ReportProfilePhotoDraft,
-    ReportProfilePhotoOutcome, SuggestBirthdayDraft, SuggestBirthdayOutcome,
-    can_set_main_profile_tab, is_valid_profile_photo_ref, ordered_shared_media_tabs,
-    profile_main_tab_label, show_contact_note_card, show_contact_photo_card,
-    show_delete_contact_card, show_delete_own_photo_card, show_main_profile_tab_bar,
+    DeleteOwnPhotoDraft, DeleteOwnPhotoOutcome, PersonalChannelAction, PersonalChannelSection,
+    ReportProfilePhotoDraft, ReportProfilePhotoOutcome, SuggestBirthdayDraft,
+    SuggestBirthdayOutcome, can_set_main_profile_tab, is_valid_profile_photo_ref,
+    ordered_shared_media_tabs, profile_main_tab_label, show_contact_note_card,
+    show_contact_photo_card, show_delete_own_photo_card, show_main_profile_tab_bar,
     show_report_profile_photo_card, show_suggest_birthday_card,
 };
 use crate::info::profile_tabs::{
@@ -58,7 +59,7 @@ use crate::info::profile_work::{Card, ProfileWork};
 use crate::info::saved_page;
 use crate::info::similar_channels::{SimilarChannelsAction, SimilarChannelsSection};
 use crate::info::strings;
-use crate::info::top_bar::{INFO_TOP_BAR_HEIGHT, InfoTopBar, TopBarAction, TopBarConfig};
+use crate::info::top_bar::{InfoTopBar, TopBarAction, TopBarConfig, top_bar_height};
 use tg_app_core::chat_helpers::backend::AttachedStickersMedia;
 use tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoMode;
 use tg_app_core::info::own_profile::OwnProfile;
@@ -195,6 +196,8 @@ pub enum InfoWrapEvent {
     },
     /// Open the Send Gift box for this peer from the profile Gift button (`Ui::ShowStarGiftBox`).
     OpenSendGift(PeerId),
+    /// "Delete contact": ask (`PeerMenuDeleteContact`).
+    OpenDeleteContact(PeerId),
     /// Open the chat history for `PeerId`.
     OpenHistory(PeerId),
     /// Show an informational toast message.
@@ -246,8 +249,11 @@ pub enum InfoWrapEvent {
     },
     /// Show the photos of this profile in the media viewer.
     OpenProfilePhoto(PeerId),
-    /// Add this person to the contacts (`contacts.addContact`).
-    AddToContacts(PeerId),
+    /// Open the box with the names of this person: it adds them to the contacts, or changes them
+    /// there (`EditContactBox`).
+    OpenEditContact(PeerId),
+    /// Open «Share this contact» (`Window::PeerMenuShareContactBox`).
+    OpenShareContact(PeerId),
     /// Open Share / Forward modal box.
     OpenShare {
         /// Chat of the messages; `None` when only a link is shared.
@@ -335,6 +341,19 @@ pub enum InfoWrapEvent {
     OpenPeerStories(PeerId),
     /// Write a story (`Media::Stories::PostStory`).
     ComposeStory,
+    /// Open the composer of a story for this group or channel (`Media::Stories::PostStory`).
+    ComposeStoryAs(PeerId),
+    /// Join this group or channel (`ApiWrap::joinChannel`).
+    JoinChat(PeerId),
+    /// Choose the chat a bot is added to (`AddBotToGroupBoxController::Start`).
+    OpenAddBotToChat(PeerId),
+    /// Send a command to a bot and open its chat (`BotCommandClickHandler`).
+    TellBot {
+        /// The bot.
+        bot_id: PeerId,
+        /// The command without its slash.
+        command: String,
+    },
     /// Open "Edit profile" in the settings (`Settings::InformationId`).
     EditMyInfo,
     /// Open the colours of the own name and profile.
@@ -404,12 +423,11 @@ pub struct InfoWrapWidget {
     saved_music_search: String,
     /// The song that plays now, set by the window.
     pub playing_music_doc_id: Option<i64>,
-    personal_channel_picker_open: bool,
+    pub(super) personal_channel_picker_open: bool,
     suggest_birthday_draft: Option<SuggestBirthdayDraft>,
     report_photo_draft: Option<ReportProfilePhotoDraft>,
     pub(super) contact_note_draft: Option<ContactNoteDraft>,
-    pub(super) delete_contact_draft: Option<DeleteContactDraft>,
-    delete_own_photo_draft: Option<DeleteOwnPhotoDraft>,
+    pub(super) delete_own_photo_draft: Option<DeleteOwnPhotoDraft>,
     contact_photo_draft: Option<ContactPhotoDraft>,
     /// Show inline shared media tabs below profile actions (used for user/channel/saved profiles).
     pub show_inline_media: bool,
@@ -442,6 +460,21 @@ pub struct InfoWrapWidget {
     pub(super) own: OwnPage,
     /// Where the menu of the Mute button opens in this frame.
     mute_menu_at: Option<egui::Pos2>,
+    /// Where the menu of the chat opens in this frame: under "More".
+    more_menu_at: Option<egui::Pos2>,
+    /// What the own account is in the shown chat, as the host last said.
+    chat_role: Option<(PeerId, ChatRole)>,
+    /// How high the page of the last frame is and how far it was scrolled.
+    pub(super) extent: Option<PageExtent>,
+}
+
+/// How high a page is (`Info::ContentWidget::desiredHeightValue`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageExtent {
+    /// The whole page with its top bar.
+    pub height: f32,
+    /// How much of it is scrolled away above.
+    pub scrolled: f32,
 }
 
 impl InfoWrapWidget {
@@ -472,7 +505,6 @@ impl InfoWrapWidget {
             suggest_birthday_draft: None,
             report_photo_draft: None,
             contact_note_draft: None,
-            delete_contact_draft: None,
             delete_own_photo_draft: None,
             contact_photo_draft: None,
             show_inline_media: false,
@@ -489,6 +521,9 @@ impl InfoWrapWidget {
             work: ProfileWork::default(),
             own: OwnPage::default(),
             mute_menu_at: None,
+            more_menu_at: None,
+            chat_role: None,
+            extent: None,
         }
     }
 
@@ -501,6 +536,45 @@ impl InfoWrapWidget {
     /// "Enable sound" instead of "Disable sound" (`FillMuteMenu`).
     pub fn set_notify_sound_silent(&mut self, peer_id: PeerId, silent: bool) {
         self.notify_silent = Some((peer_id, silent));
+    }
+
+    /// Tells the profile what the own account is in `peer_id`: a chat one is not in has no
+    /// "Leave", the own one no "Report".
+    pub fn set_chat_role(&mut self, peer_id: PeerId, role: ChatRole) {
+        self.chat_role = Some((peer_id, role));
+    }
+
+    /// The corners at the top of a page: round in the layer.
+    pub(super) const fn top_corners(&self) -> CornerRadius {
+        let radius = if self.layer_wrap {
+            st::box_radius.0 as u8
+        } else {
+            0
+        };
+        CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        }
+    }
+
+    /// How high the page of the last frame is, for a layer that is no higher than its page
+    /// (`LayerWidget::countGeometry`); `None` for a page that takes all there is.
+    #[must_use]
+    pub const fn page_extent(&self) -> Option<PageExtent> {
+        self.extent
+    }
+
+    /// The role the host told; until then a member that made nothing.
+    fn role_in(&self, peer: &PeerProfile) -> ChatRole {
+        match self.chat_role {
+            Some((id, role)) if id == peer.id => role,
+            _ => ChatRole {
+                am_in: true,
+                am_creator: peer.can_manage_admins,
+            },
+        }
     }
 
     /// Takes the pending "Disable sound" / "Enable sound" request from the mute menu:
@@ -791,8 +865,10 @@ impl InfoWrapWidget {
     ) -> Vec<InfoWrapEvent> {
         let mut events = Vec::new();
         let rect = ui.max_rect();
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBg"));
+        if !self.layer_wrap {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBg"));
+        }
 
         let peer_id = self.current.peer_id();
         let (peer, own) = self.shown_peer(&*backend);
@@ -802,7 +878,9 @@ impl InfoWrapWidget {
             .resolve_active_profile_photo_ref(&*backend, peer_id)
             .is_some();
         let (title, subtitle, show_search, show_edit, menu_items) =
-            build_top_bar_meta(self.current, peer.as_ref(), has_photo_ref);
+            build_top_bar_meta(self.current, peer.as_ref(), has_photo_ref, |peer| {
+                self.role_in(peer)
+            });
         let is_mine = matches!(self.current, InfoSection::MyProfile { .. });
         let is_saved = matches!(self.current, InfoSection::SavedMessages { .. });
         let subtitle = if is_saved {
@@ -825,6 +903,10 @@ impl InfoWrapWidget {
         let profile_overlay = (is_mine || matches!(self.current, InfoSection::Profile { .. }))
             && self.selected_media_ids.is_empty()
             && !self.top_bar.is_search_open();
+        // `TopBar::setupActions`: outside the side column the menu is behind "More".
+        let menu_on_cover = matches!(self.current, InfoSection::Profile { .. })
+            && profile_overlay
+            && !in_third_column;
         let top_cfg = TopBarConfig {
             title: &title,
             subtitle: subtitle.as_deref(),
@@ -833,8 +915,9 @@ impl InfoWrapWidget {
             show_search: show_search && !profile_overlay,
             show_edit: show_edit && !profile_overlay,
             menu_items,
+            menu_on_cover,
             selected_count: self.selected_media_ids.len(),
-            bookmark: is_saved,
+            layer: self.layer_wrap,
             ink: own.as_ref().filter(|_| profile_overlay).and_then(|own| {
                 let ink = CoverInk::new(Some(&own.look), colors);
                 ink.edge.map(|_| ink.title)
@@ -843,20 +926,37 @@ impl InfoWrapWidget {
         };
         let top_rect = Rect::from_min_size(
             ui.cursor().min,
-            Vec2::new(ui.available_width().max(180.0), INFO_TOP_BAR_HEIGHT),
+            Vec2::new(
+                ui.available_width().max(180.0),
+                top_bar_height(self.layer_wrap),
+            ),
         );
 
         let top_act = if profile_overlay {
             None
         } else {
-            self.top_bar.show(ui, "info_wrap_topbar", &top_cfg, colors)
+            // The page begins right under the bar.
+            let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+            let act = self.top_bar.show(ui, "info_wrap_topbar", &top_cfg, colors);
+            ui.spacing_mut().item_spacing.y = spacing;
+            act
         };
         if let Some(act) = top_act {
             self.handle_top_bar_action(act, peer_id, peer.as_ref(), backend, &mut events);
         }
 
+        self.extent = None;
         let mut events = self.show_body(ui, backend, in_third_column, colors, (peer, own), events);
         self.show_mute_menu(ui, backend, colors, &mut events);
+        if let Some(extent) = &mut self.extent
+            && !profile_overlay
+        {
+            extent.height += top_bar_height(self.layer_wrap);
+        }
+        if let Some(anchor) = self.more_menu_at.take() {
+            self.top_bar
+                .open_menu(ui.ctx(), anchor, &top_cfg.menu_items, colors);
+        }
 
         if profile_overlay {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(top_rect));
@@ -1151,7 +1251,9 @@ impl InfoWrapWidget {
             return events;
         }
 
-        ScrollArea::vertical()
+        let role = self.role_in(&peer);
+        let corners = self.top_corners();
+        let page = ScrollArea::vertical()
             .id_salt(("tg_info_wrap_scroll", peer.id.0, self.back_stack.len()))
             .auto_shrink([false, false])
             .show(ui, |ui| match self.current {
@@ -1171,13 +1273,14 @@ impl InfoWrapWidget {
                     if let Some(name) = backend.unofficial_client_of(peer_id) {
                         show_unofficial_note(ui, &name, colors);
                     }
-                    let buttons = cover_buttons(&peer, in_third_column);
+                    let offers = backend.profile_offers(peer_id);
+                    let buttons = cover_buttons(&peer, &offers, role.am_in, in_third_column);
                     let own_shown = own.as_ref();
                     if let Some(own) = own_shown {
                         self.own_cover(ui, own, &buttons, backend, colors, &mut events);
                     } else {
                         let mut effect = self.take_birthday_effect(ui, &peer);
-                        let cover_act = ProfileCover::show_with_buttons(
+                        let cover_act = ProfileCover::show_face(
                             ui,
                             &peer,
                             colors,
@@ -1185,6 +1288,8 @@ impl InfoWrapWidget {
                             profile_balance.as_ref(),
                             active_photo_ref.is_some(),
                             &buttons,
+                            None,
+                            corners,
                         );
                         self.put_birthday_effect(effect);
                         if let Some(act) = cover_act {
@@ -1419,15 +1524,12 @@ impl InfoWrapWidget {
                         }
                     }
 
-                    if let Some(act) = ProfileActionsView::show_footer_actions_with_photo_ref(
-                        ui,
-                        &peer,
-                        active_photo_ref.is_some(),
-                        colors,
-                    ) {
+                    if let Some(act) =
+                        ProfileActionsView::show_footer_actions(ui, &peer, &offers, role, colors)
+                    {
                         self.handle_profile_action(act, &peer, backend, &mut events);
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(INFO_SECTION_SKIP);
                 }
                 InfoSection::SharedMedia { peer_id, mut tab } => {
                     MediaListWidget::show_tabs(ui, "sub_media_tabs", &mut tab, colors);
@@ -1712,6 +1814,10 @@ impl InfoWrapWidget {
                 | InfoSection::PeerGifts { .. }
                 | InfoSection::MyProfile { .. } => {}
             });
+        self.extent = Some(PageExtent {
+            height: page.content_size.y,
+            scrolled: page.state.clamped_offset().y,
+        });
 
         events
     }
@@ -1857,17 +1963,32 @@ impl InfoWrapWidget {
                         None
                     }
                     CoverButton::AddStory => {
-                        events.push(InfoWrapEvent::ComposeStory);
+                        events.push(if peer.kind == InfoPeerKind::SavedMessages {
+                            InfoWrapEvent::ComposeStory
+                        } else {
+                            InfoWrapEvent::ComposeStoryAs(peer_id)
+                        });
                         None
                     }
+                    CoverButton::Join => Some(ProfileAction::Join(peer_id)),
+                    CoverButton::Discuss => {
+                        let linked = peer.linked_discussion_peer.as_ref();
+                        linked.map(|(group, _)| ProfileAction::SendMessage(*group))
+                    }
+                    CoverButton::Report => Some(ProfileAction::OpenReport),
                     CoverButton::EditInfo => {
                         events.push(InfoWrapEvent::EditMyInfo);
                         None
                     }
+                    // The cover answers with [`CoverAction::MoreMenu`].
+                    CoverButton::More => None,
                 };
                 if let Some(act) = act {
                     self.handle_profile_action(act, peer, backend, events);
                 }
+            }
+            CoverAction::MoreMenu { anchor } => {
+                self.more_menu_at = Some(anchor);
             }
             CoverAction::MuteMenu { anchor } => {
                 self.mute_menu_at = Some(anchor);
@@ -1998,7 +2119,14 @@ impl InfoWrapWidget {
             }),
             ProfileAction::OpenAddMembers => events.push(InfoWrapEvent::OpenAddMembers(peer.id)),
             ProfileAction::OpenAddContact => events.push(InfoWrapEvent::OpenAddContact),
-            ProfileAction::AddToContacts(id) => events.push(InfoWrapEvent::AddToContacts(id)),
+            ProfileAction::EditContact(id) => events.push(InfoWrapEvent::OpenEditContact(id)),
+            ProfileAction::Join(id) => events.push(InfoWrapEvent::JoinChat(id)),
+            ProfileAction::AddBotToChat => events.push(InfoWrapEvent::OpenAddBotToChat(peer.id)),
+            ProfileAction::TellBot(command) => events.push(InfoWrapEvent::TellBot {
+                bot_id: peer.id,
+                command,
+            }),
+            ProfileAction::ShareContact(id) => events.push(InfoWrapEvent::OpenShareContact(id)),
             ProfileAction::OpenSharePeer => events.push(InfoWrapEvent::OpenShare {
                 from_peer: None,
                 message_ids: Vec::new(),
@@ -2071,12 +2199,7 @@ impl InfoWrapWidget {
                 ));
             }
             ProfileAction::DeleteContact => {
-                self.clear_inline_drafts();
-                self.delete_contact_draft = Some(DeleteContactDraft {
-                    peer_id: peer.id,
-                    peer_title: peer.title.clone(),
-                    error: None,
-                });
+                events.push(InfoWrapEvent::OpenDeleteContact(peer.id));
             }
             ProfileAction::DeleteOwnProfilePhoto => {
                 self.clear_inline_drafts();
@@ -2196,24 +2319,6 @@ impl InfoWrapWidget {
             }
         }
 
-        // Inline Delete Contact confirmation (`contacts.deleteContacts`)
-        if let Some(draft) = self.delete_contact_draft.take() {
-            let outcome = show_delete_contact_card(ui, &draft, colors);
-            let (peer, title) = (draft.peer_id, draft.peer_title.clone());
-            if matches!(outcome, Some(DeleteContactOutcome::Cancel)) {
-                self.card_closed();
-            } else {
-                self.delete_contact_draft = Some(draft);
-            }
-            if matches!(outcome, Some(DeleteContactOutcome::Confirm)) {
-                self.ask_card(Card::DeleteContact, backend, peer, move |backend| {
-                    backend.delete_contact(peer).map(|()| {
-                        format!("{} removed from contacts", tg_lang::bidi::isolate(&title))
-                    })
-                });
-            }
-        }
-
         // Inline Delete Own Profile Photo confirmation (`photos.deletePhotos`)
         if let Some(draft) = self.delete_own_photo_draft.take() {
             match show_delete_own_photo_card(ui, &draft, colors) {
@@ -2247,7 +2352,6 @@ impl InfoWrapWidget {
             Card::Birthday => self.suggest_birthday_draft.as_mut().map(|d| &mut d.error),
             Card::ReportPhoto => self.report_photo_draft.as_mut().map(|d| &mut d.error),
             Card::Note => self.contact_note_draft.as_mut().map(|d| &mut d.error),
-            Card::DeleteContact => self.delete_contact_draft.as_mut().map(|d| &mut d.error),
             Card::DeleteOwnPhoto => self.delete_own_photo_draft.as_mut().map(|d| &mut d.error),
             Card::ContactPhoto => self.contact_photo_draft.as_mut().map(|d| &mut d.error),
             Card::AlbumName => self.own.album_name.as_mut().map(|d| &mut d.error),
@@ -2266,7 +2370,6 @@ impl InfoWrapWidget {
         self.suggest_birthday_draft = None;
         self.report_photo_draft = None;
         self.contact_note_draft = None;
-        self.delete_contact_draft = None;
         self.delete_own_photo_draft = None;
         self.contact_photo_draft = None;
         self.own.album_name = None;
@@ -2341,6 +2444,7 @@ impl InfoWrapWidget {
             "own:edit" => events.push(InfoWrapEvent::EditMyInfo),
             "own:photo" => events.push(InfoWrapEvent::OpenPhotoCrop(peer.id)),
             "own:color" => events.push(InfoWrapEvent::OpenMyColor),
+            "own:channel" => self.personal_channel_picker_open = true,
             "own:status" => events.push(InfoWrapEvent::OpenEmojiStatus),
             "own:archive" => self.push_section(InfoSection::Stories {
                 peer_id: peer.id,
@@ -2358,16 +2462,17 @@ impl InfoWrapWidget {
                 message_ids: Vec::new(),
                 share_link: peer.shareable_link(),
             }),
-            "auto_delete" => events.push(InfoWrapEvent::OpenAutoDelete(peer.id)),
-            "mute_toggle" => {
-                let muted = backend.toggle_notifications(peer.id);
-                events.push(InfoWrapEvent::NotificationsToggled {
-                    peer_id: peer.id,
-                    muted,
-                });
+            "profile:edit_contact" | "profile:new_contact" => {
+                events.push(InfoWrapEvent::OpenEditContact(peer.id))
             }
-            "create_group" => events.push(InfoWrapEvent::OpenCreateGroup),
-            "create_channel" => events.push(InfoWrapEvent::OpenCreateChannel),
+            "profile:share_contact" => events.push(InfoWrapEvent::OpenShareContact(peer.id)),
+            "auto_delete" => events.push(InfoWrapEvent::OpenAutoDelete(peer.id)),
+            "send_gift" => events.push(InfoWrapEvent::OpenSendGift(peer.id)),
+            "add_members" => events.push(InfoWrapEvent::OpenAddMembers(peer.id)),
+            "toggle_block" => {
+                let act = ProfileAction::ToggleBlock(peer.id);
+                self.handle_profile_action(act, peer, backend, events);
+            }
             "export_chat_history" => events.push(InfoWrapEvent::ExportChatHistory(peer.id)),
             "import_chat_history" => events.push(InfoWrapEvent::ImportChatHistory(peer.id)),
             "community" => {
@@ -2379,7 +2484,6 @@ impl InfoWrapWidget {
                     ));
                 }
             }
-            "downloads" => self.push_section(InfoSection::Downloads { peer_id: peer.id }),
             "global_media" => self.open_global_media(SharedMediaTab::PhotosVideos),
             "suggest_birthday" => {
                 self.suggest_birthday_draft = Some(SuggestBirthdayDraft::new(peer.id, &peer.title));
@@ -2458,9 +2562,6 @@ impl InfoWrapWidget {
                 peer_id: peer.id,
                 message_ids: Vec::new(),
             }),
-            "language" => events.push(InfoWrapEvent::OpenLanguage),
-            "about" => events.push(InfoWrapEvent::OpenAbout),
-            "terms" => events.push(InfoWrapEvent::OpenTerms),
             _ => {}
         }
     }
@@ -2470,23 +2571,26 @@ impl InfoWrapWidget {
 fn profile_menu_style_icon(id: &str) -> Option<tg_ui::tg_style::Icon> {
     use tg_ui::tg_style::st;
     Some(match id {
-        "edit_peer" | "edit_bot_info" | "profile:contact_note" => st::menu_icon_edit,
+        "edit_peer" | "edit_bot_info" => st::menu_icon_manage,
+        "profile:contact_note" | "profile:edit_contact" => st::menu_icon_edit,
+        "profile:new_contact" => st::menu_icon_invite,
+        "profile:share_contact" => st::menu_icon_share,
+        "send_gift" => st::menu_icon_gift_premium,
+        "add_members" => st::menu_icon_invite,
+        "toggle_block" => st::menu_icon_block,
         "own:edit" => st::menu_icon_edit,
         "own:photo" => st::menu_icon_photo_set,
         "own:color" => st::menu_icon_change_colors,
+        "own:channel" => st::menu_icon_channel,
         "own:status" => st::menu_icon_premium,
         "own:archive" => st::menu_icon_stories_archive_section,
         "edit_username" => st::menu_icon_username,
         "share_peer" => st::menu_icon_share,
-        "auto_delete" => st::menu_icon_timer,
-        "create_group" => st::menu_icon_groups,
-        "create_channel" => st::menu_icon_channel,
-        "downloads" => st::menu_icon_download,
+        "auto_delete" => st::menu_icon_ttl,
         "export_chat_history" => st::menu_icon_export,
         "import_chat_history" => st::menu_icon_import_theme,
         "global_media" => st::menu_icon_search,
-        "language" => st::menu_icon_translate,
-        "about" | "terms" | "profile:similar" => st::menu_icon_info,
+        "profile:similar" => st::menu_icon_info,
         "qr_code" => st::menu_icon_qr_code,
         "emoji_userpic" => st::menu_icon_emoji,
         "profile:stories" => st::menu_icon_stories_saved_section,
@@ -2501,9 +2605,8 @@ fn profile_menu_style_icon(id: &str) -> Option<tg_ui::tg_style::Icon> {
         "profile:statistics" => st::menu_icon_stats,
         "profile:boosts" => st::menu_icon_boosts,
         "report" | "report_profile_photo" => st::menu_icon_report,
-        "profile:delete_contact" | "profile:delete_own_photo" | "delete_leave" => {
-            st::menu_icon_delete
-        }
+        "delete_leave" => st::menu_icon_leave_attention,
+        "profile:delete_contact" | "profile:delete_own_photo" => st::menu_icon_delete_attention,
         _ => return None,
     })
 }
@@ -2529,6 +2632,7 @@ fn build_top_bar_meta(
     section: InfoSection,
     peer: Option<&PeerProfile>,
     has_photo_ref: bool,
+    role_in: impl Fn(&PeerProfile) -> ChatRole,
 ) -> (String, Option<String>, bool, bool, Vec<MenuItem>) {
     match section {
         InfoSection::Community { .. } => {
@@ -2584,101 +2688,10 @@ fn build_top_bar_meta(
             (title, None, false, false, Vec::new())
         }
         InfoSection::Profile { .. } => {
-            let mut items = Vec::new();
-            if peer.can_edit {
-                if peer.kind == InfoPeerKind::Bot {
-                    items.push(
-                        MenuItem::action("edit_bot_info", "Edit Bot Info")
-                            .with_icon(IconKind::Edit),
-                    );
-                } else {
-                    items.push(
-                        MenuItem::action("edit_peer", strings::MENU_EDIT_INFO)
-                            .with_icon(IconKind::Edit),
-                    );
-                }
-            }
-            if matches!(
-                peer.kind,
-                InfoPeerKind::User | InfoPeerKind::SavedMessages | InfoPeerKind::Channel
-            ) && peer.can_edit
-            {
-                items.push(
-                    MenuItem::action("edit_username", strings::MENU_EDIT_USERNAME)
-                        .with_icon(IconKind::Edit),
-                );
-            }
-            items.push(
-                MenuItem::action("share_peer", strings::MENU_SHARE).with_icon(IconKind::Send),
-            );
-            if peer.kind != InfoPeerKind::SavedMessages {
-                items.push(MenuItem::Toggle {
-                    id: "mute_toggle".to_owned(),
-                    label: strings::MENU_MUTE_NOTIFICATIONS.to_owned(),
-                    checked: peer.muted,
-                    icon: Some(IconKind::Settings),
-                });
-                items.push(
-                    MenuItem::action("auto_delete", tr::lng_manage_messages_ttl_title())
-                        .with_icon(IconKind::Lock),
-                );
-            }
-            items.push(MenuItem::Separator);
-            items.push(
-                MenuItem::action("create_group", tr::lng_create_group_title())
-                    .with_icon(IconKind::Plus),
-            );
-            items.push(
-                MenuItem::action("create_channel", tr::lng_create_channel_title())
-                    .with_icon(IconKind::Plus),
-            );
-            items.push(
-                MenuItem::action(
-                    "export_chat_history",
-                    tg_lang::tr::lng_profile_export_chat(),
-                )
-                .with_icon(IconKind::Settings),
-            );
-            items.push(
-                MenuItem::action("import_chat_history", "Import Chat History")
-                    .with_icon(IconKind::Attach),
-            );
-            items.push(
-                MenuItem::action("downloads", tr::lng_downloads_section())
-                    .with_icon(IconKind::Settings),
-            );
-            items
-                .push(MenuItem::action("global_media", "Global Media").with_icon(IconKind::Search));
-            items.push(
-                MenuItem::action("language", tr::lng_languages()).with_icon(IconKind::Settings),
-            );
-            items.push(
-                MenuItem::action("about", strings::MENU_ABOUT_TGFORK).with_icon(IconKind::Info),
-            );
-            items.push(MenuItem::action("terms", tr::lng_terms_header()).with_icon(IconKind::Info));
+            let role = role_in(peer);
+            let mut items = profile_menu(peer, role);
+            push_leaving_items(&mut items, peer, role);
             push_profile_extra_items(&mut items, peer, has_photo_ref);
-            if peer.kind != InfoPeerKind::SavedMessages {
-                items.push(MenuItem::Separator);
-                items.push(
-                    MenuItem::action("report", tr::lng_profile_report())
-                        .with_icon(IconKind::Info)
-                        .attention(),
-                );
-                items.push(
-                    MenuItem::action(
-                        "delete_leave",
-                        if peer.kind.is_group() {
-                            tr::lng_profile_leave_group()
-                        } else if peer.kind.is_channel() {
-                            tr::lng_profile_leave_channel()
-                        } else {
-                            tr::lng_profile_delete_conversation()
-                        },
-                    )
-                    .with_icon(IconKind::Trash)
-                    .attention(),
-                );
-            }
             (
                 peer.kind.localized_heading(),
                 None,
@@ -2760,8 +2773,85 @@ fn build_top_bar_meta(
     }
 }
 
-/// Profile rows that the 7.4.6 page does not list (they live in tdesktop's peer menu),
-/// kept reachable from the ⋮ menu under their previous labels.
+/// The menu of the chat (`Filler::fillProfileActions`) without the rows that end something.
+fn profile_menu(peer: &PeerProfile, role: ChatRole) -> Vec<MenuItem> {
+    let row = |id: &str, text: String| MenuItem::action(id, text);
+    let mut items = Vec::new();
+    let is_own = peer.kind == InfoPeerKind::SavedMessages;
+    let is_chat = peer.kind.is_group() || peer.kind.is_channel();
+    // `TTLMenu::TTLValidator::can`.
+    if !is_own && (!is_chat || peer.can_edit) {
+        items.push(row("auto_delete", tr::lng_manage_messages_ttl_menu()));
+        items.push(MenuItem::Separator);
+    }
+    if peer.kind == InfoPeerKind::User {
+        // `Filler::addNewContact`, `addShareContact`, `addEditContact`.
+        if !peer.is_contact {
+            items.push(row("profile:new_contact", tr::lng_info_add_as_contact()));
+        }
+        if can_share_contact(peer) {
+            items.push(row("profile:share_contact", tr::lng_info_share_contact()));
+        }
+        if peer.is_contact {
+            items.push(row("profile:edit_contact", tr::lng_info_edit_contact()));
+        }
+        items.push(row("send_gift", tr::lng_profile_gift_premium()));
+    }
+    if is_chat && role.am_in && peer.can_add_members {
+        let text = if peer.kind.is_group() {
+            tr::lng_channel_add_members()
+        } else {
+            tr::lng_channel_add_users()
+        };
+        items.push(row("add_members", text));
+    }
+    if is_chat && peer.kind != InfoPeerKind::Group && peer.can_manage_admins {
+        items.push(row("profile:statistics", tr::lng_stats_title()));
+        items.push(row("profile:boosts", tr::lng_boosts_title()));
+    }
+    if peer.can_edit && !is_own {
+        let (id, text) = match peer.kind {
+            InfoPeerKind::Bot => ("edit_bot_info", tr::lng_manage_bot_title()),
+            InfoPeerKind::Channel => ("edit_peer", tr::lng_manage_channel_title()),
+            _ => ("edit_peer", tr::lng_manage_group_title()),
+        };
+        items.push(row(id, text));
+    }
+    items.push(row("export_chat_history", tr::lng_profile_export_chat()));
+    items
+}
+
+/// The end of [`profile_menu`]: "Block", "Report", "Leave" and "Delete contact".
+fn push_leaving_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, role: ChatRole) {
+    let row = |id: &str, text: String| MenuItem::action(id, text);
+    if matches!(peer.kind, InfoPeerKind::User | InfoPeerKind::Bot) {
+        let text = match (peer.kind == InfoPeerKind::Bot, peer.is_blocked) {
+            (false, false) => tr::lng_profile_block_user(),
+            (false, true) => tr::lng_profile_unblock_user(),
+            (true, false) => tr::lng_profile_block_bot(),
+            (true, true) => tr::lng_profile_restart_bot(),
+        };
+        items.push(row("toggle_block", text));
+    }
+    let is_chat = peer.kind.is_group() || peer.kind.is_channel();
+    if is_chat && !role.am_creator {
+        items.push(row("report", tr::lng_profile_report()));
+    }
+    if is_chat && role.am_in {
+        let text = if peer.kind.is_group() {
+            tr::lng_profile_leave_group()
+        } else {
+            tr::lng_profile_leave_channel()
+        };
+        items.push(row("delete_leave", text).attention());
+    }
+    if peer.is_contact && peer.kind == InfoPeerKind::User {
+        let text = tr::lng_info_delete_contact();
+        items.push(row("profile:delete_contact", text).attention());
+    }
+}
+
+/// What Rustgram has and the menu of tdesktop has not, or not here.
 fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_photo_ref: bool) {
     items.push(MenuItem::Separator);
     let user_like = matches!(peer.kind, InfoPeerKind::User | InfoPeerKind::SavedMessages);
@@ -2783,6 +2873,23 @@ fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_p
             .with_icon(IconKind::Star),
         );
     }
+    items.push(MenuItem::action("share_peer", strings::MENU_SHARE));
+    if peer.can_edit
+        && matches!(
+            peer.kind,
+            InfoPeerKind::SavedMessages | InfoPeerKind::Channel
+        )
+    {
+        items.push(MenuItem::action(
+            "edit_username",
+            strings::MENU_EDIT_USERNAME,
+        ));
+    }
+    items.push(MenuItem::action(
+        "import_chat_history",
+        "Import Chat History",
+    ));
+    items.push(MenuItem::action("global_media", "Global Media"));
     // Without a username only an invite link can be shown as a code.
     if peer.primary_username().is_none() && peer.invite_link.is_some() {
         items.push(MenuItem::action("qr_code", "QR Code").with_icon(IconKind::Info));
@@ -2808,13 +2915,6 @@ fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_p
             report_photo = report_photo.disabled();
         }
         items.push(report_photo);
-        if peer.is_contact {
-            items.push(
-                MenuItem::action("profile:delete_contact", tr::lng_info_delete_contact())
-                    .with_icon(IconKind::Trash)
-                    .attention(),
-            );
-        }
     }
     if peer.kind == InfoPeerKind::SavedMessages {
         let mut delete_photo = MenuItem::action("profile:delete_own_photo", "Delete Profile Photo")
@@ -2851,12 +2951,6 @@ fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_p
                     .with_icon(IconKind::Star),
             );
         }
-        items.push(
-            MenuItem::action("profile:statistics", tr::lng_stats_title()).with_icon(IconKind::Info),
-        );
-        items.push(
-            MenuItem::action("profile:boosts", tr::lng_boosts_title()).with_icon(IconKind::Star),
-        );
         if peer.kind.is_channel() {
             items.push(
                 MenuItem::action("profile:similar", tr::lng_similar_channels_title())

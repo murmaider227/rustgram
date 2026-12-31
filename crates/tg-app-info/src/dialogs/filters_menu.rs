@@ -5,20 +5,25 @@
 //! `Telegram/SourceFiles/dialogs/dialogs_widget.cpp` (`toggleFiltersMenu`),
 //! and `Telegram/SourceFiles/ui/controls/filter_link_header.cpp`.
 
+use std::sync::Arc;
+
+use egui::text::LayoutJob;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, ScrollArea, Sense,
-    Stroke, Ui, Vec2,
+    Color32, CornerRadius, CursorIcon, Galley, Id, Painter, Pos2, Rect, ScrollArea, Sense, Ui, Vec2,
 };
-use tg_ui::fonts::{ensure_tdesktop_fonts, family_regular, font_id_from_style};
+use tg_ui::effects::ripple::{RippleMask, update_and_paint_ripple};
+use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
 use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::{PopupMenuStyle, ToggleStyle};
+use tg_ui::style::RippleAnimationStyle;
 use tg_ui::tg_style::st;
 use tg_ui::theme::Colors;
-use tg_ui::widgets::buttons::IconKind;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
 use crate::dialogs::backend::{ChatFolder, FolderIconKind};
-use crate::dialogs::layout::{DialogColors, paint_semibold_text};
+use crate::dialogs::entry_menu::CURSOR_SHIFT;
+use crate::dialogs::layout::{DialogColors, icon_size, paint_icon_at, paint_text_from_top};
+use crate::dialogs::slider_tabs::{SLIDER_TABS_HEIGHT, SliderTab, show_slider_tabs};
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::FilterId;
 
@@ -31,8 +36,8 @@ pub const SIDEBAR_MENU_BUTTON_HEIGHT: f32 = 54.0;
 /// Height of a single folder button in the vertical sidebar (`st::windowFiltersButton = 62px`).
 pub const SIDEBAR_FOLDER_BUTTON_HEIGHT: f32 = st::window_filters_button.min_height.0 as f32;
 
-/// Height of the horizontal folder tabs strip (`36px`).
-pub const HORIZONTAL_TABS_HEIGHT: f32 = 36.0;
+/// Height of the horizontal folder tabs strip (`st::dialogsSearchTabs`).
+pub const HORIZONTAL_TABS_HEIGHT: f32 = SLIDER_TABS_HEIGHT;
 
 /// Events emitted by [`FiltersMenuWidget`] (vertical sidebar) or [`show_horizontal_folder_tabs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,10 +104,6 @@ impl FiltersMenuWidget {
         let sidebar_bg_active = colors.color("sideBarBgActive");
         let sidebar_fg = colors.color("sideBarTextFg");
         let sidebar_fg_active = colors.color("sideBarTextFgActive");
-        let badge_bg_active = colors.color("sideBarBadgeBg");
-        let badge_bg_muted = colors.color("sideBarBadgeBgMuted");
-        let badge_fg = colors.color("sideBarBadgeFg");
-        let label_font = font_id_from_style(st::window_filters_button.style.font);
 
         let mut action = None;
         let rect = ui.max_rect();
@@ -120,20 +121,16 @@ impl FiltersMenuWidget {
         });
         if menu_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(menu_rect, CornerRadius::ZERO, sidebar_bg_active);
         }
-        paint_style_icon(
+        paint_side_bar_ripple(ui.painter(), &menu_resp, &colors);
+        let menu_icon = st::window_filters_main_menu.icon;
+        paint_icon_at(
             ui.painter(),
-            Rect::from_center_size(menu_rect.center(), Vec2::splat(24.0)),
-            st::window_filters_main_menu.icon,
+            menu_rect.min + ((menu_rect.size() - icon_size(menu_icon)) / 2.0).floor(),
+            menu_icon,
             &colors,
-            Some(sidebar_fg),
         );
-        if menu_resp
-            .on_hover_text(tg_lang::tr::lng_main_menu())
-            .clicked()
-        {
+        if menu_resp.clicked() {
             action = Some(FiltersMenuAction::OpenMainMenu);
         }
 
@@ -148,48 +145,39 @@ impl FiltersMenuWidget {
 
                 for (idx, folder) in folders.iter().enumerate() {
                     let selected = folder.id == active_filter;
+                    // The id-0 folder is always `lng_filters_all` (`FiltersMenu::prepareButton`).
+                    let display_title = sidebar_folder_title(folder);
+                    let title = SideBarLabel::new(ui.painter(), &display_title, rect.width());
                     let (btn_rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(rect.width(), SIDEBAR_FOLDER_BUTTON_HEIGHT),
+                        Vec2::new(rect.width(), title.button_height()),
                         Sense::click_and_drag(),
                     );
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     let is_dragging_this = self.dragging_folder == Some(folder.id);
-                    if selected || resp.hovered() || is_dragging_this {
-                        ui.painter()
-                            .rect_filled(btn_rect, CornerRadius::ZERO, sidebar_bg_active);
-                    }
+                    let row_bg = if selected || is_dragging_this {
+                        sidebar_bg_active
+                    } else {
+                        sidebar_bg
+                    };
+                    ui.painter()
+                        .rect_filled(btn_rect, CornerRadius::ZERO, row_bg);
+                    paint_side_bar_ripple(ui.painter(), &resp, &colors);
                     let fg = if selected {
                         sidebar_fg_active
                     } else {
                         sidebar_fg
                     };
 
-                    let icon_rect = Rect::from_center_size(
-                        Pos2::new(btn_rect.center().x, btn_rect.top() + 23.0),
-                        Vec2::splat(30.0),
-                    );
-                    paint_folder_icon_styled(
+                    let icon = folder_style_icon(folder.icon, selected);
+                    paint_icon_at(
                         ui.painter(),
-                        icon_rect,
-                        folder.icon,
-                        selected,
+                        side_bar_icon_pos(btn_rect, icon),
+                        icon,
                         &colors,
                     );
-
-                    // Folder title (`st::windowFiltersButton.textTop`); the id-0 folder is
-                    // always `lng_filters_all` (`FiltersMenu::prepareButton`).
-                    let display_title = sidebar_folder_title(folder);
-                    let title = elide_sidebar_label(&display_title, 10);
-                    let text_y = btn_rect.top() + st::window_filters_button.text_top.0 as f32 + 5.0;
-                    ui.painter().text(
-                        Pos2::new(btn_rect.center().x, text_y),
-                        Align2::CENTER_CENTER,
-                        title,
-                        label_font.clone(),
-                        fg,
-                    );
+                    title.paint(ui.painter(), btn_rect, fg);
 
                     // Unread badge (`window_filters_menu.cpp:603-613`).
                     let (badge_count, badge_muted) =
@@ -209,28 +197,18 @@ impl FiltersMenuWidget {
                     });
                     if badge_count > 0 {
                         let text = format_sidebar_badge(badge_count);
-                        let badge_bg = if badge_muted {
-                            badge_bg_muted
-                        } else {
-                            badge_bg_active
-                        };
-                        let font = FontId::new(10.0, family_regular());
-                        let g = ui.painter().layout_no_wrap(text, font, badge_fg);
-                        let bw = (g.size().x + 9.0).max(17.0);
-                        let bh = 17.0;
-                        let badge_rect = Rect::from_center_size(
-                            Pos2::new(btn_rect.right() - 16.0, btn_rect.top() + 14.0),
-                            Vec2::new(bw, bh),
-                        );
-                        ui.painter()
-                            .rect_filled(badge_rect, CornerRadius::same(9), badge_bg);
-                        ui.painter().galley(
-                            Pos2::new(
-                                badge_rect.center().x - g.size().x * 0.5,
-                                badge_rect.center().y - g.size().y * 0.5,
-                            ),
-                            g,
-                            badge_fg,
+                        paint_side_bar_badge(
+                            ui.painter(),
+                            btn_rect,
+                            text,
+                            colors.color(match (selected, badge_muted) {
+                                (true, true) => "sideBarBadgeBgMutedActive",
+                                (true, false) => "sideBarBadgeBgActive",
+                                (false, true) => "sideBarBadgeBgMuted",
+                                (false, false) => "sideBarBadgeBg",
+                            }),
+                            colors.color("sideBarBadgeFg"),
+                            row_bg,
                         );
                     }
 
@@ -270,13 +248,16 @@ impl FiltersMenuWidget {
                             .unwrap_or(btn_rect.right_center());
                         let menu_style = PopupMenuStyle::default_popup(&colors);
                         self.context_folder = Some(folder.id);
-                        self.context_menu.open_at(ui.ctx(), anchor, &menu_style);
+                        self.context_menu
+                            .open_at(ui.ctx(), anchor + CURSOR_SHIFT, &menu_style);
                     }
                 }
 
                 // Bottom "Edit" button (`_setup` in `window_filters_menu.cpp:438-442`).
+                let edit_title = tg_lang::tr::lng_filters_setup();
+                let edit_title = SideBarLabel::new(ui.painter(), &edit_title, rect.width());
                 let (edit_rect, edit_resp) = ui.allocate_exact_size(
-                    Vec2::new(rect.width(), SIDEBAR_FOLDER_BUTTON_HEIGHT),
+                    Vec2::new(rect.width(), edit_title.button_height()),
                     Sense::click(),
                 );
                 edit_resp.widget_info(|| {
@@ -288,30 +269,15 @@ impl FiltersMenuWidget {
                 });
                 if edit_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter()
-                        .rect_filled(edit_rect, CornerRadius::ZERO, sidebar_bg_active);
                 }
-                let edit_icon_rect = Rect::from_center_size(
-                    Pos2::new(edit_rect.center().x, edit_rect.top() + 23.0),
-                    Vec2::splat(30.0),
-                );
-                paint_style_icon(
+                paint_side_bar_ripple(ui.painter(), &edit_resp, &colors);
+                paint_icon_at(
                     ui.painter(),
-                    edit_icon_rect,
+                    side_bar_icon_pos(edit_rect, st::filters_edit),
                     st::filters_edit,
                     &colors,
-                    Some(sidebar_fg),
                 );
-                ui.painter().text(
-                    Pos2::new(
-                        edit_rect.center().x,
-                        edit_rect.top() + st::window_filters_button.text_top.0 as f32 + 5.0,
-                    ),
-                    Align2::CENTER_CENTER,
-                    tg_lang::tr::lng_filters_setup(),
-                    label_font.clone(),
-                    sidebar_fg,
-                );
+                edit_title.paint(ui.painter(), edit_rect, sidebar_fg);
                 if edit_resp.clicked() {
                     action = Some(FiltersMenuAction::OpenFoldersSettings);
                 }
@@ -328,21 +294,24 @@ impl FiltersMenuWidget {
         if let Some(folder_id) = self.context_folder {
             let menu_style = PopupMenuStyle::default_popup(&colors);
             let toggle_style = ToggleStyle::default_toggle(&colors);
-            let items = if folder_id == FilterId::ALL {
-                vec![
+            let mut items = vec![
+                if folder_id == FilterId::ALL {
                     MenuItem::action("edit_all", tg_lang::tr::lng_filters_setup_menu())
-                        .with_icon(IconKind::Edit),
-                    MenuItem::action("mark_read", tg_lang::tr::lng_context_mark_read_all())
-                        .with_icon(IconKind::Check),
-                ]
-            } else {
-                vec![
+                } else {
                     MenuItem::action("edit_folder", tg_lang::tr::lng_filters_context_edit())
-                        .with_icon(IconKind::Edit),
+                }
+                .with_style_icon(st::menu_icon_edit),
+            ];
+            // `MarkAsReadMenu` is offered while there is something to read.
+            if folders
+                .iter()
+                .any(|folder| folder.id == folder_id && folder.unread.badge_display(true).0 > 0)
+            {
+                items.push(
                     MenuItem::action("mark_read", tg_lang::tr::lng_context_mark_read_all())
-                        .with_icon(IconKind::Check),
-                ]
-            };
+                        .with_style_icon(st::menu_icon_mark_read),
+                );
+            }
             if let Some(triggered) = self.context_menu.show(
                 ui.ctx(),
                 Id::unique("tg_filters_sidebar_ctx"),
@@ -388,147 +357,35 @@ pub(crate) fn show_folder_tabs_counting(
 ) -> Option<FilterId> {
     ensure_tdesktop_fonts(ui.ctx());
     let colors = DialogColors::new(palette);
-    let mut selected_out = None;
     let bar_rect = ui
         .allocate_space(Vec2::new(ui.available_width(), HORIZONTAL_TABS_HEIGHT))
         .1;
-    ui.painter()
-        .rect_filled(bar_rect, CornerRadius::ZERO, colors.window_bg());
-
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
-    ScrollArea::horizontal()
-        .id_salt("tg_horizontal_folder_tabs")
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(&mut child, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.add_space(10.0);
-                ui.spacing_mut().item_spacing.x = 4.0;
-
-                for folder in folders {
-                    let active = folder.id == active_filter;
-                    let display_title = tabs_folder_title(folder);
-                    let (badge_count, badge_muted) = folder.unread.badge_display(include_muted);
-                    let font = font_id_from_style(st::dialogs_text_font);
-                    let title_w = ui
-                        .painter()
-                        .layout_no_wrap(display_title.clone(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x;
-                    let badge_text = if badge_count > 0 {
-                        format_sidebar_badge(badge_count)
-                    } else {
-                        String::new()
-                    };
-                    let badge_w = if badge_text.is_empty() {
-                        0.0
-                    } else {
-                        (badge_text.len() as f32 * 6.5 + 10.0).max(17.0) + 5.0
-                    };
-                    let tab_w = title_w + badge_w + 18.0;
-                    let (tab_rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(tab_w, HORIZONTAL_TABS_HEIGHT),
-                        Sense::click(),
-                    );
-                    let tab_label = if badge_count > 0 {
-                        format!("{display_title} ({badge_count} unread)")
-                    } else {
-                        display_title.clone()
-                    };
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::Button,
-                            true,
-                            active,
-                            tab_label.clone(),
-                        )
-                    });
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let fg = if active {
-                        colors.active_text_fg()
-                    } else if resp.hovered() {
-                        colors.bold_fg()
-                    } else {
-                        colors.sub_text_fg()
-                    };
-
-                    let text_x = tab_rect.left() + 9.0;
-                    if active {
-                        paint_semibold_text(
-                            ui.painter(),
-                            Pos2::new(text_x, tab_rect.center().y - 1.0),
-                            Align2::LEFT_CENTER,
-                            &display_title,
-                            font,
-                            fg,
-                        );
-                    } else {
-                        ui.painter().text(
-                            Pos2::new(text_x, tab_rect.center().y - 1.0),
-                            Align2::LEFT_CENTER,
-                            &display_title,
-                            font,
-                            fg,
-                        );
-                    }
-
-                    if !badge_text.is_empty() {
-                        let bw = badge_w - 5.0;
-                        let badge_rect = Rect::from_center_size(
-                            Pos2::new(text_x + title_w + 5.0 + bw * 0.5, tab_rect.center().y - 1.0),
-                            Vec2::new(bw, 17.0),
-                        );
-                        let bg = if active {
-                            colors.color("windowBgActive")
-                        } else if badge_muted {
-                            colors.color("dialogsUnreadBgMuted")
-                        } else {
-                            colors.color("dialogsUnreadBg")
-                        };
-                        ui.painter()
-                            .rect_filled(badge_rect, CornerRadius::same(9), bg);
-                        ui.painter().text(
-                            badge_rect.center(),
-                            Align2::CENTER_CENTER,
-                            &badge_text,
-                            FontId::new(10.0, family_regular()),
-                            colors.color("dialogsUnreadFg"),
-                        );
-                    }
-
-                    // Active bottom underline indicator (`st::dialogsFilterTabs`).
-                    if active {
-                        let line = Rect::from_min_max(
-                            Pos2::new(tab_rect.left() + 6.0, tab_rect.bottom() - 3.0),
-                            Pos2::new(tab_rect.right() - 6.0, tab_rect.bottom()),
-                        );
-                        ui.painter().rect_filled(
-                            line,
-                            CornerRadius::same(2),
-                            colors.color("windowBgActive"),
-                        );
-                    }
-
-                    if resp.clicked() {
-                        selected_out = Some(folder.id);
-                    }
-                }
-                ui.add_space(10.0);
-            });
-        });
-
-    // Bottom 1px hairline divider.
-    ui.painter().line_segment(
-        [
-            Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
-            Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, colors.divider()),
-    );
-
-    selected_out
+    let tabs: Vec<SliderTab> = folders
+        .iter()
+        .map(|folder| {
+            let label = tabs_folder_title(folder);
+            let (count, muted) = folder.unread.badge_display(include_muted);
+            SliderTab {
+                spoken: if count > 0 {
+                    format!("{label} ({count} unread)")
+                } else {
+                    label.clone()
+                },
+                label,
+                badge: (count > 0).then(|| (format_sidebar_badge(count), muted)),
+                active: folder.id == active_filter,
+            }
+        })
+        .collect();
+    let clicked = show_slider_tabs(
+        ui,
+        "tg_horizontal_folder_tabs",
+        bar_rect,
+        egui::Role::Button,
+        &tabs,
+        &colors,
+    )?;
+    folders.get(clicked).map(|folder| folder.id)
 }
 
 /// Title shown for `folder` in the vertical sidebar (`lng_filters_all` for the id-0 folder).
@@ -563,14 +420,101 @@ pub fn format_sidebar_badge(count: u32) -> String {
     }
 }
 
-fn elide_sidebar_label(title: &str, max_chars: usize) -> String {
-    if title.chars().count() <= max_chars {
-        title.to_owned()
-    } else {
-        let mut s: String = title.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('\u{2026}');
-        s
+/// The label of a button in the folder column, on up to three lines (`Ui::SideBarButton`).
+struct SideBarLabel {
+    galley: Arc<Galley>,
+}
+
+impl SideBarLabel {
+    fn new(painter: &Painter, title: &str, button_width: f32) -> Self {
+        let style = &st::window_filters_button;
+        let mut job = LayoutJob::simple(
+            title.to_owned(),
+            font_id_from_style(style.style.font),
+            Color32::PLACEHOLDER,
+            button_width - 2.0 * style.text_skip.0 as f32,
+        );
+        job.halign = egui::Align::Center;
+        // `kMaxLabelLines`.
+        job.wrap.max_rows = 3;
+        Self {
+            galley: painter.layout_job(job),
+        }
     }
+
+    /// `SideBarButton::resizeGetHeight`.
+    fn button_height(&self) -> f32 {
+        let rows = self.galley.rows.len().max(1) as f32;
+        let add = self.galley.size().y * (rows - 1.0) / rows;
+        SIDEBAR_FOLDER_BUTTON_HEIGHT + add.round()
+    }
+
+    fn paint(&self, painter: &Painter, button: Rect, fg: Color32) {
+        let top = button.top() + st::window_filters_button.text_top.0 as f32;
+        let at = Pos2::new(button.center().x, top);
+        painter.galley(at, Arc::clone(&self.galley), fg);
+    }
+}
+
+/// The ripple of a pressed button in the folder column; the pointer alone changes nothing.
+fn paint_side_bar_ripple(painter: &Painter, resp: &egui::Response, colors: &DialogColors<'_>) {
+    update_and_paint_ripple(
+        painter,
+        resp.id,
+        resp.rect,
+        RippleMask::Rect,
+        &RippleAnimationStyle::from_tg(&st::window_filters_button.ripple, colors),
+        resp.is_pointer_button_down_on(),
+        None,
+    );
+}
+
+/// `SideBarButton::iconLeft`, `iconTop`.
+fn side_bar_icon_pos(button: Rect, icon: tg_ui::tg_style::Icon) -> Pos2 {
+    let position = st::window_filters_button.icon_position;
+    let free = ((button.size() - icon_size(icon)) / 2.0).floor();
+    let at = |position: i32, free: f32| {
+        if position < 0 { free } else { position as f32 }
+    };
+    button.min + Vec2::new(at(position.x.0, free.x), at(position.y.0, free.y))
+}
+
+/// The counter over the icon of a folder, with a gap of `bg` around (`SideBarButton::paintEvent`,
+/// `validateIconCache`).
+fn paint_side_bar_badge(
+    painter: &Painter,
+    button: Rect,
+    text: String,
+    badge_bg: Color32,
+    fg: Color32,
+    bg: Color32,
+) {
+    let style = &st::window_filters_button;
+    let galley = painter.layout_no_wrap(text, font_id_from_style(style.badge_style.font), fg);
+    let height = style.badge_height.0 as f32;
+    let text_w = galley.size().x.ceil();
+    let width = (text_w + 2.0 * style.badge_skip.0 as f32).max(height);
+    let left = ((button.width() / 2.0).floor() + style.badge_position.x.0 as f32)
+        .min(button.width() - width - st::default_scroll_area.width.0 as f32);
+    let badge = Rect::from_min_size(
+        button.min + Vec2::new(left, style.badge_position.y.0 as f32),
+        Vec2::new(width, height),
+    );
+    let stroke = style.badge_stroke.0 as f32;
+    let radius = height / 2.0;
+    painter.rect_filled(badge.expand(stroke), radius + stroke, bg);
+    painter.rect_filled(badge, radius, badge_bg);
+    let font_height = galley.size().y.round();
+    paint_text_from_top(
+        painter,
+        Pos2::new(
+            badge.left() + ((width - text_w) / 2.0).floor(),
+            badge.top() + ((height - font_height) / 2.0).floor(),
+        ),
+        galley,
+        style.badge_style.font.scaled_size() as f32,
+        fg,
+    );
 }
 
 fn folder_style_icon(icon: FolderIconKind, active: bool) -> tg_ui::tg_style::Icon {
@@ -636,22 +580,6 @@ fn folder_style_icon(icon: FolderIconKind, active: bool) -> tg_ui::tg_style::Ico
         (FolderIconKind::Custom, false) => st::folders_custom,
         (FolderIconKind::Custom, true) => st::folders_custom_active,
     }
-}
-
-fn paint_folder_icon_styled(
-    painter: &Painter,
-    rect: Rect,
-    icon: FolderIconKind,
-    active: bool,
-    colors: &DialogColors<'_>,
-) {
-    let style_icon = folder_style_icon(icon, active);
-    let fg = if active {
-        colors.color("sideBarIconFgActive")
-    } else {
-        colors.color("sideBarIconFg")
-    };
-    paint_style_icon(painter, rect, style_icon, colors, Some(fg));
 }
 
 /// Paints a real tdesktop folder icon matching `ui/filter_icons.cpp` via `tg-ui`'s icon cache.

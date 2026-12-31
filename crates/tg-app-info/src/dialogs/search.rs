@@ -14,23 +14,28 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 use tg_history::{LocalDateTime, elide_text_right};
+use tg_ui::effects::ripple::{RippleMask, update_and_paint_ripple};
 use tg_ui::fonts::{family_regular, font_id_from_style};
 use tg_ui::icons::paint_style_icon;
-use tg_ui::stand_in::{Align, UnreadBadgeStyle};
+use tg_ui::stand_in::{Align, PopupMenuStyle, UnreadBadgeStyle};
+use tg_ui::style::RippleAnimationStyle;
 use tg_ui::tg_style::st;
 use tg_ui::theme::Colors;
-use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge};
+use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge, unread_badge_size_for_text_width};
 
 use crate::dialogs::backend::{
     ChatTypeFilter, DialogsBackend, RecentPeerItem, SearchRequest, SearchResults, SearchTab,
     SpecialRowKind, TopPeerItem,
 };
+use crate::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
 use crate::dialogs::layout::{
     DialogColors, RowPaintState, SEARCHED_BAR_HEIGHT, measure_text_i32, paint_dialog_row,
     paint_global_peer_row, paint_message_search_row, paint_peer_userpic, paint_section_bar,
     paint_semibold_text, paint_sponsored_peer_row,
 };
+use crate::dialogs::search_empty::show_empty_recent;
 use crate::dialogs::search_in_chat::{InChatSearch, show_in_chat_header};
+use crate::dialogs::slider_tabs::{SliderTab, show_slider_tabs};
 use crate::dialogs::strings;
 use tg_app_core::core_types::dto::contacts_extras::SponsoredPeerInfo;
 use tg_app_core::history::backend::ListState;
@@ -52,9 +57,10 @@ pub const HASHTAG_ROW_HEIGHT: f32 = 40.0;
 /// Height of a recent peer row (`st::recentPeersItem.height = 56px`).
 pub const RECENT_PEER_ROW_HEIGHT: f32 = 56.0;
 /// Width of one avatar cell in [`TopPeersStrip`] (`st::topPeers`).
-pub const TOP_PEER_CELL_WIDTH: f32 = 66.0;
+pub const TOP_PEER_CELL_WIDTH: f32 =
+    (2 * st::top_peers.photo_left.0 + st::top_peers.photo.0) as f32;
 /// Height of one avatar cell in [`TopPeersStrip`].
-pub const TOP_PEER_CELL_HEIGHT: f32 = 76.0;
+pub const TOP_PEER_CELL_HEIGHT: f32 = st::top_peers.height.0 as f32;
 
 /// Classification of a hashtag or cashtag search query (`Dialogs::HashOrCashtag`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -206,6 +212,14 @@ pub struct DialogsSearchState {
     pub(crate) shown_state: Option<ListState>,
     /// People often written to and found before, shown while nothing is typed.
     suggested: SuggestedPeers,
+    top_peer_menu: TopPeerMenu,
+}
+
+/// The menu of a person in the strip of frequent contacts, and of whom it is.
+#[derive(Debug, Clone, Default)]
+struct TopPeerMenu {
+    menu: EntryMenu,
+    peer: Option<PeerId>,
 }
 
 /// See [`DialogsSearchState::suggested`].
@@ -260,6 +274,7 @@ impl Default for DialogsSearchState {
             media_version: None,
             shown_state: None,
             suggested: SuggestedPeers::default(),
+            top_peer_menu: TopPeerMenu::default(),
         }
     }
 }
@@ -482,92 +497,32 @@ impl SearchStripTab {
     }
 }
 
-/// Paints the `st::dialogsSearchTabs` slider (semibold labels, `strictSkip` 18 px, snapped bar)
-/// inside `bar`, horizontally scrollable when it does not fit. Returns the clicked tab; the
-/// media tabs switch the column to global media results (`dialogs_search_from_controllers.cpp`).
+/// The strip of tabs in `bar`. Returns the clicked tab; the media tabs switch the column to
+/// global media results (`dialogs_search_from_controllers.cpp`).
 fn show_search_tabs_strip(
     ui: &mut Ui,
     bar: Rect,
     active: SearchStripTab,
     colors: &DialogColors<'_>,
 ) -> Option<SearchStripTab> {
-    const PADDING: f32 = 9.0;
-    const SKIP: f32 = 18.0;
-    const LABEL_TOP: f32 = 7.0;
-    const BAR_TOP: f32 = 30.0;
-    let font = font_id_from_style(st::semibold_font);
-    let labels: Vec<(SearchStripTab, String, f32)> = SEARCH_STRIP_TABS
-        .iter()
-        .map(|tab| {
-            let label = tab.label();
-            let w = measure_text_i32(ui.painter(), &label, font.clone()) as f32;
-            (*tab, label, w)
-        })
-        .collect();
-    let total = PADDING * 2.0
-        + labels.iter().map(|(_, _, w)| *w).sum::<f32>()
-        + SKIP * (labels.len().saturating_sub(1)) as f32;
-    let mut clicked = None;
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar));
-    ScrollArea::horizontal()
-        .id_salt("tg_search_tabs_strip")
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(&mut child, |ui| {
-            let (strip, _) = ui.allocate_exact_size(
-                Vec2::new(total.max(bar.width()), bar.height()),
-                Sense::hover(),
-            );
-            let mut x = strip.left() + PADDING;
-            for (idx, (tab, label, w)) in labels.iter().enumerate() {
-                let hit = Rect::from_min_size(
-                    Pos2::new(x - SKIP * 0.5, strip.top()),
-                    Vec2::new(w + SKIP, strip.height()),
-                );
-                let is_active = *tab == active;
-                let resp =
-                    ui.interact(hit, ui.scope_id().with(("search_tab", idx)), Sense::click());
-                resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::Tab, true, is_active, label.clone())
-                });
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    clicked = Some(*tab);
-                }
-                let fg = if is_active {
-                    colors.color("lightButtonFg")
-                } else {
-                    colors.sub_text_fg()
-                };
-                paint_semibold_text(
-                    ui.painter(),
-                    Pos2::new(x, strip.top() + LABEL_TOP),
-                    Align2::LEFT_TOP,
-                    label,
-                    font.clone(),
-                    fg,
-                );
-                if is_active {
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(x, strip.top() + BAR_TOP),
-                            Pos2::new(x + w, strip.bottom()),
-                        ),
-                        CornerRadius {
-                            nw: 2,
-                            ne: 2,
-                            sw: 0,
-                            se: 0,
-                        },
-                        colors.color("lightButtonFg"),
-                    );
-                }
-                x += w + SKIP;
-            }
-        });
-    clicked
+    let tabs = SEARCH_STRIP_TABS.map(|tab| {
+        let label = tab.label();
+        SliderTab {
+            spoken: label.clone(),
+            label,
+            badge: None,
+            active: tab == active,
+        }
+    });
+    let clicked = show_slider_tabs(
+        ui,
+        "tg_search_tabs_strip",
+        bar,
+        egui::Role::Tab,
+        &tabs,
+        colors,
+    )?;
+    SEARCH_STRIP_TABS.get(clicked).copied()
 }
 
 impl SearchStripMedia {
@@ -716,8 +671,6 @@ pub fn show_search_header_tabs(
     let mut action = None;
     let width = ui.available_width();
     let (_, tab_bar) = ui.allocate_space(Vec2::new(width, SEARCH_TABS_HEIGHT));
-    ui.painter()
-        .rect_filled(tab_bar, CornerRadius::ZERO, colors.window_bg());
     let active = state
         .media_tab
         .map_or(SearchStripTab::Scope(state.tab), SearchStripTab::Media);
@@ -735,14 +688,6 @@ pub fn show_search_header_tabs(
         }
         None => {}
     }
-    ui.painter().line_segment(
-        [
-            Pos2::new(tab_bar.left(), tab_bar.bottom() - 0.5),
-            Pos2::new(tab_bar.right(), tab_bar.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, colors.divider()),
-    );
-
     action.or(show_search_tags(ui, state, backend, palette))
 }
 
@@ -835,7 +780,7 @@ pub fn show_search_body(
             show_public_posts_intro(ui, width, results.posts_flood.as_ref(), &colors);
             return None;
         }
-        return show_search_suggestions(ui, width, state, backend, palette, &colors);
+        return show_search_suggestions(ui, width, state, backend, &colors);
     }
 
     let mut action = None;
@@ -1268,17 +1213,19 @@ fn show_search_suggestions(
     width: f32,
     state: &mut DialogsSearchState,
     backend: &dyn DialogsBackend,
-    palette: &Palette,
     colors: &DialogColors<'_>,
 ) -> Option<SearchViewAction> {
     let mut action = None;
     let time = ui.input(|i| i.time);
+    let view = ui.clip_rect().height();
+    let from = ui.cursor().top();
     state.suggested.refresh(backend, time);
     let top_peers = Arc::clone(&state.suggested.top);
     if !top_peers.is_empty() {
         let (_, bar_rect) = ui.allocate_space(Vec2::new(width, SEARCHED_BAR_HEIGHT));
-        let in_row = (width / TOP_PEER_CELL_WIDTH).floor().max(1.0) as usize;
-        let can_expand = top_peers.len() > in_row;
+        // `TopPeersStrip::setupHeader`.
+        let can_expand = top_peers.len() as f32 * TOP_PEER_CELL_WIDTH
+            > width + (TOP_PEER_CELL_WIDTH * 2.0 / 3.0).floor();
         let toggle_label = if !can_expand {
             None
         } else if state.top_peers_expanded {
@@ -1314,8 +1261,9 @@ fn show_search_suggestions(
             ui,
             width,
             &top_peers,
-            state.top_peers_expanded,
-            palette,
+            state.top_peers_expanded && can_expand,
+            backend.saved_messages_peer_id(),
+            &mut state.top_peer_menu,
             colors,
         ) {
             action = Some(act);
@@ -1324,13 +1272,16 @@ fn show_search_suggestions(
 
     // Recent search peers section (`RecentsController` in `dialogs_suggestions.cpp`).
     let recent = Arc::clone(&state.suggested.recent);
-    if !recent.is_empty() {
+    if recent.is_empty() {
+        let left = view - (ui.cursor().top() - from);
+        show_empty_recent(ui, left, colors);
+    } else {
         let (_, bar_rect) = ui.allocate_space(Vec2::new(width, SEARCHED_BAR_HEIGHT));
         let clear_hovered = ui
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| bar_rect.contains(p) && p.x > bar_rect.right() - 80.0);
-        let clear_all = tg_lang::tr::lng_recent_clear_all();
+        let clear_all = tg_lang::tr::lng_recent_clear();
         if let Some(clear_rect) = paint_section_bar(
             ui.painter(),
             bar_rect,
@@ -1343,6 +1294,9 @@ fn show_search_suggestions(
                 ui.scope_id().with("recent_clear_all"),
                 Sense::click(),
             );
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Link, true, clear_all.as_str())
+            });
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1369,8 +1323,12 @@ fn show_search_suggestions(
             );
 
             let photo_rect = Rect::from_min_size(
-                Pos2::new(row_rect.left() + 12.0, row_rect.top() + 8.0),
-                Vec2::splat(40.0),
+                row_rect.min
+                    + Vec2::new(
+                        st::recent_peers_item.photo_position.x.0 as f32,
+                        st::recent_peers_item.photo_position.y.0 as f32,
+                    ),
+                Vec2::splat(st::recent_peers_item.photo_size.0 as f32),
             );
             paint_peer_userpic(
                 ui.painter(),
@@ -1382,7 +1340,7 @@ fn show_search_suggestions(
                 colors,
             );
 
-            let text_left = row_rect.left() + 62.0;
+            let text_left = row_rect.left() + st::recent_peers_item.name_position.x.0 as f32;
             let right_edge = row_rect.right() - if selected { 34.0 } else { 12.0 };
 
             let name_font = font_id_from_style(st::semibold_font);
@@ -1393,7 +1351,10 @@ fn show_search_suggestions(
             );
             paint_semibold_text(
                 ui.painter(),
-                Pos2::new(text_left, row_rect.top() + 18.0),
+                Pos2::new(
+                    text_left,
+                    row_rect.top() + st::recent_peers_item.name_position.y.0 as f32 + 9.0,
+                ),
                 Align2::LEFT_CENTER,
                 &title,
                 name_font,
@@ -1406,7 +1367,10 @@ fn show_search_suggestions(
                 colors.sub_text_fg()
             };
             ui.painter().text(
-                Pos2::new(text_left, row_rect.top() + 38.0),
+                Pos2::new(
+                    text_left,
+                    row_rect.top() + st::recent_peers_item.status_position.y.0 as f32 + 9.0,
+                ),
                 Align2::LEFT_CENTER,
                 &item.status,
                 font_id_from_style(st::dialogs_text_font),
@@ -1468,122 +1432,186 @@ fn show_top_peers_strip(
     width: f32,
     peers: &[TopPeerItem],
     expanded: bool,
-    palette: &Palette,
+    saved_messages: PeerId,
+    menu: &mut TopPeerMenu,
     colors: &DialogColors<'_>,
 ) -> Option<SearchViewAction> {
     let mut action = None;
     let in_row = (width / TOP_PEER_CELL_WIDTH).floor().max(1.0) as usize;
+    let mut show_row = |ui: &mut Ui, row: &[TopPeerItem]| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for peer in row {
+                let contexted = menu.peer == Some(peer.peer_id);
+                let special = if peer.peer_id == saved_messages {
+                    SpecialRowKind::SavedMessages
+                } else {
+                    SpecialRowKind::None
+                };
+                let resp = show_top_peer_cell(ui, peer, special, contexted, colors);
+                if resp.clicked() {
+                    action = Some(SearchViewAction::OpenPeer(peer.peer_id));
+                } else if resp.secondary_clicked() {
+                    menu.peer = Some(peer.peer_id);
+                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.center());
+                    menu.menu.open_at(ui.ctx(), at);
+                }
+            }
+        });
+    };
 
     if expanded {
-        let rows = peers.len().div_ceil(in_row);
-        for row_idx in 0..rows {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let start = row_idx * in_row;
-                let end = (start + in_row).min(peers.len());
-                for peer in &peers[start..end] {
-                    if let Some(act) = paint_top_peer_cell(ui, peer, palette, colors) {
-                        action = Some(act);
-                    }
-                }
-            });
+        for row in peers.chunks(in_row) {
+            show_row(ui, row);
         }
     } else {
         ScrollArea::horizontal()
             .id_salt("tg_top_peers_strip")
             .auto_shrink([false, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for peer in peers {
-                        if let Some(act) = paint_top_peer_cell(ui, peer, palette, colors) {
-                            action = Some(act);
-                        }
-                    }
-                });
-            });
+            .show(ui, |ui| show_row(ui, peers));
     }
 
+    // `Suggestions::setupChats`, `showMenuRequests`.
+    if let Some(peer) = menu.peer {
+        let rows = [EntryMenuRow::attention(
+            "remove",
+            tg_lang::tr::lng_recent_remove(),
+            Some(st::menu_icon_delete_attention),
+        )];
+        let style = PopupMenuStyle::from_tg(&st::popup_menu_with_icons, colors);
+        let id = ui.scope_id().with("tg_top_peer_menu");
+        if menu
+            .menu
+            .show(ui.ctx(), id, &rows, &style, colors)
+            .is_some()
+        {
+            action = Some(SearchViewAction::RemoveTopPeer(peer));
+        }
+        if !menu.menu.is_open() {
+            menu.peer = None;
+        }
+    }
     action
 }
 
-fn paint_top_peer_cell(
+/// One person of `TopPeersStrip::paintStrip`.
+fn show_top_peer_cell(
     ui: &mut Ui,
     peer: &TopPeerItem,
-    palette: &Palette,
+    special: SpecialRowKind,
+    contexted: bool,
     colors: &DialogColors<'_>,
-) -> Option<SearchViewAction> {
+) -> egui::Response {
+    let style = &st::top_peers;
     let (cell_rect, resp) = ui.allocate_exact_size(
         Vec2::new(TOP_PEER_CELL_WIDTH, TOP_PEER_CELL_HEIGHT),
         Sense::click(),
     );
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, peer.full_title.as_str())
+    });
+    let selected = resp.hovered() || contexted;
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            cell_rect.shrink(3.0),
-            CornerRadius::same(8),
-            colors.color("dialogsBgOver"),
-        );
     }
+    let margin = st::top_peers_margin;
+    let inner = Rect::from_min_max(
+        cell_rect.min + Vec2::new(margin.left.0 as f32, margin.top.0 as f32),
+        cell_rect.max - Vec2::new(margin.right.0 as f32, margin.bottom.0 as f32),
+    );
+    let radius = st::top_peers_radius.0 as f32;
+    if selected {
+        ui.painter()
+            .rect_filled(inner, radius, colors.color("windowBgOver"));
+    }
+    update_and_paint_ripple(
+        ui.painter(),
+        resp.id,
+        inner,
+        RippleMask::RoundRect(radius),
+        &RippleAnimationStyle::default_ripple(colors),
+        resp.is_pointer_button_down_on(),
+        None,
+    );
 
-    let photo_rect = Rect::from_center_size(
-        Pos2::new(cell_rect.center().x, cell_rect.top() + 30.0),
-        Vec2::splat(st::top_peers_selector_userpic_size.0.min(44) as f32),
+    let photo_rect = Rect::from_min_size(
+        cell_rect.min + Vec2::new(style.photo_left.0 as f32, style.photo_top.0 as f32),
+        Vec2::splat(style.photo.0 as f32),
     );
     paint_peer_userpic(
         ui.painter(),
         photo_rect,
         peer.peer_id,
-        SpecialRowKind::None,
+        special,
         peer.color_index,
         &peer.full_title,
         colors,
     );
 
+    // What lies over the userpic has a gap around it (`TopPeersStrip::paintUserpic`).
+    let behind = if selected {
+        colors.color("windowBgOver")
+    } else {
+        colors.window_bg()
+    };
+    if peer.online {
+        let size = st::dialogs_online_badge_size.0 as f32;
+        let skip = st::dialogs_online_badge_skip;
+        let dot =
+            photo_rect.max - Vec2::new(skip.x.0 as f32 + size / 2.0, skip.y.0 as f32 + size / 2.0);
+        let stroke = st::dialogs_online_badge_stroke.0 as f32 / 2.0;
+        ui.painter().circle_filled(dot, size / 2.0 + stroke, behind);
+        ui.painter()
+            .circle_filled(dot, size / 2.0 - stroke, colors.online_badge_fg(false));
+    }
     if peer.unread_count > 0 {
         let badge_st = UnreadBadgeStyle {
             muted: peer.muted,
+            selected,
             align: Align::Right,
             ..UnreadBadgeStyle::default()
         };
+        let text = tg_history::format_unread_counter_short(
+            i32::try_from(peer.unread_count).unwrap_or(i32::MAX),
+        );
+        let text_w = measure_text_i32(ui.painter(), &text, badge_st.font.font_id());
+        let size = unread_badge_size_for_text_width(text_w as f32, &badge_st);
+        let badge = Rect::from_min_size(photo_rect.right_top() - Vec2::new(size.x, 0.0), size);
+        ui.painter()
+            .rect_filled(badge.expand(1.5), size.y / 2.0 + 1.5, behind);
         paint_unread_badge(
             ui.painter(),
-            &peer.unread_count.to_string(),
-            Pos2::new(photo_rect.right() + 2.0, photo_rect.bottom() - 18.0),
+            &text,
+            photo_rect.right_top(),
             &badge_st,
             UnreadBadgeKind::Dialogs,
             0,
             colors,
         );
-    } else if peer.online {
-        let dot_c = Pos2::new(photo_rect.right() - 5.0, photo_rect.bottom() - 5.0);
-        ui.painter().circle_filled(dot_c, 6.5, colors.window_bg());
-        ui.painter()
-            .circle_filled(dot_c, 4.5, colors.online_badge_fg(false));
     }
 
-    let name_font = FontId::new(11.0, family_regular());
-    let label = elide_text_right(&peer.short_name, (TOP_PEER_CELL_WIDTH - 8.0) as i32, |s| {
+    let name_font = font_id_from_style(style.name_style.font);
+    let name_w = TOP_PEER_CELL_WIDTH - 2.0 * style.name_left.0 as f32;
+    let name = if special == SpecialRowKind::SavedMessages {
+        tg_lang::tr::lng_saved_messages()
+    } else {
+        peer.short_name.clone()
+    };
+    let label = elide_text_right(&name, name_w as i32, |s| {
         measure_text_i32(ui.painter(), s, name_font.clone())
     });
     ui.painter().text(
-        Pos2::new(cell_rect.center().x, cell_rect.top() + 63.0),
-        Align2::CENTER_CENTER,
+        Pos2::new(
+            cell_rect.center().x,
+            cell_rect.top() + style.name_top.0 as f32,
+        ),
+        Align2::CENTER_TOP,
         label,
         name_font,
-        colors.bold_fg(),
+        colors.color("dialogsNameFg"),
     );
-
-    let _ = palette;
-    let resp = resp.on_hover_text(&peer.full_title);
-    if resp.clicked() {
-        Some(SearchViewAction::OpenPeer(peer.peer_id))
-    } else if resp.secondary_clicked() {
-        Some(SearchViewAction::RemoveTopPeer(peer.peer_id))
-    } else {
-        None
-    }
+    resp
 }
 
 /// Renders a chip pill for an active search scope restriction (e.g. searching inside Archive or a peer).

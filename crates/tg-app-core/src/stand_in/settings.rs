@@ -81,7 +81,8 @@ impl Default for SavedWindowColumns {
             third_column_width: DEFAULT_THIRD_COLUMN_WIDTH,
             third_section_extended_by: -1,
             tabbed_selector_section_enabled: false,
-            third_section_info_enabled: false,
+            // `Core::WindowColumns::thirdSectionInfoEnabled`.
+            third_section_info_enabled: true,
         }
     }
 }

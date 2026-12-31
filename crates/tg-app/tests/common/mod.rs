@@ -129,11 +129,12 @@ impl AppTestState {
         tg_app::clock::init_test_clock();
         let temp_dir = TempDir::new().expect("create temp settings dir");
         let settings_path = temp_dir.path().join("shell_settings.json");
-        let controller = WindowController::with_session(
-            MockSession::new(signed_in),
-            ShellSettings::default(),
-            settings_path,
-        );
+        // A new profile has the info of a chat in the third column of a wide window. These tests
+        // look at the chat alone and open the info themselves.
+        let mut settings = ShellSettings::default();
+        settings.columns.third_section_info_enabled = false;
+        let controller =
+            WindowController::with_session(MockSession::new(signed_in), settings, settings_path);
         Self {
             controller,
             last_theme_gen: u64::MAX,

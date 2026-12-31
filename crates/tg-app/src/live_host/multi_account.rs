@@ -1314,6 +1314,25 @@ impl MultiAccountWorkspaceHost {
                 }
                 entry.last_settings_badge_prefs = Some(prefs);
             }
+            // The counter at the back arrow of a chat (`TopBarWidget::updateUnreadBadge`).
+            let open = entry.workspace.controller().session();
+            let open = open.map_or(PeerId::ZERO, |session| session.active_peer());
+            let others = AccountUnreadEntry {
+                // Mentions have no part of their own here.
+                state: UnreadBadgeState {
+                    mentions: 0,
+                    ..entry.workspace.live_session().unread_state_besides(open)
+                },
+                include_muted_counter: entry.include_muted_counter,
+                count_unread_messages: entry.count_unread_messages,
+            };
+            let others = others.compute_badge();
+            entry
+                .workspace
+                .controller_mut()
+                .main_widget_mut()
+                .history_mut()
+                .set_other_unread(others.count, others.muted);
 
             if logout_requested {
                 action = MultiAccountFrameAction::LogoutAccount(self.active_slot);

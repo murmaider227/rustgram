@@ -1296,6 +1296,21 @@ fn select_letter_for_delete(ui: &Ui, id: Id, text: &str) {
     }
 }
 
+/// Takes Ctrl off a pressed Enter.
+fn line_break_without_ctrl(event: &mut egui::Event) {
+    if let egui::Event::Key {
+        key: egui::Key::Enter,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+        && modifiers.command
+        && !modifiers.alt
+    {
+        *modifiers = egui::Modifiers::NONE;
+    }
+}
+
 /// Renders a live entity-styled multi-line `egui::TextEdit` backed by [`RichEditState`].
 ///
 /// Updates [`RichEditState::entities`] via [`RichEditState::apply_text_diff`] whenever the text
@@ -1356,6 +1371,11 @@ pub fn show_rich_text_edit(
         ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
         ui.painter().add(egui::Shape::Noop)
     });
+
+    if ui.memory(|m| m.has_focus(id)) {
+        // Ctrl+Enter that sends nothing makes a line, as Enter with Shift does; egui knows only the latter.
+        ui.input_mut(|i| i.events.iter_mut().for_each(line_break_without_ctrl));
+    }
 
     let edit = TextEdit::multiline(&mut state.text)
         .id(id)
@@ -1421,6 +1441,50 @@ pub fn show_rich_text_edit(
     }
 
     output
+}
+
+/// A field of several lines with a line under it whose text has formatting (`Ui::InputField` with
+/// `setMarkdownSet` and `setMarkdownReplacesEnabled`); only `allowed` works in it.
+pub fn show_rich_field(
+    ui: &mut Ui,
+    id_salt: &str,
+    state: &mut RichEditState,
+    hint: &str,
+    style: crate::style::InputFieldStyle,
+    palette: &RichInputPalette,
+    allowed: &[FormatAction],
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt).with("_edit");
+    if let Some(at) = state.pending_cursor_char.take() {
+        let at = at.min(state.text.chars().count());
+        let mut field = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let place = CCursorRange::one(CCursor::new(at));
+        field.cursor.set_char_range(Some(place));
+        field.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    if ui.memory(|m| m.has_focus(id))
+        && let Some(action) = detect_format_shortcut(ui.ctx())
+        && allowed.contains(&action)
+    {
+        state.toggle_format(action, None);
+    }
+    let before = state.text.clone();
+    let entities = state.entities.clone();
+    let look = super::input_field::Formatted {
+        entities: &entities,
+        palette,
+    };
+    let field = super::input_field::InputField::multi_line(id_salt, &mut state.text, hint, style);
+    let response = field.formatted(look).show(ui);
+    if state.text != before {
+        state.apply_text_diff(&before);
+    }
+    let range = TextEdit::load_state(ui.ctx(), response.id).and_then(|s| s.cursor.char_range());
+    if let Some(range) = range {
+        state.sync_cursor_range(range);
+    }
+    response
 }
 
 /// Modal dialog state for `Ctrl+K` ("Create Link" / "Edit Link", `EditLinkBox` in `message_field.cpp`).
@@ -1907,6 +1971,43 @@ fn build_subsequence_u16_map(original: &str, stripped: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_enter_that_sends_nothing_makes_a_line() {
+        let key = |modifiers| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut state = RichEditState::from_text_with_entities(TextWithEntities::simple(""));
+        let ctx = egui::Context::default();
+        crate::fonts::register_tdesktop_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let id = egui::Id::unique("field");
+        ctx.memory_mut(|m| m.request_focus(id));
+        for event in [
+            egui::Event::Text("one".to_owned()),
+            key(egui::Modifiers::CTRL | egui::Modifiers::COMMAND),
+            egui::Event::Text("two".to_owned()),
+            key(egui::Modifiers::SHIFT),
+            egui::Event::Text("three".to_owned()),
+        ] {
+            let input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let palette = RichInputPalette::from_colors(Color32::BLACK, Color32::BLUE, false);
+                show_rich_text_edit(ui, id, &mut state, "", 13.0, 300.0, &palette, false);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(state.text, "one\ntwo\nthree");
+    }
 
     #[test]
     fn toggle_formatting_splits_merges_and_clears() {

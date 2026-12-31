@@ -7,6 +7,7 @@
 //! and `common_groups/info_common_groups_widget.cpp`).
 
 pub mod actions;
+pub mod topic_icon;
 use tg_app_core::history::sections_model::ForwardOptions;
 pub use tg_app_core::info::backend;
 pub mod balance_pill;
@@ -49,6 +50,8 @@ mod tests;
 #[cfg(test)]
 mod tests_media_pages;
 #[cfg(test)]
+mod tests_offers;
+#[cfg(test)]
 mod tests_own_page;
 #[cfg(test)]
 mod tests_peer_gifts;
@@ -63,7 +66,7 @@ mod tests_wp78;
 
 use tg_app_core::media::transfers::Started;
 
-pub use actions::{ProfileAction, ProfileActionsView};
+pub use actions::{ChatRole, ProfileAction, ProfileActionsView};
 pub use backend::{
     ChatAvailableReactionsMode, CommonGroupEntry, CreateChannelRequest, CreateGroupRequest,
     DownloadEntry, DownloadStatus, EmojiUserpicRequest, InfoBackend, InfoPeerKind,
@@ -116,7 +119,7 @@ pub use values::{
     normalize_username, slowmode_delay_by_index, slowmode_index_for_seconds,
     validate_username_syntax,
 };
-pub use wrap_widget::{InfoSection, InfoWrapEvent, InfoWrapWidget};
+pub use wrap_widget::{InfoSection, InfoWrapEvent, InfoWrapWidget, PageExtent};
 
 use egui::Ui;
 use tg_data::rights::ChatBannedRights;
@@ -864,6 +867,24 @@ impl InfoBackend for SinglePeerFallback {
         String,
     > {
         self.inner.import_no_paid_messages_token(peer_id, token)
+    }
+    fn contact_to_edit(&self, peer_id: PeerId) -> Option<crate::info::backend::ContactToEdit> {
+        self.inner.contact_to_edit(peer_id)
+    }
+    fn save_contact(
+        &mut self,
+        peer_id: PeerId,
+        edit: &crate::info::backend::ContactEdit,
+    ) -> Result<(), String> {
+        self.inner.save_contact(peer_id, edit)
+    }
+    fn share_contact(
+        &mut self,
+        person: PeerId,
+        targets: &[PeerId],
+        comment: &str,
+    ) -> Result<(), String> {
+        self.inner.share_contact(person, targets, comment)
     }
     fn contact_note(&self, peer_id: PeerId) -> Option<tg_text::TextWithEntities> {
         self.inner.contact_note(peer_id)

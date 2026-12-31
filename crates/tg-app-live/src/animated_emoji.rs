@@ -66,8 +66,39 @@ pub(crate) fn request_for_messages(live: &LiveSession, messages: &[HistoryMessag
         .filter(|msg| msg.media.is_none() && msg.service.is_none() && msg.text.entities.is_empty())
         .filter_map(|msg| single_emoji(&msg.text.text))
         .map(|emoji| animated_emoji_key(&emoji.text()))
-        .filter(|emoji| animated_emoji(emoji).is_none())
         .collect();
+    request(live, single);
+}
+
+/// Those of `emoji` that the set has a sticker for, in their order; none until the set is here.
+/// Asks for the set and for the files of these stickers. Never blocks.
+pub(crate) fn of_the_set(live: &LiveSession, emoji: &[String]) -> Vec<String> {
+    let known: Vec<(&String, String)> = emoji
+        .iter()
+        .filter_map(|text| Some((text, animated_emoji_key(&single_emoji(text)?.text()))))
+        .collect();
+    // The last one is loaded first.
+    request(
+        live,
+        known.iter().rev().map(|(_, key)| key.clone()).collect(),
+    );
+    let state = state_for(live);
+    let set = {
+        let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.set.clone()
+    };
+    known
+        .into_iter()
+        .filter(|(_, key)| {
+            let of_set = set.as_ref().is_some_and(|set| set.contains_key(key));
+            of_set || animated_emoji(key).is_some()
+        })
+        .map(|(text, _)| text.clone())
+        .collect()
+}
+
+fn request(live: &LiveSession, mut single: Vec<String>) {
+    single.retain(|emoji| animated_emoji(emoji).is_none());
     if single.is_empty() {
         return;
     }

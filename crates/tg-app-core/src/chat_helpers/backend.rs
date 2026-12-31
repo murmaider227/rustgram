@@ -248,18 +248,56 @@ pub struct GifItem {
     pub fps: f32,
 }
 
-/// Category quick-filter button in the GIFs tab footer (`GifSection` in `gifs_list_widget.cpp`).
+/// A category in the footer of the GIFs tab (`GifSection` in `gifs_list_widget.cpp`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GifCategory {
-    /// Stable category identifier (e.g. `"recent"`, `"trending"`, `"joy"`).
+    /// Stable category identifier (`"recent"`, or the emoji).
     pub id: String,
     /// Emoji glyph shown on the category button (empty for the built-in Recent clock icon).
     pub emoji: String,
-    /// Tooltip / accessible label.
+    /// Accessible label.
     pub label: String,
     /// Inline-bot search query triggered when this category is selected (empty = saved GIFs).
     pub query: String,
 }
+
+impl GifCategory {
+    /// The saved GIFs, always the first one (`Data::Stickers::RecentSetId`).
+    #[must_use]
+    pub fn recent() -> Self {
+        Self {
+            id: "recent".into(),
+            emoji: String::new(),
+            label: "Saved GIFs".into(),
+            query: String::new(),
+        }
+    }
+
+    /// The GIFs that are found by `emoji`.
+    #[must_use]
+    pub fn of_emoji(emoji: &str) -> Self {
+        Self {
+            id: emoji.into(),
+            emoji: emoji.into(),
+            label: emoji.into(),
+            query: emoji.into(),
+        }
+    }
+}
+
+/// `GifSearchEmojiFallback`: the categories when the server names none.
+pub const GIF_SEARCH_EMOJI: [&str; 10] = [
+    "\u{1f44d}",
+    "\u{1f618}",
+    "\u{1f60d}",
+    "\u{1f621}",
+    "\u{1f973}",
+    "\u{1f602}",
+    "\u{1f62e}",
+    "\u{1f644}",
+    "\u{1f60e}",
+    "\u{1f44e}",
+];
 
 /// One custom emoji of the emoji panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +319,8 @@ pub struct CustomEmojiSet {
     pub title: String,
     /// The emoji on its icon in the footer; the first of the set when it has none of its own.
     pub icon: Option<u64>,
+    /// This account made it (`StickersSetFlag::AmCreator`).
+    pub is_own: bool,
     /// It can only be used with Telegram Premium, which this account does not have.
     pub is_premium_only: bool,
     /// Its emoji in order.
@@ -330,6 +370,11 @@ pub trait ChatHelpersBackend {
     /// (`data/data_emoji_statuses.cpp:202-207`, `chat_helpers/emoji_list_widget.cpp`).
     fn emoji_groups(&self) -> Result<Vec<EmojiGroupInfo>, String> {
         Ok(Vec::new())
+    }
+
+    /// The groups of the Stickers tab (`EmojiStatuses::stickerGroupsValue`).
+    fn sticker_groups(&self) -> Result<Vec<EmojiGroupInfo>, String> {
+        self.emoji_groups()
     }
 
     /// The installed sets of custom emoji in the order of the server

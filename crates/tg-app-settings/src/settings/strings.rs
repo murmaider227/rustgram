@@ -115,7 +115,6 @@ pub const AUTOPLAY_ROUND_VIDEOS: &str = "Autoplay round video messages";
 pub const AUTOPLAY_VIDEO_STICKERS: &str = "Autoplay animated stickers";
 pub const TRANSLATION_SECTION: &str = "Translation";
 pub const SHOW_TRANSLATE_SUBTITLE: &str = "Add a Translate option to the message context menu";
-pub const CUSTOM_FONT_PH: &str = "Or type a font family name";
 pub const CUSTOM_ACCENT_TOOLTIP: &str = "Custom hex accent color";
 pub const APPLY_HEX_BTN: &str = "Apply Hex";
 pub const INVALID_HEX_TOAST: &str = "Enter a valid #RRGGBB hex color";
@@ -126,7 +125,6 @@ pub const STICKERS_ARCHIVED_TAB: &str = "Archived";
 pub const STICKERS_EMPTY_TAB: &str = "No sets in this tab.";
 pub const STICKERS_ARCHIVE_BTN: &str = "Archive";
 
-pub const FOLDERS_EMPTY: &str = "No custom folders yet.";
 pub const FOLDERS_RESTORED_TOAST: &str = "Folder restored";
 pub const FOLDERS_TABS_ON_TOP_SUBTITLE: &str =
     "Switch between vertical left sidebar and horizontal top tabs";
@@ -227,8 +225,6 @@ pub const DEBUG_SECRET_CODE_PH: &str = "Run secret code (e.g. debugmode, folders
 pub const DEBUG_RUN_BTN: &str = "Run";
 pub const DEBUG_LAYOUT_DIAGNOSTICS: &str = "Adaptive Layout Diagnostics";
 
-/// Calls / Speakers & Camera Rustgram copy.
-pub const CALLS_REFRESH_DEVICES: &str = "Refresh Devices";
 pub const CALLS_VOICE_VIDEO_TITLE: &str = "Voice and video calls";
 pub const CALLS_SAME_AS_ABOVE: &str = "Same devices as in settings above";
 pub const CALLS_SPEAKER_VOLUME: &str = "Call speaker volume";

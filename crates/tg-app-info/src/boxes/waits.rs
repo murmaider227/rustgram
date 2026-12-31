@@ -105,12 +105,17 @@ pub(super) fn asks_server(kind: &BoxKind, action: &str) -> bool {
             action == "confirm"
                 && matches!(
                     s.tag,
-                    ConfirmTag::ConvertToGigagroup(_) | ConfirmTag::DeactivateAllUsernames(_)
+                    ConfirmTag::ConvertToGigagroup(_)
+                        | ConfirmTag::DeactivateAllUsernames(_)
+                        | ConfirmTag::AddBot { .. }
+                        | ConfirmTag::DeleteContact(_)
+                        | ConfirmTag::ResetContactPhoto(_)
                 )
         }
         BoxKind::AddContact(_) | BoxKind::CreateGroup(_) | BoxKind::CreateCommunity(_) => {
             action == "create"
         }
+        BoxKind::EditContact(s) => action == "save" && s.can_save(),
         BoxKind::CreateChannel(_)
         | BoxKind::EditPeerInfo(_)
         | BoxKind::EditPermissions(_)
@@ -217,6 +222,7 @@ impl BoxKind {
     fn chat_in_question(&mut self) -> Option<PeerId> {
         match self {
             Self::EditPeerInfo(s) => Some(s.peer_id),
+            Self::EditContact(s) => Some(s.peer_id),
             Self::Username(s) => Some(s.peer_id),
             Self::ModerateMessages(s) => Some(s.peer_id),
             Self::DeleteMessages(s) => Some(s.peer_id),
@@ -229,9 +235,11 @@ impl BoxKind {
                 _ => self.edited_peer_mut().copied(),
             },
             Self::Confirm(s) => match s.tag {
-                ConfirmTag::ConvertToGigagroup(peer) | ConfirmTag::DeactivateAllUsernames(peer) => {
-                    Some(peer)
-                }
+                ConfirmTag::AddBot { chat: peer, .. }
+                | ConfirmTag::ConvertToGigagroup(peer)
+                | ConfirmTag::DeactivateAllUsernames(peer)
+                | ConfirmTag::DeleteContact(peer)
+                | ConfirmTag::ResetContactPhoto(peer) => Some(peer),
                 _ => None,
             },
             _ => self.edited_peer_mut().copied(),
@@ -242,6 +250,7 @@ impl BoxKind {
     pub(super) fn error_text(&self) -> Option<&str> {
         let error = match self {
             Self::AddContact(s) => &s.error,
+            Self::EditContact(s) => &s.error,
             Self::CreateGroup(s) => &s.error,
             Self::CreateChannel(s) => &s.error,
             Self::EditPeerInfo(s) => &s.error,

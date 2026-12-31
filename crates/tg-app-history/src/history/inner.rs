@@ -10,12 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::history::delete_collapse::{CollapseScroll, Removal};
 use crate::history::read_receipts::ContextMenuEngagementInfo;
-use egui::{
-    Color32, CornerRadius, FontId, Id, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, FontId, Id, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
 use tg_history::consts::{
-    FontMetrics, HISTORY_PHOTO_LEFT, HISTORY_UNREAD_BAR_MARGIN, LINE_WIDTH, MSG_MARGIN,
-    MSG_MAX_WIDTH, MSG_PADDING, MSG_PHOTO_SIZE, MSG_PHOTO_SKIP,
+    FontMetrics, HISTORY_PHOTO_LEFT, MSG_MARGIN, MSG_MAX_WIDTH, MSG_PADDING, MSG_PHOTO_SIZE,
+    MSG_PHOTO_SKIP,
 };
 use tg_history::{
     AttachMetadata, BottomInfoInput, DocumentInput, DocumentKind, ElementChatMode,
@@ -24,9 +22,10 @@ use tg_history::{
     MediaInput, MessageInput, MessageLayout, MessagePosition, PhotoInput, PollAnswerInput,
     PollInput, ReplyInput, ServiceInput, ServiceLayout, Size, StickerInput, StickerKind,
     WebPageInput, count_service_date_rect, date_badge_height, layout_message,
-    layout_service_message, unread_bar_height,
+    layout_service_message, unread_bar_height, unread_bar_margin_top,
 };
 use tg_ui::stand_in::PopupMenuStyle;
+use tg_ui::tg_style::st;
 use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::buttons::IconKind;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
@@ -35,8 +34,8 @@ use crate::bots::inline_keyboard::{InlineKeyboardActivation, InlineKeyboardState
 use crate::history::album::{self, AlbumView, Albums};
 use crate::history::backend::{
     HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo, HistorySlice, Loadable,
-    MessageSummaryEntry, ReplyLink, ServiceAction, TranscribeLimitsView, to_hist_full,
-    to_hist_peer,
+    MessageSummaryEntry, ReplyLink, ServiceAction, ServiceLinkTarget, TranscribeLimitsView,
+    to_hist_full, to_hist_peer,
 };
 use crate::history::bubble::{
     InlineKeyboardRenderCtx, MessagePaintEvent, ReactionUserpics, ServiceCardAction,
@@ -46,6 +45,7 @@ use crate::history::bubble::{
 };
 use crate::history::copy_restriction;
 use crate::history::copy_selection::{self, SelectionCopy, UponSelected};
+use crate::history::corner_strip;
 use crate::history::inline_media::CoverTag;
 use crate::history::inline_media::HistoryMediaRuntime;
 use crate::history::media::{
@@ -144,14 +144,24 @@ fn index_among(messages: &[HistoryMessage], id: MsgId) -> Option<usize> {
 /// (`HistoryMediaRuntime::sync_peer_audio_tracks`): its descriptor has to be there by then.
 fn media_feeds_audio_playlist(msg: &HistoryMessage) -> bool {
     matches!(
-        msg.media,
+        file_media(msg),
         Some(HistoryMedia::Voice(_) | HistoryMedia::RoundVideo(_) | HistoryMedia::Document(_))
     )
+}
+
+/// The media of `msg`, or what stands above the question of its poll.
+pub(super) fn file_media(msg: &HistoryMessage) -> Option<&HistoryMedia> {
+    match msg.media.as_ref()? {
+        HistoryMedia::Poll(poll) if poll.media.is_some() => poll.media.as_deref(),
+        media => Some(media),
+    }
 }
 
 /// Events bubbled up from [`HistoryInnerWidget`] to [`crate::history::HistoryWidget`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InnerEvent {
+    /// «Set as Quick» in the menu of a reaction.
+    SetQuickReaction(String),
     /// Start replying to `msg_id`.
     Reply(MsgId),
     /// Open Draw-to-Reply photo editor on `msg_id` (`history_view_draw_to_reply.cpp`).
@@ -509,6 +519,8 @@ pub struct HistoryInnerWidget {
     /// A left-button text drag began in a message and the button is still held
     /// (`MouseAction::Selecting`): see `inner_drag_select.rs`.
     text_drag_active: bool,
+    /// The message whose text is pressed while others are selected: the release selects it.
+    selection_press: Option<MsgId>,
     /// When the drag auto-scroll last ticked (`Ui::DraggingScrollManager`'s timer), while the
     /// pointer is held past the list's top or bottom.
     drag_scroll_clock: Option<f64>,
@@ -532,6 +544,10 @@ pub struct HistoryInnerWidget {
     /// `ShowAtUnreadMsgId`: the next paint scrolls the "Unread messages" bar to the top of the
     /// view (`HistoryWidget::unreadBarTop`) instead of pinning to the bottom.
     pending_scroll_to_unread_bar: bool,
+    /// The view was up in a long history: the oldest pages go once it is back at the bottom.
+    unload_due: bool,
+    /// Width of the list in the last frame.
+    last_viewport_w: i32,
     /// Last measured viewport height.
     last_viewport_h: f32,
     scroll_date: scroll_date::ScrollDate,
@@ -632,6 +648,10 @@ pub struct HistoryInnerWidget {
     reduced_motion: bool,
     /// Hover fade animation tracker for bubble corner quick actions.
     bubble_hover_quick_actions: crate::history::quick_action::BubbleHoverQuickActions,
+    /// The corner buttons on the screen: their message, their places and the frame that drew them.
+    corner_buttons: Option<(MsgId, Vec<Rect>, u64)>,
+    /// The quick reaction of the bubble under the pointer.
+    corner_strip: corner_strip::CornerStrip,
     /// Messages of the opened slice whose inline media has not been asked for yet: `load_peer`
     /// asks for the ones near the viewport on the first frame, the rest follow frame by frame.
     media_backlog: HashSet<MsgId>,
@@ -687,6 +707,7 @@ impl HistoryInnerWidget {
             revealed: item_reveal::RevealedItems::default(),
             pending_scroll_y: None,
             text_drag_active: false,
+            selection_press: None,
             drag_scroll_clock: None,
             pending_scroll_to_bottom: true,
             pending_open: None,
@@ -696,6 +717,8 @@ impl HistoryInnerWidget {
             jump_missed: false,
             pending_jump_msg: None,
             pending_scroll_to_unread_bar: false,
+            unload_due: false,
+            last_viewport_w: 0,
             last_viewport_h: 600.0,
             scroll_date: scroll_date::ScrollDate::default(),
             has_keys: true,
@@ -746,6 +769,8 @@ impl HistoryInnerWidget {
             quick_reaction_emoji: crate::history::quick_action::DEFAULT_QUICK_REACTION_EMOJI
                 .to_owned(),
             reduced_motion: false,
+            corner_buttons: None,
+            corner_strip: corner_strip::CornerStrip::default(),
             bubble_hover_quick_actions:
                 crate::history::quick_action::BubbleHoverQuickActions::default(),
             media_backlog: HashSet::new(),
@@ -1090,6 +1115,13 @@ impl HistoryInnerWidget {
     /// See [`HistoryMediaRuntime::close_floating_round`].
     pub fn close_floating_round(&mut self) {
         self.media_runtime.close_floating_round();
+    }
+
+    /// The reaction of a double click and of the button at a bubble, as the account chose it.
+    pub fn set_quick_reaction(&mut self, key: String) {
+        if !key.trim().is_empty() {
+            self.quick_reaction_emoji = key;
+        }
     }
 
     /// Applies [`tg_core::settings::CoreSettings`] autoplay, audio, and quick-action preferences.
@@ -2451,19 +2483,7 @@ impl HistoryInnerWidget {
             if let Some(next_msg) = self.messages.get(idx) {
                 self.layout_cache.remove(&next_msg.id);
             }
-            let prev_unread_bar = self
-                .list
-                .unread_bar_index
-                .map(|u| if u >= idx { u + 1 } else { u });
-            // The other items keep their measured heights; only the new one is estimated.
-            let mut items = self.list.items().to_vec();
-            items.insert(
-                idx,
-                build_list_item(&msg, is_group, self.large_emoji, self.layout_wide),
-            );
-            self.messages.insert(idx, msg);
-            self.list.set_items(items);
-            self.list.set_unread_bar(prev_unread_bar);
+            self.insert_at(idx, msg, is_group);
             idx
         };
         if was_at_bottom && inserted_idx + 1 == self.messages.len() {
@@ -2496,6 +2516,23 @@ impl HistoryInnerWidget {
             self.restore_scroll_state(anchor);
         }
         true
+    }
+
+    /// Puts `msg` before the message `idx`. The other items keep their measured heights; only the
+    /// new one is estimated.
+    fn insert_at(&mut self, idx: usize, msg: HistoryMessage, is_group: bool) {
+        let prev_unread_bar = self
+            .list
+            .unread_bar_index
+            .map(|u| if u >= idx { u + 1 } else { u });
+        let mut items = self.list.items().to_vec();
+        items.insert(
+            idx,
+            build_list_item(&msg, is_group, self.large_emoji, self.layout_wide),
+        );
+        self.messages.insert(idx, msg);
+        self.list.set_items(items);
+        self.list.set_unread_bar(prev_unread_bar);
     }
 
     /// Whether text or messages are selected.
@@ -2875,7 +2912,8 @@ impl HistoryInnerWidget {
     /// Loads the slice before the first loaded message (`HistoryList::check_preload` top) and
     /// prepends it, starting the media of its messages.
     pub fn load_older_slice(&mut self, backend: &dyn HistoryBackend, peer_kind: PeerKind) {
-        let Some(first) = self.messages.first() else {
+        let is_line = |m: &&HistoryMessage| m.id == MsgId::JOINED_LINE;
+        let Some(first) = self.messages.iter().find(|m| !is_line(m)) else {
             return;
         };
         // While the page is requested the list stays as it is; the preload check asks again on
@@ -3230,7 +3268,8 @@ impl HistoryInnerWidget {
         }
         self.list
             .set_collapse_gaps(self.delete_collapse.render_gaps());
-        let content_pad_bottom = 12 + self.list.collapse_gap_total();
+        let content_pad_bottom =
+            tg_history::consts::HISTORY_PADDING_BOTTOM + self.list.collapse_gap_total();
         let mut laid_out_this_frame = 0usize;
 
         // When pinning to the bottom (initial load, peer switch, or newly appended messages),
@@ -3359,6 +3398,18 @@ impl HistoryInnerWidget {
             }
         }
 
+        // `HistoryWidget::updateHistoryGeometry`: a list that was at its end stays there when the
+        // room for it changes.
+        let resized = self.last_viewport_w != 0 && self.last_viewport_w != viewport_w;
+        self.last_viewport_w = viewport_w;
+        if resized
+            && !self.scrolled_up
+            && self.list.loaded_at_bottom
+            && self.pending_scroll_y.is_none()
+        {
+            self.pending_scroll_to_bottom = true;
+        }
+
         // Resolve pending scroll-to-bottom target.
         let mut pinning_to_bottom = false;
         if self.pending_scroll_to_bottom {
@@ -3432,7 +3483,9 @@ impl HistoryInnerWidget {
             if explicit_scroll_y.is_some() {
                 egui::scroll_area::State::default().store(ui.ctx(), expected_scroll_id);
             }
+            let own_style = crate::history::look::set_scroll_bar_style(ui, colors);
             let out = scroll_area.show_viewport(ui, |ui, viewport| {
+                ui.set_style(own_style);
                 let mut vis_top = viewport.min.y.floor() as i32;
                 let mut vis_bottom = viewport.max.y.ceil() as i32;
                 let was_at_bottom = self.is_at_loaded_bottom(vis_bottom);
@@ -3683,6 +3736,7 @@ impl HistoryInnerWidget {
                 // Layouts invalidated by an action taken while painting: dropped after the
                 // loop, so the paint can borrow the cache instead of cloning each layout.
                 let mut invalidated: Vec<MsgId> = Vec::new();
+                let mut corner_reaction_at = None;
 
                 // Phase 2: Paint visible items only!
                 let last_shown = self
@@ -3702,6 +3756,7 @@ impl HistoryInnerWidget {
                     });
                     let msg = album_message.unwrap_or(&self.messages[v.index]);
                     let mut clicked_part = None;
+                    let mut clicked_row = None;
                     let item = &self.list.items()[v.index];
                     // The message flying from the field is drawn in the flight's layer, which is
                     // moved after the paint (tdesktop skips it here and draws the view itself).
@@ -3789,20 +3844,6 @@ impl HistoryInnerWidget {
                         let parts = album::selection_of(&part_ids, |id| self.is_selected(id));
                         if parts.is_empty() { sel } else { parts }
                     };
-                    if sel.is_full() {
-                        // The date badge and the unread bar above the message stay untinted
-                        // (`Message::draw` fills from below them).
-                        let skip = item.displayed_date_height
-                            + if item.has_unread_bar {
-                                unread_bar_height()
-                            } else {
-                                0
-                            };
-                        let mut tint = row_rect;
-                        tint.min.y = (tint.min.y + skip as f32).min(tint.max.y);
-                        ui.painter()
-                            .rect_filled(tint, CornerRadius::ZERO, colors.select_overlay);
-                    }
 
                     // Jump-to-message full-row highlight overlay (`ElementHighlighter`).
                     let mut hl = self.highlighter.state_for(full_id, now_ms);
@@ -3835,7 +3876,7 @@ impl HistoryInnerWidget {
                             .painter()
                             .layout_no_wrap(
                                 date_label.clone(),
-                                FontId::proportional(12.5),
+                                crate::history::bubble::service_font(),
                                 colors.service_fg,
                             )
                             .size()
@@ -3859,7 +3900,7 @@ impl HistoryInnerWidget {
                             ui.painter(),
                             row_origin.x,
                             content_rect.width(),
-                            top_decor_y + (LINE_WIDTH + HISTORY_UNREAD_BAR_MARGIN) as f32 * 0.5,
+                            top_decor_y,
                             colors,
                         );
                     }
@@ -3882,6 +3923,26 @@ impl HistoryInnerWidget {
                             )
                         });
                     }
+
+                    // Own messages make room for the circle of the selection
+                    // (`Element::AdditionalSpaceForSelectionCheckbox`).
+                    let row_origin = row_origin
+                        + Vec2::new(
+                            match self.layout_cache.get(&msg.id).map(|cached| &cached.layout) {
+                                Some(CachedItemLayout::Message(layout))
+                                    if show_selection_checks && layout.has_right_layout =>
+                                {
+                                    let taken = layout.geometry.x + layout.geometry.width;
+                                    let room = row_rect.width() as i32
+                                        - taken
+                                        - st::msg_padding.right.raw()
+                                        - st::msg_selection_offset.raw();
+                                    room.clamp(-st::msg_selection_offset.raw(), 0) as f32
+                                }
+                                _ => 0.0,
+                            },
+                            0.0,
+                        );
 
                     // Paint cached message or service layout, borrowed from the cache. A
                     // layout invalidated earlier on this frame is treated as already gone.
@@ -3915,6 +3976,12 @@ impl HistoryInnerWidget {
                                     colors,
                                 ) {
                                     match svc_act {
+                                        ServiceCardAction::Open(ServiceLinkTarget::Peer(peer)) => {
+                                            events.push(InnerEvent::OpenPeer(peer));
+                                        }
+                                        ServiceCardAction::Open(ServiceLinkTarget::Message(id)) => {
+                                            jump_to_msg = Some((msg.id, id));
+                                        }
                                         ServiceCardAction::NoForwards(nfr_act) => match nfr_act {
                                             crate::history::no_forwards_request::NoForwardsRequestAction::Accept(mid) => {
                                                 invalidated.push(mid);
@@ -4311,6 +4378,9 @@ impl HistoryInnerWidget {
                                                     && show_selection_checks
                                                 {
                                                     clicked_part = Some(part);
+                                                } else if show_selection_checks {
+                                                    // `toggleSelectionByHandlerClick`.
+                                                    clicked_row = Some(msg_id);
                                                 } else if let Some(part) = part {
                                                     events.push(InnerEvent::OpenMedia {
                                                         msg_id: part,
@@ -4353,6 +4423,9 @@ impl HistoryInnerWidget {
                                                     && part_ids.contains(&msg_id) =>
                                             {
                                                 clicked_part = Some(msg_id);
+                                            }
+                                            MediaInteraction::SaveAs { .. } if show_selection_checks => {
+                                                clicked_row = Some(msg.id);
                                             }
                                             MediaInteraction::SaveAs { msg_id, file_name } => {
                                                 events.push(InnerEvent::OpenFile {
@@ -4460,6 +4533,15 @@ impl HistoryInnerWidget {
                                             }
                                             MediaInteraction::ToggleVoicePlay { .. } => {}
                                         },
+                                        // While messages are selected, a press on text is one on the
+                                        // message (`HistoryInner::mouseActionStart`).
+                                        MessagePaintEvent::TextDragStart { .. }
+                                            if show_selection_checks =>
+                                        {
+                                            self.selection_press = Some(msg.id);
+                                        }
+                                        MessagePaintEvent::TextDragUpdate { .. }
+                                            if show_selection_checks => {}
                                         MessagePaintEvent::TextDragStart { msg_id, char_index } => {
                                             // The caption of a file in an album is the text of
                                             // that part.
@@ -4680,13 +4762,21 @@ impl HistoryInnerWidget {
                         events.push(InnerEvent::Offer(action));
                     }
 
-                    // Multi-select checkbox on the left edge of each message row.
+                    // The circle at the right end of each message (`Message::draw`).
                     if show_selection_checks && !msg.is_service() {
-                        let check_center = Pos2::new(
-                            row_origin.x + 14.0,
-                            row_rect.bottom() - MSG_MARGIN.bottom as f32 - 16.0,
+                        let size = st::msg_selection_check.size.raw() as f32;
+                        let bubble = self.last_painted_bubble_rects.get(&msg.id);
+                        let bottom = bubble.map_or(row_rect.bottom(), |rect| rect.bottom());
+                        let right = row_rect.right()
+                            - (st::msg_selection_offset.raw() as f32 - size) / 2.0
+                            - (st::msg_padding.right.raw() / 2) as f32
+                            - st::history_scroll.deltax.raw() as f32;
+                        let bottom = bottom - st::msg_selection_bottom_skip.raw() as f32;
+                        let place = Rect::from_min_max(
+                            Pos2::new(right - size, bottom - size),
+                            Pos2::new(right, bottom),
                         );
-                        paint_selection_checkbox(ui.painter(), check_center, sel.is_full(), colors);
+                        paint_selection_checkbox(ui.painter(), place, sel.is_full(), colors);
                     }
 
                     // Bubble hover corner quick actions (Reply / React / Forward).
@@ -4694,7 +4784,28 @@ impl HistoryInnerWidget {
                         && !msg.is_service()
                         && let Some(&bubble_rect) = self.last_painted_bubble_rects.get(&msg.id)
                     {
-                        let row_hovered = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
+                        // Over the bubble, or over the buttons, which stand out of its corners.
+                        let over = bubble_rect.expand2(Vec2::new(25.0, 12.0));
+                        let shown = self.bubble_hover_quick_actions.shown_for(msg.id);
+                        let area = if shown { over } else { bubble_rect };
+                        // The buttons reach into the rows above and below, and keep the pointer there.
+                        let with_menu = self.corner_strip.has_menu().then(|| self.corner_strip.message());
+                        let on_buttons_of = self
+                            .corner_buttons
+                            .as_ref()
+                            .filter(|(_, places, frame)| {
+                                frame + 1 >= ui.ctx().cumulative_frame_nr()
+                                    && places.iter().any(|place| ui.rect_contains_pointer(*place))
+                            })
+                            .map(|(of, _, _)| *of)
+                            .or(with_menu);
+                        let row_hovered = match on_buttons_of {
+                            Some(of) => of == msg.id,
+                            None => {
+                                (row_resp.hovered() || ui.rect_contains_pointer(row_rect))
+                                    && ui.rect_contains_pointer(area)
+                            }
+                        };
                         let qa_opacity = self.bubble_hover_quick_actions.opacity_for(
                             msg.id,
                             row_hovered,
@@ -4706,24 +4817,40 @@ impl HistoryInnerWidget {
                         if row_hovered && self.bubble_hover_quick_actions.is_animating() {
                             ui.ctx().request_repaint();
                         }
+                        if row_hovered
+                            && let Some(wait) = self
+                                .bubble_hover_quick_actions
+                                .shows_in((now_ms as f64) * 0.001)
+                        {
+                            ui.ctx().request_repaint_after_secs(wait as f32 + 0.01);
+                        }
                         let has_right_layout = !invalidated.contains(&msg.id)
                             && matches!(
                                 self.layout_cache.get(&msg.id).map(|cached| &cached.layout),
                                 Some(CachedItemLayout::Message(l)) if l.has_right_layout
                             );
+                        let mut corner_buttons = Vec::new();
+                        let mut corner_reaction = None;
                         if qa_opacity > 0.02
                             && let Some(qa_out) =
                                 crate::history::quick_action::show_bubble_hover_quick_actions(
                                     ui,
-                                    bubble_rect,
-                                    row_rect,
-                                    has_right_layout,
-                                    msg,
-                                    self.corner_reply,
-                                    self.corner_reaction,
-                                    &self.quick_reaction_emoji,
+msg,
+                                    crate::history::quick_action::CornerButtons {
+                                        reply: self.corner_reply
+                                            && !has_right_layout
+                                            && !msg.outgoing
+                                            && matches!(peer.summary.kind, PeerKind::Group)
+                                            && peer.summary.can_send,
+                                        reaction: self.corner_reaction,
+                                        has_share_button: msg.is_post,
+                                        has_right_layout,
+                                        place: (bubble_rect, row_rect),
+                                    },
                                     qa_opacity,
                                     colors,
+                                    &mut corner_buttons,
+                                    &mut corner_reaction,
                                 )
                         {
                             match qa_out {
@@ -4745,9 +4872,16 @@ impl HistoryInnerWidget {
                                 }
                             }
                         }
+                        if let Some(button) = corner_reaction {
+                            corner_reaction_at = Some((msg.id, button, qa_opacity));
+                        }
+                        if !corner_buttons.is_empty() || corner_reaction.is_some() {
+                            let frame = ui.ctx().cumulative_frame_nr();
+                            self.corner_buttons = Some((msg.id, corner_buttons, frame));
+                        }
                     }
 
-                    let (mut clicked_row, mut range_to) = (None, None);
+                    let mut range_to = None;
                     // Row-level right-click context menu, double-click quick action & multi-select click.
                     let row_secondary_clicked = row_resp.secondary_clicked()
                         || (ui.rect_contains_pointer(row_rect)
@@ -4814,6 +4948,45 @@ impl HistoryInnerWidget {
                     }
 
                     painted_this_frame += 1;
+                }
+
+                // Over every message (`Reactions::Manager::paint` after the list).
+                if let Some((msg_id, button, opacity)) = corner_reaction_at {
+                    let place = corner_strip::StripPlace {
+                        button,
+                        visible: ui.clip_rect(),
+                        opacity,
+                        now: (now_ms as f64) * 0.001,
+                        reduced_motion: self.reduced_motion,
+                    };
+                    let list = || backend.reaction_strip_emojis(Some(self.peer_id));
+                    self.corner_strip
+                        .follow(msg_id, &self.quick_reaction_emoji, list);
+                    let mut keeps = Vec::new();
+                    let emoji = self.assets.emoji();
+                    let picked = self
+                        .corner_strip
+                        .show(ui, &place, emoji, colors, &mut keeps);
+                    if let Some((_, places, _)) = &mut self.corner_buttons {
+                        places.append(&mut keeps);
+                    }
+                    if picked.is_some() {
+                        self.bubble_hover_quick_actions.hide();
+                        self.corner_strip = corner_strip::CornerStrip::default();
+                    }
+                    events.extend(picked.map(|picked| match picked {
+                        corner_strip::StripAction::React(key) if key == PAID_REACTION_KEY => {
+                            InnerEvent::OpenPaidReactions(msg_id)
+                        }
+                        corner_strip::StripAction::React(emoji) => {
+                            InnerEvent::ToggleReaction { msg_id, emoji }
+                        }
+                        corner_strip::StripAction::SetQuick(key) => {
+                            InnerEvent::SetQuickReaction(key)
+                        }
+                    }));
+                } else {
+                    self.corner_strip = corner_strip::CornerStrip::default();
                 }
 
                 for id in invalidated {
@@ -4887,6 +5060,15 @@ impl HistoryInnerWidget {
         // reflects this frame's actual scroll position.
         self.scroll_offset_y = scroll_out.inner.state.clamped_offset().y;
         self.drive_text_drag(ui.ctx(), list_rect);
+        if let Some(id) = self.selection_press
+            && !ui.input(|i| i.pointer.primary_down())
+        {
+            self.selection_press = None;
+            // `mouseActionFinish`: only when the pointer did not leave.
+            if ui.input(|i| i.pointer.primary_clicked()) {
+                self.toggle_select_with_album(id);
+            }
+        }
         if anchor_shift != 0 {
             // The scroll area takes the correction on the next frame, on top of whatever the
             // wheel added this frame.
@@ -4897,12 +5079,15 @@ impl HistoryInnerWidget {
         let vis_bot = (self.scroll_offset_y + viewport_h).round() as i32;
         // Coming back down to the bottom of a chat with many pages loaded drops the oldest of
         // them, so the scroll bar is sized from what is around the bottom again (TGB-2952).
-        if self.scrolled_up
-            && self.messages.len() > MAX_LOADED_AT_BOTTOM
+        // The frame that gets there may still wait for a correction of the scroll: it stays due.
+        self.unload_due =
+            self.messages.len() > MAX_LOADED_AT_BOTTOM && (self.unload_due || self.scrolled_up);
+        if self.unload_due
             && self.is_at_loaded_bottom(vis_bot)
             && !self.pending_scroll_to_bottom
             && self.pending_scroll_y.is_none()
         {
+            self.unload_due = false;
             self.unload_oldest_messages(KEEP_LOADED_AFTER_UNLOAD);
             self.pending_scroll_to_bottom = true;
             ui.ctx().request_repaint();
@@ -5137,6 +5322,11 @@ impl HistoryInnerWidget {
             {
                 eng.append_menu_items(&mut items, ref_now_unix);
             }
+            crate::history::read_receipts::append_when_edited(
+                &mut items,
+                &target_msg,
+                ref_now_unix,
+            );
             // `Data::LookupPossibleReactions`: favourite first, then `messages.getTopReactions`,
             // then the rest of the available reactions allowed in this chat.
             let strip: Vec<String> = backend
@@ -5660,7 +5850,10 @@ fn estimate_initial_height(msg: &HistoryMessage) -> i32 {
         }
         Some(HistoryMedia::Voice(_)) => 66,
         Some(HistoryMedia::Sticker(_)) => 180,
-        Some(HistoryMedia::Poll(p)) => 110 + (p.options.len() as i32) * 38,
+        Some(HistoryMedia::Poll(p)) => {
+            let above = if p.media.is_some() { 200 } else { 0 };
+            110 + above + (p.options.len() as i32) * 38
+        }
         Some(HistoryMedia::Location(_)) => 176,
         Some(HistoryMedia::Contact(_)) => 68,
         Some(HistoryMedia::RoundVideo(rv)) => rv.diameter_px.clamp(180, 240),
@@ -5700,7 +5893,7 @@ fn estimate_initial_height(msg: &HistoryMessage) -> i32 {
         .extra
         .link_preview
         .as_ref()
-        .map_or(0, |lp| link_preview_card_height(lp) + 8);
+        .map_or(0, |lp| link_preview_card_height(lp) + LINK_PREVIEW_SKIPS);
     (text_h + media_h + header_h + react_h + comm_h + kb_h + lp_h + 36).max(48)
 }
 
@@ -5898,6 +6091,7 @@ fn build_media_input(
                 any_answer_has_media: false,
                 answer_media_width: 0,
                 has_bottom_button: false,
+                measured: None,
             })
         }
         HistoryMedia::Location(_) => MediaInput::Photo(PhotoInput {
@@ -6003,6 +6197,7 @@ fn build_media_input(
                 any_answer_has_media: false,
                 answer_media_width: 0,
                 has_bottom_button: true,
+                measured: None,
             })
         }
         HistoryMedia::Widget(w) => {
@@ -6348,15 +6543,9 @@ fn compute_item_layout_egui_with_quotes(
             .x
             .ceil() as i32
     });
-    let reply = msg.reply.as_ref().map(|r| ReplyInput {
-        name_width: (r.author_name.chars().count() as i32) * 7,
-        text_width: (r.preview_text.chars().count() as i32) * 7,
-        text_wrapped_height: fonts.normal.height,
-        has_preview: r.preview_thumb_rgb.is_some(),
-        multiline: false,
-        expanded: false,
-        name_icons_skip: 0,
-        outline_width: 3,
+    let reply = msg.reply.as_ref().map(|r| {
+        let link = msg.extra.reply_link;
+        crate::history::reply_preview::reply_input(ui.painter(), r, link, fonts)
     });
 
     let has_header = from_name_width.is_some() || forwarded_width.is_some() || reply.is_some();
@@ -6372,7 +6561,7 @@ fn compute_item_layout_egui_with_quotes(
         msg.extra.link_preview.as_ref().map_or((0, 0), |lp| {
             let (height, wanted) =
                 crate::history::bubble::link_preview_size(ui.painter(), lp, width);
-            (height + 8, wanted.min(max_text_wrap))
+            (height + LINK_PREVIEW_SKIPS, wanted.min(max_text_wrap))
         })
     };
     let (lp_extra_h, lp_width) = preview_at(max_text_wrap);
@@ -6424,6 +6613,28 @@ fn compute_item_layout_egui_with_quotes(
                 transcribe_text_height,
             )
         })
+        .map(|media| match (media, &msg.media) {
+            (MediaInput::Poll(input), Some(HistoryMedia::Poll(poll))) => {
+                let extras = msg.extra.poll_extras.as_ref();
+                let wanted = crate::history::poll_view::optimal_width(ui.painter(), poll, extras);
+                let width = wanted.min(max_text_wrap + MSG_PADDING.horizontal());
+                let height = crate::history::poll_view::PollView::new(
+                    ui.painter(),
+                    poll,
+                    extras,
+                    width as f32,
+                    !has_header,
+                    info_skip_w as f32,
+                    colors,
+                )
+                .height();
+                MediaInput::Poll(PollInput {
+                    measured: Some(Size::new(wanted, height as i32)),
+                    ..input
+                })
+            }
+            (media, _) => media,
+        })
         .or_else(|| {
             large
                 .as_ref()
@@ -6434,25 +6645,21 @@ fn compute_item_layout_egui_with_quotes(
     // tdesktop appends a skip block for the date to the last text line (`Ui::Text::String`
     // `updateSkipBlock`): the time drops to its own line only when that line is full.
     let needs_date_line_room = has_body_text && msg.reactions.is_empty() && !caption_is_above(msg);
-    let time_fits_last_line = || {
-        if time_needs_own_line(active_text) {
-            return false;
-        }
-        let line_h = message_text_style().line_height.round() as i32;
-        let (last_w, row_w) = if text_wrapped_h <= line_h + 1 {
-            (text_max_w, max_text_wrap)
-        } else {
-            let last = last_line_width(ui, active_text, &text_pal, colors.text_fg, max_text_wrap);
-            (last, text_real_w)
-        };
-        last_w + info_skip_w <= row_w
+    let text_last_w = if !needs_date_line_room || active_text.is_empty() {
+        0
+    } else if text_wrapped_h <= message_text_style().line_height.round() as i32 + 1 {
+        text_max_w
+    } else {
+        last_line_width(ui, active_text, &text_pal, colors.text_fg, max_text_wrap)
     };
+    let time_fits_last_line =
+        || !time_needs_own_line(active_text) && text_last_w + info_skip_w <= max_text_wrap;
     let text_block_h = |wrapped_h: i32, time_fits: bool, lp_extra_h: i32| {
         // A fact-check card ends the text block: the time gets a line of its own below it.
         let date_line = if needs_date_line_room
             && (has_rich_body || has_lp || summary_h > 0 || factcheck_extra_h > 0 || !time_fits)
         {
-            fonts.normal.height
+            tg_history::skip_block_height(fonts)
         } else {
             0
         };
@@ -6509,6 +6716,12 @@ fn compute_item_layout_egui_with_quotes(
         },
         text_wrapped_height: adjusted_text_h,
         text_real_width: text_real_w,
+        text_last_line_width: if time_needs_own_line(active_text) {
+            0
+        } else {
+            text_last_w
+        },
+        text_over_web_page: has_lp,
         media,
         caption_above: caption_is_above(msg),
         invert_media: matches!(
@@ -6548,10 +6761,11 @@ fn compute_item_layout_egui_with_quotes(
     // and spills below the bubble. Re-measure at the painted width and lay out again; the
     // width does not depend on the text height, so the second pass keeps the same geometry.
     let painted_wrap = layout.text_rect.width;
+    let text_wrap = crate::history::text_bridge::painted_wrap(active_text, painted_wrap);
     if !has_rich_body
         && (!active_text.is_empty() || has_lp)
         && painted_wrap > 0
-        && painted_wrap < max_text_wrap
+        && (painted_wrap < max_text_wrap || text_wrap != max_text_wrap)
     {
         let wrapped_h = if active_text.is_empty() {
             0
@@ -6561,7 +6775,7 @@ fn compute_item_layout_egui_with_quotes(
                 active_text,
                 &text_pal,
                 colors.text_fg,
-                painted_wrap as f32,
+                text_wrap as f32,
                 expanded_quotes,
             )
             .1
@@ -6573,7 +6787,7 @@ fn compute_item_layout_egui_with_quotes(
                     active_text,
                     &text_pal,
                     colors.text_fg,
-                    painted_wrap,
+                    (painted_wrap, text_wrap),
                     wrapped_h,
                     text_max_w,
                     info_skip_w,
@@ -6656,7 +6870,7 @@ fn file_part_size(
                 &msg.text,
                 palette,
                 colors.text_fg,
-                wrap,
+                (wrap, wrap),
                 wrapped_h,
                 single_w,
                 info_skip_w,
@@ -6675,7 +6889,7 @@ fn last_line_fits_time(
     text: &tg_text::TextWithEntities,
     palette: &tg_ui::stand_in::TextPalette,
     base_color: Color32,
-    wrap: i32,
+    (room, wrap): (i32, i32),
     wrapped_h: i32,
     single_line_w: i32,
     info_skip_w: i32,
@@ -6686,7 +6900,7 @@ fn last_line_fits_time(
     } else {
         last_line_width(ui, text, palette, base_color, wrap)
     };
-    last_w + info_skip_w <= wrap
+    last_w + info_skip_w <= room
 }
 
 fn compute_item_layout_headless(
@@ -6810,7 +7024,7 @@ fn compute_item_layout_headless(
         .extra
         .link_preview
         .as_ref()
-        .map_or(0, |lp| link_preview_card_height(lp) + 8);
+        .map_or(0, |lp| link_preview_card_height(lp) + LINK_PREVIEW_SKIPS);
     let has_lp = lp_extra_h > 0;
     let has_body_text = has_rich_body || (!msg.text.is_empty() && large.is_none()) || has_lp;
     let tw = if has_lp {
@@ -6818,7 +7032,13 @@ fn compute_item_layout_headless(
     } else {
         tw
     };
-    let th = th + lp_extra_h + if has_lp { 18 } else { 0 };
+    let th = th
+        + lp_extra_h
+        + if has_lp {
+            tg_history::skip_block_height(fonts)
+        } else {
+            0
+        };
     let info_w = tg_history::BottomInfoLayout::compute(&bottom_info, i32::MAX, fonts)
         .optimal_size
         .width;
@@ -7001,12 +7221,13 @@ const CONTEXT_MENU_PADDING_V: f32 = 8.0;
 
 /// tdesktop menu icon for a message context menu action (`st::menuIcon*`).
 fn context_menu_icon(id: &str, fallback: Option<IconKind>) -> Option<tg_ui::tg_style::Icon> {
-    use tg_ui::tg_style::st;
     Some(match id {
         "reply" | "reply_quote" => st::menu_icon_reply,
         "edit" => st::menu_icon_edit,
         "pin" => st::menu_icon_pin,
         "copy_text" | copy_selection::MENU_ID_COPY_SELECTED => st::menu_icon_copy,
+        crate::history::read_receipts::MENU_ID_EDITED => st::when_edited,
+        crate::history::read_receipts::MENU_ID_ORIGINAL => st::when_original,
         "copy_link" => st::menu_icon_link,
         "translate" => st::menu_icon_translate,
         "forward" => st::menu_icon_forward,
@@ -7345,7 +7566,6 @@ fn paint_fast_share_button(
     bubble_rect: Rect,
     colors: &HistoryColors,
 ) -> bool {
-    use tg_ui::tg_style::st;
     let size = 31.0;
     let rect = Rect::from_min_size(
         Pos2::new(
@@ -7449,7 +7669,6 @@ fn paint_side_comments_button(
     anchor: Rect,
     colors: &HistoryColors,
 ) -> bool {
-    use tg_ui::tg_style::st;
     const SIZE: f32 = HISTORY_FAST_SHARE_SIZE_F;
     let count_galley = side_comments_count_galley(ui, count, colors);
     let size = side_action_size(count_galley.as_ref());
@@ -7772,7 +7991,7 @@ fn drop_items_of_timed_media(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
 }
 
 fn suggested_save_name(msg: &HistoryMessage) -> String {
-    match &msg.media {
+    match file_media(msg) {
         Some(HistoryMedia::Photo(p)) => p.file_name.clone(),
         Some(HistoryMedia::Video(v)) => v.file_name.clone(),
         Some(HistoryMedia::Document(d)) => d.file_name.clone(),
@@ -7806,50 +8025,44 @@ fn last_line_width(
     );
     let galley = ui.painter().layout_job(job);
     galley.rows.last().map_or(0, |row| {
+        // A line that wraps keeps its space, which takes no room.
         row.rect_without_leading_space().width().ceil() as i32
     })
 }
 
 fn paint_selection_checkbox(
     painter: &egui::Painter,
-    center: Pos2,
+    place: Rect,
     selected: bool,
     colors: &HistoryColors,
 ) {
-    let radius = 9.0;
-    if selected {
-        painter.circle_filled(center, radius, colors.accent);
-        painter.add(Shape::line(
-            vec![
-                Pos2::new(center.x - 4.0, center.y + 0.5),
-                Pos2::new(center.x - 1.2, center.y + 3.2),
-                Pos2::new(center.x + 4.2, center.y - 3.0),
-            ],
-            Stroke::new(1.8, Color32::WHITE),
-        ));
+    let style = &st::msg_selection_check;
+    let line = style.width.raw() as f32;
+    let radius = place.width() / 2.0;
+    let fill = if selected {
+        crate::history::look::named(colors, "boxTextFgGood")
     } else {
-        painter.circle_filled(center, radius, Color32::from_rgba_unmultiplied(0, 0, 0, 32));
-        painter.circle_stroke(center, radius, Stroke::new(1.6, Color32::WHITE));
+        colors.service_bg
+    };
+    painter.circle_filled(place.center(), radius, fill);
+    // Qt draws the line over the edge, egui outside of the radius.
+    let border = Stroke::new(line, crate::history::look::named(colors, "windowBg"));
+    painter.circle_stroke(place.center(), radius - line / 2.0, border);
+    if selected {
+        crate::history::look::paint_icon(painter, place.min, style.check, None, colors);
     }
 }
 
-/// Service bubble background over the Classic wallpaper (`msgServiceBg` adjusted to the
-/// wallpaper average color, measured from Telegram Desktop 7.4.6).
-const CLASSIC_SERVICE_BG: Color32 = Color32::from_rgb(0x82, 0x9F, 0x67);
-/// Night service bubble background (`msgServiceBg`, Night theme).
-const NIGHT_SERVICE_BG: Color32 = Color32::from_rgb(0x1E, 0x2C, 0x3A);
+/// The room above and below a web page in a bubble (`st::mediaInBubbleSkip` twice).
+const LINK_PREVIEW_SKIPS: i32 = 2 * tg_history::consts::MEDIA_IN_BUBBLE_SKIP;
 
-/// Returns `colors` with service bubbles adjusted to the default chat background
-/// (`Window::Theme::Background::adjustPaletteUsingBackground`).
+/// Returns `colors` with the service bubbles of the palette (`msgServiceBg`): on the background a
+/// theme brings along they are not adjusted.
 #[must_use]
 pub fn colors_for_default_wallpaper(colors: &HistoryColors) -> HistoryColors {
     let mut out = *colors;
-    if colors.is_night {
-        out.service_bg = NIGHT_SERVICE_BG;
-    } else {
-        out.service_bg = CLASSIC_SERVICE_BG;
-    }
-    out.service_fg = Color32::WHITE;
+    out.service_bg = crate::history::look::named(colors, "msgServiceBg");
+    out.service_fg = crate::history::look::named(colors, "msgServiceFg");
     out
 }
 
@@ -7892,14 +8105,9 @@ pub fn format_date_separator(unix_secs: i32, now_unix: i64) -> String {
 /// Message bottom-info time in the local time zone (`HistoryView::BottomInfo`, `"H:mm"`).
 #[must_use]
 pub fn message_time_text(msg: &HistoryMessage) -> String {
-    let time = tg_history::datetime::format_time_short(LocalDateTime::from_unix_local(i64::from(
+    tg_history::datetime::format_time_short(LocalDateTime::from_unix_local(i64::from(
         msg.date_unix,
-    )));
-    // `BottomInfo::Data::Flag::Silent`: a scheduled message that will come without sound.
-    if msg.extra.silent && msg.extra.scheduled_date.is_some() {
-        return format!("Silent {time}");
-    }
-    time
+    )))
 }
 
 /// Widest bubble content for a `viewport_w` chat (`Message::resizeGetHeight`): the width minus
@@ -7918,6 +8126,8 @@ mod item_reveal;
 #[path = "inner_scroll_date.rs"]
 mod scroll_date;
 
+#[path = "joined_line.rs"]
+mod joined_line;
 #[path = "inner_place.rs"]
 mod place;
 
@@ -7947,6 +8157,5 @@ fn unread_bar_scroll_top(list: &tg_history::HistoryList, idx: usize) -> i32 {
     let Some(item) = list.items().get(idx) else {
         return 0;
     };
-    let bar_offset = ((LINE_WIDTH + HISTORY_UNREAD_BAR_MARGIN) as f32 * 0.5).round() as i32;
-    (list.item_top(idx) + item.displayed_date_height + bar_offset).max(0)
+    (list.item_top(idx) + item.displayed_date_height + unread_bar_margin_top()).max(0)
 }

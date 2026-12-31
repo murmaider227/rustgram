@@ -10,12 +10,20 @@ use egui::{
     StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use tg_lang::tr;
+use tg_ui::effects::ripple::{RippleMask, update_and_paint_ripple};
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
-use tg_ui::stand_in::{CheckStyle, CheckboxStyle, Colors, FlatLabelStyle, RadioStyle, ToggleStyle};
+use tg_ui::stand_in::{
+    CheckStyle, CheckboxStyle, Colors, FlatLabelStyle, InputFieldStyle, RadioStyle, ToggleStyle,
+};
+use tg_ui::style::RippleAnimationStyle;
+use tg_ui::text::RichText;
+use tg_ui::tg_style::structs::{MultiSelect, SearchFieldRow};
 use tg_ui::tg_style::{Icon, st};
 use tg_ui::theme::{ColorsResolver, resolve_color_ref};
+use tg_ui::widgets::buttons::paint_cross;
 use tg_ui::widgets::checkbox::{Checkbox, Radio, Toggle, paint_toggle_view};
+use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
 /// Height of the settings top navigation bar (`st::info_top_bar_height`, `54px`).
@@ -128,6 +136,16 @@ pub enum SettingsIconKind {
     LocalStorage,
     /// Windows Hello (`menuIconWinHello`).
     WinHello,
+    /// Telegram Business (`menuIconEarn`).
+    Earn,
+    /// Keyboard shortcuts (`menuIconShortcut`).
+    Shortcuts,
+    /// The archive (`menuIconArchive`).
+    Archive,
+    /// Emoji (`menuIconEmoji`).
+    Emoji,
+    /// Animations of the interface (`menuIconStartStream`).
+    StartStream,
     /// The time until the program locks itself (`menuIconTimer`).
     AutoLock,
 }
@@ -151,6 +169,11 @@ impl SettingsIconKind {
             Self::Gift => st::menu_icon_gift_premium,
             Self::Affiliate => st::menu_icon_link,
             Self::Business => st::menu_icon_shop,
+            Self::Earn => st::menu_icon_earn,
+            Self::Shortcuts => st::menu_icon_shortcut,
+            Self::Archive => st::menu_icon_archive,
+            Self::Emoji => st::menu_icon_emoji,
+            Self::StartStream => st::menu_icon_start_stream,
             Self::Help => st::menu_icon_faq,
             Self::Debug => st::menu_icon_experimental,
             Self::Sessions => st::menu_icon_devices,
@@ -213,7 +236,7 @@ pub fn paint_settings_icon(
     colors: &dyn Colors,
 ) {
     if let Some(stops) = premium_star_stops(kind, colors)
-        && paint_premium_star(painter, rect, &stops)
+        && paint_premium_star(painter, rect, &stops, kind == SettingsIconKind::Stars)
     {
         return;
     }
@@ -273,7 +296,13 @@ fn colorized_premium_star_svg(stops: &[(f32, Color32)]) -> String {
 
 /// Paints the gradient Premium star badge: `settingsButtonNoIcon.style.font->ascent` tall,
 /// centered on the 24 px menu icon slot. Returns `false` if the SVG could not be rendered.
-fn paint_premium_star(painter: &egui::Painter, icon_rect: Rect, stops: &[(f32, Color32)]) -> bool {
+/// The small stars fly around it, those of the Stars row in its own form (`credits`).
+fn paint_premium_star(
+    painter: &egui::Painter,
+    icon_rect: Rect,
+    stops: &[(f32, Color32)],
+    credits: bool,
+) -> bool {
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point();
     let font = font_id_from_style(st::settings_button_no_icon.style.font);
@@ -305,6 +334,15 @@ fn paint_premium_star(painter: &egui::Painter, icon_rect: Rect, stops: &[(f32, C
     let Some(texture) = texture else {
         return false;
     };
+    if let (Some((_, first)), Some((_, last))) = (stops.first(), stops.last()) {
+        super::star_particles::paint(
+            painter,
+            icon_rect.center(),
+            SETTINGS_ROW_HEIGHT,
+            (*first, *last),
+            credits.then_some(PREMIUM_STAR_SVG),
+        );
+    }
     let rect = Rect::from_center_size(icon_rect.center(), Vec2::splat(side));
     painter.image(
         texture.id(),
@@ -316,7 +354,7 @@ fn paint_premium_star(painter: &egui::Painter, icon_rect: Rect, stops: &[(f32, C
 }
 
 /// Renders `svg` into a `px`×`px` image, keeping the aspect ratio and centering it.
-fn rasterize_svg(svg: &str, px: u32) -> Option<egui::ColorImage> {
+pub(super) fn rasterize_svg(svg: &str, px: u32) -> Option<egui::ColorImage> {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
     let size = tree.size();
@@ -346,6 +384,9 @@ fn settings_icon_rect(row: Rect) -> Rect {
 }
 
 /// Row height for a single-line settings row (`settings_button` vs `settings_button_no_icon`).
+/// `st::settingsButton.padding.top()`, with and without an icon.
+const ROW_TEXT_TOP: f32 = st::settings_button.padding.top.0 as f32;
+
 fn single_line_row_height(has_icon: bool) -> f32 {
     if has_icon {
         SETTINGS_ROW_HEIGHT
@@ -382,111 +423,154 @@ pub fn settings_top_bar(
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBg"));
 
-    let bar_h = settings_top_bar_height();
-    let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), bar_h));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.add_space(6.0);
-            let back_w = st::info_top_bar_back.width.scaled().max(36) as f32;
-            let back_h = st::info_top_bar_back.height.scaled().max(36) as f32;
-            let (back_rect, back_resp) =
-                ui.allocate_exact_size(Vec2::new(back_w, back_h.min(bar_h - 4.0)), Sense::click());
-            back_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr::lng_go_back()));
-            if back_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    back_rect.center(),
-                    (back_rect.width().min(back_rect.height()) * 0.44).max(16.0),
-                    colors.color("windowBgOver"),
-                );
-            }
-            let back_icon = if back_resp.hovered() {
-                st::info_top_bar_back_icon_over
-            } else {
-                st::info_top_bar_back_icon
-            };
-            paint_tinted_icon(ui.painter(), back_rect, back_icon, colors, None);
-            if back_resp.on_hover_text(tr::lng_go_back()).clicked() {
-                back_clicked = true;
-            }
-
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(title)
-                    .font(font_id_from_style(st::info_top_bar_title.style.font))
-                    .color(resolve_color_ref(st::info_top_bar_title.text_fg, colors)),
-            );
-
-            if let Some(label) = right_action {
-                // Main Settings header (`settings_main.cpp` `fillTopBarMenu`): search icon and
-                // the ⋮ menu whose main entry is "Edit profile" (`right_action`).
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    let menu_resp = top_bar_icon_button(
-                        ui,
-                        st::info_top_bar_menu.icon,
-                        st::info_top_bar_menu.icon_over,
-                        label,
-                        bar_h,
-                        colors,
-                    );
-                    if menu_resp.clicked() {
-                        right_clicked = true;
-                    }
-                    let search_label = tr::lng_dlg_filter();
-                    let search_resp = top_bar_icon_button(
-                        ui,
-                        st::info_top_bar_search.icon,
-                        st::info_top_bar_search.icon_over,
-                        &search_label,
-                        bar_h,
-                        colors,
-                    );
-                    if search_resp.clicked() {
-                        let open = super::main_page::settings_search_open(ui.ctx());
-                        super::main_page::set_settings_search_open(ui.ctx(), !open);
-                    }
-                });
-            }
-        });
-    });
-
-    ui.painter().line_segment(
+    let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), settings_top_bar_height()));
+    // Main Settings header (`settings_main.cpp` `fillTopBarMenu`): the ⋮ menu whose main entry is
+    // "Edit profile" (`right_action`) and the search.
+    let buttons = right_action.map(|label| {
         [
-            Pos2::new(top_rect.left(), top_rect.bottom()),
-            Pos2::new(top_rect.right(), top_rect.bottom()),
-        ],
-        Stroke::new(1.0, colors.color("shadowFg")),
-    );
-
+            (&st::info_top_bar_menu, label.to_owned()),
+            (&st::info_top_bar_search, tr::lng_dlg_filter()),
+        ]
+    });
+    let buttons = buttons.as_ref().map_or(&[][..], |buttons| &buttons[..]);
+    match top_bar_with(ui, &st::info_top_bar, bar, title, true, buttons, colors) {
+        Some(LayerBarClick::Back) => back_clicked = true,
+        Some(LayerBarClick::Button(0)) => right_clicked = true,
+        Some(LayerBarClick::Button(_)) => {
+            let open = super::main_page::settings_search_open(ui.ctx());
+            super::main_page::set_settings_search_open(ui.ctx(), !open);
+        }
+        None => {}
+    }
     (back_clicked, right_clicked)
 }
 
-/// 40 px header icon button (`st::info_top_bar_search` / `st::info_top_bar_menu`).
-fn top_bar_icon_button(
+/// What was clicked in [`layer_top_bar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerBarClick {
+    /// The arrow before the title.
+    Back,
+    /// The button with this place in the list, counted from the right.
+    Button(usize),
+}
+
+/// The top bar of a page over the window (`Info::TopBar` with `st::infoLayerTopBar`): the arrow,
+/// the title and `buttons` from the right edge to the left, each with the name for screen
+/// readers. It paints no background.
+pub fn layer_top_bar(
     ui: &mut Ui,
-    icon: Icon,
-    icon_over: Icon,
-    label: &str,
-    bar_h: f32,
+    bar: Rect,
+    title: &str,
+    has_back: bool,
+    buttons: &[(&tg_ui::tg_style::structs::IconButton, String)],
     colors: &dyn Colors,
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, bar_h.min(40.0)), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    let hovered = resp.hovered();
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .circle_filled(rect.center(), 18.0, colors.color("windowBgOver"));
+) -> Option<LayerBarClick> {
+    let style = &st::info_layer_top_bar;
+    top_bar_with(ui, style, bar, title, has_back, buttons, colors)
+}
+
+/// [`layer_top_bar`] of one `style`, as a page without a layer has another one.
+fn top_bar_with(
+    ui: &mut Ui,
+    style: &tg_ui::tg_style::structs::InfoTopBar,
+    bar: Rect,
+    title: &str,
+    has_back: bool,
+    buttons: &[(&tg_ui::tg_style::structs::IconButton, String)],
+    colors: &dyn Colors,
+) -> Option<LayerBarClick> {
+    let mut clicked = None;
+    let mut right = bar.right();
+    for (index, (button, name)) in buttons.iter().enumerate() {
+        let left = right - button.width.scaled() as f32;
+        let corner = Pos2::new(left, bar.top());
+        if layer_bar_button(ui, corner, button, name, colors) {
+            clicked = Some(LayerBarClick::Button(index));
+        }
+        right = left;
     }
-    paint_tinted_icon(
+    let mut title_left = bar.left() + style.title_position.x.scaled() as f32;
+    if has_back {
+        if layer_bar_button(ui, bar.min, &style.back, &tr::lng_go_back(), colors) {
+            clicked = Some(LayerBarClick::Back);
+        }
+        title_left = bar.left() + style.back.width.scaled() as f32;
+    }
+    let color = resolve_color_ref(style.title.text_fg, colors);
+    let galley = layout_elided_single_line(
         ui.painter(),
-        rect,
-        if hovered { icon_over } else { icon },
-        colors,
+        title,
+        font_id_from_style(style.title.style.font),
+        color,
+        (right - title_left).max(1.0),
+    );
+    let corner = Pos2::new(
+        title_left,
+        bar.top() + style.title_position.y.scaled() as f32,
+    );
+    let place = Rect::from_min_size(corner, galley.size());
+    ui.interact(
+        place,
+        ui.scope_id().with("tg_layer_bar_title"),
+        Sense::hover(),
+    )
+    .widget_info(|| WidgetInfo::labeled(Role::Label, true, title));
+    ui.painter().galley(corner, galley, color);
+    clicked
+}
+
+fn layer_bar_button(
+    ui: &mut Ui,
+    corner: Pos2,
+    style: &tg_ui::tg_style::structs::IconButton,
+    name: &str,
+    colors: &dyn Colors,
+) -> bool {
+    let size = Vec2::new(style.width.scaled() as f32, style.height.scaled() as f32);
+    let place = Rect::from_min_size(corner, size);
+    let id = ui.scope_id().with(("tg_layer_bar_button", name));
+    let response = ui
+        .interact(place, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let is_over = response.hovered();
+    let ripple = style.ripple_area_position;
+    let area = Rect::from_min_size(
+        corner + Vec2::new(ripple.x.scaled() as f32, ripple.y.scaled() as f32),
+        Vec2::splat(style.ripple_area_size.scaled() as f32),
+    );
+    update_and_paint_ripple(
+        ui.painter(),
+        id,
+        area,
+        RippleMask::Ellipse,
+        &RippleAnimationStyle::from_tg(&style.ripple, colors),
+        response.is_pointer_button_down_on(),
         None,
     );
-    resp.on_hover_text(label)
+    let icon = if is_over && !style.icon_over.is_empty() {
+        style.icon_over
+    } else {
+        style.icon
+    };
+    if let Ok(icon_size) = icon.scaled_size() {
+        let icon_size = Vec2::new(icon_size.width as f32, icon_size.height as f32);
+        // A negative position means the middle.
+        let at = |position: i32, outer: f32, inner: f32| {
+            if position < 0 {
+                ((outer - inner) / 2.0).floor()
+            } else {
+                position as f32
+            }
+        };
+        let offset = Vec2::new(
+            at(style.icon_position.x.scaled(), size.x, icon_size.x),
+            at(style.icon_position.y.scaled(), size.y, icon_size.y),
+        );
+        let place = Rect::from_min_size(corner + offset, icon_size);
+        paint_tinted_icon(ui.painter(), place, icon, colors, None);
+    }
+    response.clicked()
 }
 
 /// Renders a colored subsection header (`Ui::AddSubsectionTitle`, `st::default_subsection_title`).
@@ -545,6 +629,17 @@ pub fn settings_divider(ui: &mut Ui, description: Option<&str>, colors: &dyn Col
 /// `st::default_box_divider_label_padding` (22, 8, 22, 16) on a `BoxContentDivider` background.
 /// Adds no skips around itself, like the original.
 pub fn settings_divider_text(ui: &mut Ui, text: &str, colors: &dyn Colors) -> Rect {
+    divider_text(ui, RichText::plain(text), text, colors).0
+}
+
+/// [`settings_divider_text`] with a link in it; `true` when it was clicked.
+pub fn settings_divider_rich_text(ui: &mut Ui, text: RichText, colors: &dyn Colors) -> bool {
+    let name = text.text.clone();
+    divider_text(ui, text, &name, colors).1
+}
+
+fn divider_text(ui: &mut Ui, text: RichText, id: &str, colors: &dyn Colors) -> (Rect, bool) {
+    let mut is_clicked = false;
     let style = FlatLabelStyle::from_tg(&st::box_divider_label, colors);
     let pad = st::default_box_divider_label_padding;
     let pad_left = pad.left.scaled() as f32;
@@ -561,16 +656,14 @@ pub fn settings_divider_text(ui: &mut Ui, text: &str, colors: &dyn Colors) -> Re
         .show(ui, |ui| {
             ui.set_min_width(text_w);
             ui.set_max_width(text_w);
-            FlatLabel::plain(text, style)
-                .id_salt(text)
-                .max_width(text_w)
-                .show(ui);
+            let label = FlatLabel::rich(text, style).id_salt(id).max_width(text_w);
+            is_clicked = label.show(ui).clicked_link.is_some();
         })
         .response
         .rect;
     ui.painter()
         .set(background, box_divider_shapes(rect, colors));
-    rect
+    (rect, is_clicked)
 }
 
 /// `BoxContentDivider` as shapes (the same rows `tg_ui::widgets::labels::paint_box_divider`
@@ -692,13 +785,14 @@ pub fn settings_row(
             right_fg,
         )
     });
+    // The label is a widget with a whole width (`QLabel` metrics): its left edge is on a pixel.
     let right_content_left = match right_galley.as_ref() {
-        Some(g) => right_x - g.size().x,
+        Some(g) => (right_x - g.size().x.ceil()).floor(),
         None => right_x,
     };
     if let Some(g) = right_galley {
         ui.painter().galley(
-            Pos2::new(right_content_left, rect.center().y - g.size().y * 0.5),
+            Pos2::new(right_content_left, rect.top() + ROW_TEXT_TOP),
             g,
             right_fg,
         );
@@ -741,7 +835,7 @@ pub fn settings_row(
         text_painter.galley(Pos2::new(text_x, rect.top() + 4.0), title_galley, title_fg);
         text_painter.galley(Pos2::new(text_x, rect.top() + 25.0), sub_galley, sub_fg);
     } else {
-        let title_y = rect.center().y - title_galley.size().y * 0.5;
+        let title_y = rect.top() + ROW_TEXT_TOP;
         text_painter.galley(Pos2::new(text_x, title_y), title_galley, title_fg);
     }
 
@@ -754,6 +848,17 @@ pub fn settings_row(
     } else {
         resp
     }
+}
+
+/// The switch of a row (`st::settingsButton.toggle`), of a row under the pointer with `is_over`.
+pub(super) fn settings_toggle_style(is_over: bool, colors: &dyn Colors) -> ToggleStyle {
+    let button = &st::settings_button;
+    let style = if is_over {
+        &button.toggle_over
+    } else {
+        &button.toggle
+    };
+    ToggleStyle::from_tg(style, colors)
 }
 
 /// Full-width settings row with a `tg-ui` toggle switch on the right (`settingsButton` + `toggleOn`).
@@ -774,9 +879,8 @@ pub fn settings_toggle_row(
     let pad_x = settings_row_pad_x();
     let base_h = single_line_row_height(icon.is_some());
 
-    let toggle_st = ToggleStyle::default_toggle(colors);
-    let tsize = Toggle::toggle_size(&toggle_st);
-    let right_skip = st::settings_button_right_skip.scaled().max(pad_x as i32) as f32;
+    let tsize = Toggle::toggle_size(&settings_toggle_style(false, colors));
+    let right_skip = st::settings_button.toggle_skip.scaled() as f32;
     let text_offset_x = if icon.is_some() {
         settings_text_left_with_icon()
     } else {
@@ -805,11 +909,13 @@ pub fn settings_toggle_row(
             .layout(sub.to_owned(), sub_font, sub_fg, text_max_w)
     });
 
-    let pad_v = 10.0_f32;
-    let sub_gap = 3.0_f32;
+    // `st::settingsUpdateToggle`, with the text below at `st::settingsUpdateStatePosition`.
+    let pad_v = st::settings_update_toggle.padding.top.scaled() as f32;
+    let sub_top = st::settings_update_state_position.y.scaled() as f32;
+    let sub_gap = (sub_top - pad_v - title_galley.size().y).max(0.0);
+    let update_h = st::settings_update_toggle.height.scaled() as f32 + 2.0 * pad_v;
     let h = if let Some(ref sg) = sub_galley {
-        (pad_v + title_galley.size().y + sub_gap + sg.size().y + pad_v)
-            .max(SETTINGS_ROW_HEIGHT_TWO_LINE)
+        (pad_v + title_galley.size().y + sub_gap + sg.size().y + pad_v).max(update_h)
     } else if title_galley.rows.len() <= 1 {
         // `settingsButton` / `settingsButtonNoIcon`: padding around a fixed 20 px text line.
         base_h
@@ -866,16 +972,16 @@ pub fn settings_toggle_row(
     let text_painter = ui.painter().with_clip_rect(text_clip);
 
     if let Some(sg) = sub_galley {
-        let content_h = title_galley.size().y + sub_gap + sg.size().y;
-        let top_y = (rect.center().y - content_h * 0.5).max(rect.top() + pad_v * 0.8);
+        let top_y = rect.top() + pad_v;
         let sub_y = top_y + title_galley.size().y + sub_gap;
         text_painter.galley(Pos2::new(text_x, top_y), title_galley, fg);
         text_painter.galley(Pos2::new(text_x, sub_y), sg, sub_fg);
     } else {
-        let title_y = rect.center().y - title_galley.size().y * 0.5;
+        let title_y = rect.top() + ROW_TEXT_TOP;
         text_painter.galley(Pos2::new(text_x, title_y), title_galley, fg);
     }
 
+    let toggle_st = settings_toggle_style(enabled && resp.hovered(), colors);
     let toggle_rect = Rect::from_min_size(
         Pos2::new(toggle_left, rect.center().y - tsize.y * 0.5),
         tsize,
@@ -900,6 +1006,30 @@ pub fn settings_toggle_row(
     changed
 }
 
+/// A switch of Telegram Premium for an account without it: off, with a lock on it
+/// (`st::settingsButtonNoIconLocked`). `true` when it was clicked.
+pub fn settings_locked_toggle_row(ui: &mut Ui, title: &str, colors: &dyn Colors) -> bool {
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    let mut checked = false;
+    let clicked = settings_toggle_row(ui, title, None, None, &mut checked, true, colors);
+    let style = &st::settings_button_no_icon_locked.toggle;
+    let look = ToggleStyle::from_tg(style, colors);
+    let size = Toggle::toggle_size(&look);
+    let skip = st::settings_button_no_icon_locked.toggle_skip.scaled() as f32;
+    let border = Vec2::splat(look.border);
+    let corner = Pos2::new(
+        top.x + width - skip - size.x,
+        top.y + (SETTINGS_ROW_HEIGHT_NO_ICON - size.y) / 2.0,
+    );
+    if let Ok(icon) = style.lock_icon.scaled_size() {
+        let icon = Vec2::new(icon.width as f32, icon.height as f32);
+        let place = Rect::from_min_size(corner + border, icon);
+        paint_tinted_icon(ui.painter(), place, style.lock_icon, colors, None);
+    }
+    clicked
+}
+
 /// Split settings row: left side opens details, right side toggles a switch (`SetupSplitToggle`).
 ///
 /// Wraps title and subtitle strictly left of the vertical divider and right-hand toggle zone so
@@ -916,7 +1046,7 @@ pub fn settings_split_toggle_row(
 ) -> (bool, bool) {
     let w = ui.available_width().max(220.0);
     let pad_x = settings_row_pad_x();
-    let toggle_zone_w = 68.0;
+    let toggle_zone_w = st::rights_button_toggle_width.scaled() as f32;
     let text_offset_x = if icon.is_some() {
         settings_text_left_with_icon()
     } else {
@@ -1049,7 +1179,7 @@ pub fn settings_split_toggle_row(
     // Separator between the button and the toggle in `textBgOver`, centered: `height - 2 *
     // toggle.border` tall next to a details label (`AddTypeButton`), otherwise `2 * border +
     // diameter` (`AddSeparatedToggle`).
-    let sep_toggle = ToggleStyle::default_toggle(colors);
+    let sep_toggle = settings_toggle_style(false, colors);
     let separator_h = if has_details {
         (type_inner_h - 2.0 * sep_toggle.border).max(0.0)
     } else {
@@ -1073,10 +1203,9 @@ pub fn settings_split_toggle_row(
         WidgetInfo::selected(Role::CheckBox, true, *checked, format!("Toggle {title}"))
     });
 
-    let toggle_st = ToggleStyle::default_toggle(colors);
+    let toggle_st = settings_toggle_style(right_resp.hovered(), colors);
     let tsize = Toggle::toggle_size(&toggle_st);
-    // Same right edge as plain toggle rows (`st::settings_button_right_skip`).
-    let right_skip = st::settings_button_right_skip.scaled().max(pad_x as i32) as f32;
+    let right_skip = st::settings_button.toggle_skip.scaled() as f32;
     let toggle_rect = Rect::from_min_size(
         Pos2::new(
             full_rect.right() - right_skip - tsize.x,
@@ -1099,16 +1228,18 @@ pub fn settings_split_toggle_row(
     (left_resp.clicked(), toggled_changed)
 }
 
-/// `st::settings_checkbox` as `VerticalLayout` places it inside `st::settings_checkbox_padding`:
-/// the `Checkbox` margins stay outside the padding, so the 22 px box starts at the padding's
-/// left edge, the 14 px label sits 15 px after it, and the row is 10 + 22 + 10 px tall.
-fn settings_checkbox_style(colors: &dyn Colors) -> CheckboxStyle {
-    let pad = st::settings_checkbox_padding;
+/// `st::settings_checkbox` as `VerticalLayout` places it inside `padding`: the `Checkbox` margins
+/// stay outside the padding, so the 22 px box starts at its left edge and the 14 px label 15 px
+/// after the box.
+fn settings_checkbox_style(
+    padding: tg_ui::tg_style::types::Margins,
+    colors: &dyn Colors,
+) -> CheckboxStyle {
     let mut style = CheckboxStyle::from_tg(&st::settings_checkbox, colors);
     style.check_position.x = 0.0;
     style.margin.left = 0.0;
-    style.margin.top = pad.top.scaled() as f32;
-    style.margin.bottom = pad.bottom.scaled() as f32;
+    style.margin.top = padding.top.scaled() as f32;
+    style.margin.bottom = padding.bottom.scaled() as f32;
     style
 }
 
@@ -1126,7 +1257,7 @@ pub fn settings_checkbox_row(
         Checkbox::new(
             checked,
             label,
-            settings_checkbox_style(colors),
+            settings_checkbox_style(st::settings_checkbox_padding, colors),
             CheckStyle::default_check(colors),
         )
         .enabled(enabled)
@@ -1135,7 +1266,7 @@ pub fn settings_checkbox_row(
     .inner
 }
 
-/// Indented `tg-ui` radio button row matching `st::settings_privacy_option`.
+/// Radio button row: `st::settings_send_type` in `st::settings_send_type_padding`.
 pub fn settings_radio_row<T: PartialEq + Copy>(
     ui: &mut Ui,
     current: &mut T,
@@ -1144,23 +1275,135 @@ pub fn settings_radio_row<T: PartialEq + Copy>(
     enabled: bool,
     colors: &dyn Colors,
 ) -> Response {
-    let pad_left = st::settings_checkbox_padding
-        .left
-        .scaled()
-        .max(settings_row_pad_x() as i32) as f32;
+    let padding = st::settings_send_type_padding;
+    let pad_left = padding.left.scaled() as f32;
     ui.horizontal(|ui| {
         ui.add_space(pad_left);
         Radio::new(
             current,
             value,
             label,
-            CheckboxStyle::default_checkbox(colors),
+            settings_checkbox_style(padding, colors),
             RadioStyle::default_radio(colors),
         )
         .enabled(enabled)
         .show(ui)
     })
     .inner
+}
+
+/// The search of a settings page under its top bar (`CreateSectionSearchRow`,
+/// `st::infoLayerMediaSearch`), with the line below it.
+pub fn settings_search_row(
+    ui: &mut Ui,
+    id: &str,
+    query: &mut String,
+    hint: &str,
+    colors: &dyn Colors,
+) -> Response {
+    let style = &st::info_layer_media_search;
+    let response = search_row(ui, id, query, hint, style, colors);
+    let row = ui.min_rect();
+    let line = Rect::from_min_max(
+        Pos2::new(row.left(), row.bottom() - st::line_width.scaled() as f32),
+        row.max,
+    );
+    ui.painter()
+        .rect_filled(line, CornerRadius::ZERO, colors.color("shadowFg"));
+    response
+}
+
+/// `Ui::MultiSelect` that only searches.
+pub fn multi_select_search(
+    ui: &mut Ui,
+    id: &str,
+    query: &mut String,
+    hint: &str,
+    style: &MultiSelect,
+    colors: &dyn Colors,
+) -> Response {
+    let row = SearchFieldRow {
+        height: style.padding.top + style.field.height_min + style.padding.bottom,
+        padding: style.padding,
+        field: style.field,
+        field_icon: style.field_icon,
+        field_icon_skip: style.field_icon_skip,
+        field_cancel: style.field_cancel,
+        field_cancel_skip: style.field_cancel_skip,
+    };
+    search_row(ui, id, query, hint, &row, colors)
+}
+
+/// The glass, the field, and a cross while something is typed.
+fn search_row(
+    ui: &mut Ui,
+    id: &str,
+    query: &mut String,
+    hint: &str,
+    style: &SearchFieldRow,
+    colors: &dyn Colors,
+) -> Response {
+    let height = style.height.scaled() as f32;
+    let full = Vec2::new(ui.available_width(), height);
+    let (row, _) = ui.allocate_exact_size(full, Sense::hover());
+    let corner = row.min
+        + Vec2::new(
+            style.padding.left.scaled() as f32,
+            style.padding.top.scaled() as f32,
+        );
+    if let Ok(size) = style.field_icon.scaled_size() {
+        let size = Vec2::new(size.width as f32, size.height as f32);
+        let place = Rect::from_min_size(corner, size);
+        paint_tinted_icon(ui.painter(), place, style.field_icon, colors, None);
+    }
+    let left = style.field_icon_skip.scaled() as f32;
+    let field = Rect::from_min_max(
+        corner + Vec2::new(left, 0.0),
+        Pos2::new(
+            row.right() - style.field_cancel_skip.scaled() as f32,
+            row.bottom() - style.padding.bottom.scaled() as f32,
+        ),
+    );
+    // `new_child` leaves the cursor of the page under the row.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
+    let mut look = InputFieldStyle::from_tg(&style.field, colors);
+    // One line of text at the top of the field (`textMargins`), not in the middle of `heightMin`.
+    look.height_min = look.text_margins.top
+        + tg_ui::style::TextStyle::from_tg(&st::default_text_style)
+            .font
+            .line_height();
+    let response = InputField::single_line(id, query, hint, look)
+        .width(field.width())
+        .show(&mut child);
+    if !query.is_empty() {
+        let cancel = &style.field_cancel;
+        let size = Vec2::new(cancel.width.scaled() as f32, cancel.height.scaled() as f32);
+        let button = Rect::from_min_size(Pos2::new(row.right() - size.x, row.top()), size);
+        let click = ui.interact(button, response.id.with("cancel"), Sense::click());
+        let label = tr::lng_sr_clear_search();
+        click.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+        let color = if click.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            cancel.cross_fg_over
+        } else {
+            cancel.cross_fg
+        };
+        let at = Vec2::new(
+            cancel.cross_position.x.scaled() as f32,
+            cancel.cross_position.y.scaled() as f32,
+        );
+        paint_cross(
+            ui.painter(),
+            button.translate(at),
+            &cancel.cross,
+            resolve_color_ref(color, colors),
+        );
+        if click.clicked() {
+            query.clear();
+            response.request_focus();
+        }
+    }
+    response
 }
 
 /// Renders a rounded card box (e.g. for current session, preview bubbles, or info banners).

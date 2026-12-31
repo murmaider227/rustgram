@@ -65,8 +65,8 @@ fn the_gear_of_the_emoji_panel_opens_the_settings_of_the_sets() {
     );
     let settings = ctrl.main_widget_mut().settings_mut().expect("settings");
     assert!(settings.chat.sticker_sets_open);
-    assert!(!settings.chat.scroll_to_sticker_sets, "shown already");
-    let row = h.get_by_label_contains("Manage Sticker").rect();
+    // The box of the sets, as `StickersBox` in Telegram Desktop.
+    let row = h.get_by_label(&tg_lang::tr::lng_stickers_you_have()).rect();
     assert!(
         row.top() >= 0.0 && row.bottom() <= WORKSPACE_SIZE.y,
         "{row} is on the screen"

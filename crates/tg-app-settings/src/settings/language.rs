@@ -22,13 +22,17 @@ use super::backend::{LanguagePrompt, SettingsBackend, SettingsQueue};
 use super::boxes::{BoxButton, Pressed, SettingsBox, box_text, confirm_box};
 use super::strings;
 use super::widgets::{
-    paint_badge_pill, settings_divider, settings_row_pad_x, settings_toggle_row, subsection_title,
+    SETTINGS_LIST_SKIP, paint_badge_pill, settings_divider, settings_divider_text,
+    settings_locked_toggle_row, settings_row_pad_x, settings_search_row, settings_toggle_row,
+    subsection_title,
 };
 use super::work::{self, Page, PageWork, Task};
 
 /// Persistent UI state for the Language section (`LanguageBox`).
 #[derive(Debug, Clone, Default)]
 pub struct LanguageState {
+    /// A switch of Telegram Premium was clicked without it.
+    pub open_premium: bool,
     /// Live search filter query.
     pub search_query: String,
     /// Currently applied active language code (e.g. `"en"`, `"de"`, `"#TEST_X"`).
@@ -62,6 +66,7 @@ impl LanguageState {
     pub fn new(active_lang_code: impl Into<String>) -> Self {
         let code = active_lang_code.into();
         Self {
+            open_premium: false,
             search_query: String::new(),
             selected_lang_code: code.clone(),
             active_lang_code: code,
@@ -245,6 +250,9 @@ pub fn apply_language_switch(
     state.selected_lang_code = info.lang_code.clone();
 }
 
+/// `st::defaultBox.margin.top()`, over and under a list of languages.
+const LIST_SKIP: f32 = 10.0;
+
 /// Renders the Language settings section (`language_box.cpp`).
 pub fn render_language_section(
     ui: &mut Ui,
@@ -255,6 +263,7 @@ pub fn render_language_section(
     colors: &dyn Colors,
 ) -> Option<String> {
     let mut toast = work::take_note(state, backend);
+    let mut open_premium = false;
     let pad_x = settings_row_pad_x();
     if let Some(language) = state.switched.take() {
         lang_instance.switch_to_id(&language);
@@ -307,57 +316,22 @@ pub fn render_language_section(
         show_prompt_box(ui.ctx(), &prompt, state, backend, colors);
     }
 
-    // Translation toggles at the top (matching Telegram Desktop's Language screen).
-    subsection_title(ui, strings::LANG_TRANSLATE_MESSAGES, colors);
-    settings_toggle_row(
+    // The row is pinned over the page: not moved up under the line of the bar as others are.
+    ui.add_space(1.0);
+    settings_search_row(
         ui,
-        &tr::lng_translate_settings_show(),
-        Some(strings::SHOW_TRANSLATE_SUBTITLE),
-        None,
-        &mut core.translate_button_enabled,
-        true,
+        "settings_lang_search",
+        &mut state.search_query,
+        &tr::lng_dlg_filter(),
         colors,
     );
-    settings_toggle_row(
-        ui,
-        &tr::lng_translate_settings_chat(),
-        None,
-        None,
-        &mut core.translate_chat_enabled,
-        true,
-        colors,
-    );
-    // Shown only when the platform has a provider (`language_box.cpp:1577`); Windows has none.
-    if tg_platform::translate_win::is_translate_provider_available() {
-        settings_toggle_row(
-            ui,
-            "Use system translation",
-            Some("Windows translates, and Telegram only when it cannot"),
-            None,
-            &mut core.use_platform_translation,
-            true,
-            colors,
-        );
+    if state.search_query.is_empty() {
+        open_premium = show_translation_switches(ui, core, backend.am_premium(), colors);
     }
 
-    settings_divider(ui, None, colors);
-
-    // Language Search + Apply bar.
-    subsection_title(ui, strings::LANG_INTERFACE_LANGUAGE, colors);
-    ui.horizontal(|ui| {
-        ui.add_space(pad_x);
-        let avail = (ui.available_width() - pad_x).max(180.0);
-        InputField::single_line(
-            "settings_lang_search",
-            &mut state.search_query,
-            strings::LANG_SEARCH_PH,
-            InputFieldStyle::rounded_search(colors),
-        )
-        .width(avail)
-        .show(ui);
-    });
-    ui.add_space(8.0);
-
+    if open_premium {
+        state.open_premium = true;
+    }
     let all_languages = backend.languages();
     let recent_languages = backend.recent_languages();
     let (recent_custom, official_list) =
@@ -380,6 +354,8 @@ pub fn render_language_section(
         });
     } else {
         let radio_st = RadioStyle::default_radio(colors);
+        // `LanguageList`: the skip around each list.
+        ui.add_space(LIST_SKIP);
         if !filtered_recent.is_empty() {
             subsection_title(ui, strings::LANG_RECENT_LANGUAGES, colors);
             for lang in &filtered_recent {
@@ -387,7 +363,6 @@ pub fn render_language_section(
                     ui,
                     lang,
                     false,
-                    pad_x,
                     &radio_st,
                     state,
                     colors,
@@ -396,7 +371,9 @@ pub fn render_language_section(
                 );
             }
             if !filtered_official.is_empty() {
+                ui.add_space(LIST_SKIP);
                 settings_divider(ui, None, colors);
+                ui.add_space(LIST_SKIP);
             }
         }
         for lang in &filtered_official {
@@ -404,7 +381,6 @@ pub fn render_language_section(
                 ui,
                 lang,
                 lang.official,
-                pad_x,
                 &radio_st,
                 state,
                 colors,
@@ -427,7 +403,9 @@ pub fn render_language_section(
     // Explicit "Apply Language" button when the user has selected a different language.
     let pending_selection_differs =
         !state.selected_lang_code.is_empty() && state.selected_lang_code != state.active_lang_code;
-    ui.add_space(10.0);
+    if pending_selection_differs {
+        ui.add_space(10.0);
+    }
     ui.horizontal(|ui| {
         ui.add_space(pad_x);
         if pending_selection_differs {
@@ -459,6 +437,11 @@ pub fn render_language_section(
     });
 
     settings_divider(ui, None, colors);
+
+    // Both are tools of ours: a signed-in account opens such a link in a chat.
+    if backend.is_signed_in_account() {
+        return toast;
+    }
 
     // Direct `tg://setlanguage?lang=...` / `t.me/setlanguage/...` link resolver.
     ui.horizontal(|ui| {
@@ -539,12 +522,57 @@ pub fn render_language_section(
     toast
 }
 
+/// `SetupTranslationControls`: the switches of translations, above the languages.
+///
+/// `true` when Telegram Premium is to be shown.
+fn show_translation_switches(
+    ui: &mut Ui,
+    core: &mut CoreSettings,
+    has_premium: bool,
+    colors: &dyn Colors,
+) -> bool {
+    let mut open_premium = false;
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_toggle_row(
+        ui,
+        &tr::lng_translate_settings_show(),
+        None,
+        None,
+        &mut core.translate_button_enabled,
+        true,
+        colors,
+    );
+    // Only where the system has a translator; Windows has none.
+    if core.translate_button_enabled
+        && tg_platform::translate_win::is_translate_provider_available()
+    {
+        settings_toggle_row(
+            ui,
+            &tr::lng_translate_settings_use_platform_linux(),
+            None,
+            None,
+            &mut core.use_platform_translation,
+            true,
+            colors,
+        );
+    }
+    let chats = tr::lng_translate_settings_chat();
+    if has_premium {
+        let enabled = &mut core.translate_chat_enabled;
+        settings_toggle_row(ui, &chats, None, None, enabled, true, colors);
+    } else {
+        open_premium = settings_locked_toggle_row(ui, &chats, colors);
+    }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_divider_text(ui, &tr::lng_translate_settings_about(), colors);
+    open_premium
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_language_row(
     ui: &mut Ui,
     lang: &LangPackLanguageInfo,
     is_official: bool,
-    pad_x: f32,
     radio_st: &RadioStyle,
     state: &mut LanguageState,
     colors: &dyn Colors,
@@ -553,79 +581,52 @@ fn render_language_row(
 ) {
     let selected = state.selected_lang_code == lang.lang_code;
     let is_active = state.active_lang_code == lang.lang_code;
+    // `Rows::paintEvent`: `passportRowPadding`, the circle, the native and the English name.
+    let padding = st::passport_row_padding;
+    let title_font = font_id_from_style(st::semibold_font);
+    let about_font = font_id_from_style(st::normal_font);
+    let line = |style: &tg_ui::tg_style::structs::TextStyle| {
+        tg_ui::style::TextStyle::from_tg(style).font.line_height()
+    };
+    let title_h = line(&st::semibold_text_style);
+    let about_h = line(&st::default_text_style);
+    let title_top = padding.top.scaled() as f32;
+    let about_top = title_top + title_h + st::passport_row_skip.scaled() as f32;
+    let h = about_top + about_h + padding.bottom.scaled() as f32;
     let w = ui.available_width().max(220.0);
-    let h = 54.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBgOver"));
     }
-
+    let left = padding.left.scaled() as f32;
+    let side = radio_st.diameter;
     let radio_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + pad_x, rect.center().y - 10.0),
-        Vec2::splat(20.0),
+        Pos2::new(rect.left() + left, rect.top() + ((h - side) / 2.0).floor()),
+        Vec2::splat(side),
     );
-    paint_radio_view(
-        ui.painter(),
-        radio_rect,
-        radio_st,
-        if selected { 1.0 } else { 0.0 },
-        1.0,
-    );
+    let toggled = if selected { 1.0 } else { 0.0 };
+    paint_radio_view(ui.painter(), radio_rect, radio_st, toggled, 1.0);
 
-    let text_x = radio_rect.right() + 16.0;
+    let text_x = radio_rect.right() + left;
     ui.painter().text(
-        Pos2::new(text_x, rect.top() + 9.0),
+        Pos2::new(text_x, rect.top() + title_top),
         Align2::LEFT_TOP,
         &lang.native_name,
-        font_id_from_style(st::semibold_font),
-        colors.color("windowBoldFg"),
+        title_font,
+        tg_ui::theme::resolve_color_ref(st::passport_row_title_fg, colors),
     );
-    let mut subtitle = format!(
-        "{}  ·  {}% translated",
-        lang.name,
-        lang.translated_percent()
-    );
-    if let Some(ref base) = lang.base_lang_code
-        && !base.is_empty()
-    {
-        subtitle.push_str(&format!("  ·  base: {base}"));
-    }
     ui.painter().text(
-        Pos2::new(text_x, rect.top() + 29.0),
+        Pos2::new(text_x, rect.top() + about_top),
         Align2::LEFT_TOP,
-        subtitle,
-        egui::FontId::new(12.0, tg_ui::fonts::family_regular()),
+        &lang.name,
+        about_font,
         colors.color("windowSubTextFg"),
     );
-
-    // Right-side badges (BETA / UNOFFICIAL / RTL / ACTIVE / code).
-    let mut tags: Vec<&str> = Vec::new();
-    if !lang.official {
-        tags.push("UNOFFICIAL");
-    }
-    if lang.beta {
-        tags.push("BETA");
-    }
-    if lang.rtl {
-        tags.push("RTL");
-    }
-    if tags.is_empty() {
-        tags.push(lang.lang_code.as_str());
-    }
-    let badge_text = tags.join(" · ");
-    ui.painter().text(
-        Pos2::new(rect.right() - pad_x, rect.center().y),
-        Align2::RIGHT_CENTER,
-        badge_text,
-        egui::FontId::new(11.5, tg_ui::fonts::family_regular()),
-        if !lang.official || lang.beta {
-            colors.color("windowActiveTextFg")
-        } else {
-            colors.color("windowSubTextFg")
-        },
-    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &lang.native_name)
+    });
 
     if resp.clicked() {
         state.selected_lang_code = lang.lang_code.clone();
@@ -647,7 +648,6 @@ fn render_language_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The question about the language of a link, or what became of the link (`ConfirmSwitchBox`,
 /// `NotReadyBox`).
 fn show_prompt_box(

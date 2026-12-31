@@ -8,6 +8,8 @@ use crate::scale::{Scale, convert_scale, device_pixel_ratio, scale};
 use crate::types::{Margins, Pixels, ScaledSize};
 use image::imageops::FilterType;
 use image::{GrayImage, ImageError};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use thiserror::Error;
 
 include!(concat!(env!("OUT_DIR"), "/icon_assets.rs"));
@@ -376,7 +378,25 @@ impl IconMaskRef {
     }
 
     /// Unscaled 1x logical dimensions `(width, height)` of this mask after modifiers.
+    ///
+    /// The answer is kept: every painted icon asks for its size, and it stands in the header of
+    /// the PNG or in the SVG.
     pub fn base_size(&self) -> Result<(u32, u32), IconError> {
+        thread_local! {
+            static SIZES: RefCell<HashMap<IconMaskRef, (u32, u32)>> = RefCell::default();
+        }
+        if let IconMaskRef::SolidRect { width, height } = *self {
+            return Ok((width.raw().max(0) as u32, height.raw().max(0) as u32));
+        }
+        if let Some(size) = SIZES.with_borrow(|sizes| sizes.get(self).copied()) {
+            return Ok(size);
+        }
+        let size = self.read_base_size()?;
+        SIZES.with_borrow_mut(|sizes| sizes.insert(*self, size));
+        Ok(size)
+    }
+
+    fn read_base_size(&self) -> Result<(u32, u32), IconError> {
         match *self {
             IconMaskRef::SolidRect { width, height } => {
                 Ok((width.raw().max(0) as u32, height.raw().max(0) as u32))

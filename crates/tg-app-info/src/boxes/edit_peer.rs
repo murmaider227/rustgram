@@ -1548,6 +1548,24 @@ impl EditAdminRightsBoxState {
         }
     }
 
+    /// The box about a bot that is no member of `chat` yet, with the rights it asks for.
+    #[must_use]
+    pub fn for_bot(chat: &PeerProfile, bot: &PeerProfile, rights: ChatAdminRights) -> Self {
+        Self {
+            peer_id: chat.id,
+            user_id: bot.id,
+            user_name: bot.title.clone(),
+            user_status: bot.status.clone(),
+            user_color_index: bot.color_index,
+            is_group: chat.kind.is_group(),
+            is_forum: chat.is_forum,
+            is_owner: false,
+            rights,
+            custom_title: String::new(),
+            error: None,
+        }
+    }
+
     /// Saves updated admin rights and custom title to `backend`.
     pub fn submit(&mut self, backend: &mut dyn InfoBackend) -> Result<(), String> {
         match backend.update_admin_rights(

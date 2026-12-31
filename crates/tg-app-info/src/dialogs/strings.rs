@@ -2,12 +2,6 @@
 
 /// Toast shown after marking all chats in a folder as read.
 pub const TOAST_FOLDER_MARKED_READ: &str = "Folder marked as read";
-/// Toast shown after collapsing the Archive row.
-pub const TOAST_ARCHIVE_COLLAPSED: &str = "Archive collapsed";
-/// Toast shown after expanding the Archive row.
-pub const TOAST_ARCHIVE_EXPANDED: &str = "Archive expanded";
-/// Toast shown after marking all archived chats as read.
-pub const TOAST_ARCHIVE_MARKED_READ: &str = "Archived chats marked as read";
 /// Toast shown after adding a peer to a custom folder.
 pub const TOAST_ADDED_TO_FOLDER: &str = "Added to folder";
 /// Toast shown after removing a peer from a custom folder.

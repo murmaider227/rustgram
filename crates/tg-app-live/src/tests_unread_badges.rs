@@ -7,7 +7,10 @@ use tg_app_core::notifications::settings::UnreadBadgeState;
 use tg_app_core::stand_in::types::FilterId;
 use tg_data::{ARCHIVE_FOLDER_ID, PeerId, PeerUpdateFlags, Session, User, UserId};
 
-use crate::convert::{all_chats_dialog_folder, all_chats_folder_unread, app_unread_badge_state};
+use crate::convert::{
+    all_chats_dialog_folder, all_chats_folder_unread, app_unread_badge_state,
+    app_unread_badge_state_besides,
+};
 
 fn add_chat(session: &mut Session, id: u64, unread: i32, mark: bool, archived: bool) -> PeerId {
     let mut user = User::new(UserId(id), false);
@@ -98,4 +101,24 @@ fn app_badge_counts_archived_chats_as_muted() {
             mentions: 0,
         }
     );
+}
+
+#[test]
+fn the_counter_at_the_back_arrow_leaves_the_open_chat_out() {
+    let session = walk_like_session();
+    let besides = |id| {
+        let state = app_unread_badge_state_besides(&session, PeerId::from_user(UserId(id)));
+        (
+            state.messages,
+            state.messages_muted,
+            state.chats,
+            state.chats_muted,
+        )
+    };
+    assert_eq!(besides(10), (45, 40, 3, 1));
+    // An archived chat counts as muted, so its muted part goes with it.
+    assert_eq!(besides(14), (113, 0, 3, 0));
+    // A read chat and one that is not in the list take nothing away.
+    assert_eq!(besides(13), (153, 40, 4, 1));
+    assert_eq!(besides(99), (153, 40, 4, 1));
 }

@@ -14,10 +14,12 @@ use tg_lang::tr;
 
 use crate::intro::phone::show_simple_inform_modal;
 use crate::intro::style::{
-    INTRO_NEXT_BUTTON_WIDTH, ShakeAnimation, attention_light_button, link_button,
-    primary_intro_button, underline_input,
+    LabelSide, ShakeAnimation, StepField, StepPlace, next_button, show_step_head, step_button,
+    step_button_width, step_error, step_label, step_link,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_ui::style::px;
+use tg_ui::tg_style::st;
 
 /// Formats `2FA_CONFIRM_WAIT_<seconds>` using tdesktop's exact day/hour/minute breakdown
 /// (`Intro::Widget::resetAccount` in `intro_widget.cpp:573-615`).
@@ -216,7 +218,7 @@ impl PasswordStepState {
     fn show_new_password(
         &mut self,
         ui: &mut Ui,
-        width: f32,
+        place: &StepPlace,
         error_text: &str,
         now: Instant,
         palette: &Palette,
@@ -224,19 +226,14 @@ impl PasswordStepState {
         let shake_dx = self.shake.offset(now);
         let mut saved = false;
         let mut action = None;
-        ui.label(
-            RichText::new(tr::lng_cloud_password_change())
-                .size(18.0)
-                .strong()
-                .color(palette.window_bold_fg),
+        show_step_head(
+            ui,
+            place,
+            &tr::lng_cloud_password_change(),
+            &tr::lng_cloud_password_about(),
+            palette,
         );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(tr::lng_cloud_password_about())
-                .size(13.5)
-                .color(palette.window_sub_text_fg),
-        );
-        ui.add_space(12.0);
+        let mut top = place.field(st::intro_password_top);
         let has_error = self.new_error.is_some() || !error_text.is_empty();
         let fields = [
             (NewField::Password, tr::lng_cloud_password_enter_new()),
@@ -251,17 +248,16 @@ impl PasswordStepState {
             };
             let is_hidden = field != NewField::Hint;
             let field_is_wrong = has_error && is_hidden;
-            let resp = underline_input(
-                ui,
+            let resp = StepField {
                 id,
                 value,
-                &placeholder,
-                width,
-                is_hidden,
-                field_is_wrong,
-                if is_hidden { shake_dx } else { 0.0 },
-                palette,
-            );
+                placeholder: &placeholder,
+                style: &st::setting_local_passcode_input_field,
+                is_password: is_hidden,
+                has_error: field_is_wrong,
+            }
+            .show(ui, top, if is_hidden { shake_dx } else { 0.0 }, palette);
+            top.y += px(st::setting_local_passcode_input_field.height_min);
             if resp.changed() {
                 self.new_error = None;
             }
@@ -280,34 +276,148 @@ impl PasswordStepState {
                     NewField::Confirm | NewField::Hint => saved = true,
                 }
             }
-            ui.add_space(4.0);
         }
         let error = self.new_error.as_deref().unwrap_or(error_text);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 20.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                if !error.is_empty() {
-                    let error = RichText::new(error).size(12.5);
-                    ui.label(error.color(palette.attention_fg));
-                }
-            },
-        );
-        ui.add_space(6.0);
-        if primary_intro_button(ui, width, &tr::lng_settings_save(), palette).clicked() || saved {
+        let error_place = top + Vec2::new(px(st::button_radius), 0.0);
+        step_error(ui, error_place, LabelSide::Left, error, palette);
+        let save = next_button(ui, place, &tr::lng_settings_save(), palette);
+        if save.clicked() || saved {
             let new = self.take_new_password(now);
             action = new.map(|new| PasswordStepAction::CompleteRecovery(Some(new)));
         }
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if link_button(ui, &tr::lng_cancel(), palette).clicked() {
-                action = Some(PasswordStepAction::LeaveNewPassword);
-            }
-            ui.add_space(16.0);
-            if link_button(ui, &tr::lng_settings_auto_night_disable(), palette).clicked() {
-                self.modal = Some(PasswordModal::NoNewPassword);
-            }
+        let links = place.label(st::intro_next_top)
+            + Vec2::new(0.0, save.rect.height() + px(st::intro_link_top));
+        let cancel = step_link(ui, links, LabelSide::Left, &tr::lng_cancel(), palette);
+        if cancel.clicked() {
+            action = Some(PasswordStepAction::LeaveNewPassword);
+        }
+        let disable = Pos2::new(cancel.rect.right() + px(st::intro_link_top), links.y);
+        let label = tr::lng_settings_auto_night_disable();
+        if step_link(ui, disable, LabelSide::Left, &label, palette).clicked() {
+            self.modal = Some(PasswordModal::NoNewPassword);
+        }
+        action
+    }
+
+    /// The page of the password or of the code from the letter
+    /// (`PasswordCheckWidget::updateControlsGeometry`).
+    #[allow(clippy::too_many_arguments)]
+    fn show_password_page(
+        &mut self,
+        ui: &mut Ui,
+        place: &StepPlace,
+        password_state: &CloudPasswordState,
+        mode: &PasswordCheckMode,
+        error_text: &str,
+        shake: f32,
+        now: Instant,
+        palette: &Palette,
+    ) -> Option<PasswordStepAction> {
+        let mut action = None;
+        let recovery = match mode {
+            PasswordCheckMode::Recovery { email_pattern } => Some(email_pattern),
+            _ => None,
+        };
+        let description = recovery.map_or_else(tr::lng_signin_desc, |email| {
+            tr::lng_signin_recover_desc(email)
         });
+        show_step_head(ui, place, &tr::lng_signin_title(), &description, palette);
+
+        let (id, value, placeholder, top) = if recovery.is_some() {
+            (
+                "intro_recovery_code_field",
+                &mut self.recovery_code_input,
+                tr::lng_signin_code(),
+                st::intro_step_field_top,
+            )
+        } else {
+            (
+                "intro_password_field",
+                &mut self.password_input,
+                tr::lng_signin_password(),
+                st::intro_password_top,
+            )
+        };
+        let field = StepField {
+            id,
+            value,
+            placeholder: &placeholder,
+            style: &st::intro_password,
+            is_password: recovery.is_none() && !self.show_password,
+            has_error: !error_text.is_empty(),
+        }
+        .show(ui, place.field(top), shake, palette);
+        tg_ui::widgets::input_field::forget_undo(ui.ctx(), field.id);
+        if self.request_focus && self.modal.is_none() {
+            field.request_focus();
+            self.request_focus = false;
+        }
+        let is_entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+        if recovery.is_none() && !password_state.hint.is_empty() {
+            step_label(
+                ui,
+                place.label(st::intro_password_hint_top),
+                LabelSide::Left,
+                px(st::intro_next_button.width),
+                &tr::lng_signin_hint(&password_state.hint),
+                &st::intro_password_hint,
+                palette,
+            );
+        }
+        let below_field = px(st::intro_password.height_min) + px(st::intro_link_top);
+        let link = place.label(st::intro_step_field_top) + Vec2::new(0.0, below_field);
+        let label = if recovery.is_some() {
+            tr::lng_signin_try_password()
+        } else {
+            tr::lng_signin_recover()
+        };
+        if step_link(ui, link, LabelSide::Left, &label, palette).clicked() {
+            if recovery.is_some() {
+                self.modal = Some(PasswordModal::CantEmailForgot);
+            } else if password_state.has_recovery {
+                action = Some(PasswordStepAction::RequestRecovery);
+            } else {
+                self.modal = Some(PasswordModal::NoEmailForgot);
+            }
+        }
+
+        let error = place.label(st::intro_error_below_link_top);
+        step_error(ui, error, LabelSide::Left, error_text, palette);
+
+        let submit = next_button(ui, place, &tr::lng_intro_submit(), palette);
+        if submit.clicked() || is_entered {
+            if recovery.is_some() {
+                let code = self.recovery_code_input.trim().to_owned();
+                if code.is_empty() {
+                    self.trigger_error(now);
+                } else if password_state.not_empty_passport {
+                    self.modal = Some(PasswordModal::PassportWarning);
+                } else {
+                    action = Some(PasswordStepAction::SubmitRecoveryCode(code));
+                }
+            } else if self.password_input.is_empty() {
+                self.trigger_error(now);
+            } else {
+                action = Some(PasswordStepAction::SubmitPassword(
+                    self.password_input.clone(),
+                ));
+            }
+        }
+
+        // `Intro::Widget::showResetButton`: at the bottom of the page.
+        if self.reset_button_visible && recovery.is_none() {
+            let style = &st::intro_reset_button;
+            let label = tr::lng_signin_reset_account();
+            let width = step_button_width(ui, &label, style, true, palette);
+            let corner = Pos2::new(
+                (place.page.center().x - width / 2.0).round(),
+                place.page.bottom() - px(st::intro_reset_bottom) - px(style.height),
+            );
+            if step_button(ui, corner, &label, style, true, palette).clicked() {
+                self.modal = Some(PasswordModal::ConfirmReset);
+            }
+        }
         action
     }
 
@@ -316,7 +426,7 @@ impl PasswordStepState {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        card_width: f32,
+        place: &StepPlace,
         password_state: &CloudPasswordState,
         mode: &PasswordCheckMode,
         error_text: &str,
@@ -324,166 +434,27 @@ impl PasswordStepState {
         palette: &Palette,
     ) -> Option<PasswordStepAction> {
         let mut action = None;
-        let width = card_width.min(INTRO_NEXT_BUTTON_WIDTH);
         let shake_dx = self.shake.offset(now);
         if self.shake.is_animating(now) {
             ui.ctx().request_repaint();
         }
 
-        let in_recovery = !matches!(mode, PasswordCheckMode::Password);
-
-        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            if matches!(mode, PasswordCheckMode::RecoveryVerified { .. }) {
-                action = self.show_new_password(ui, width, error_text, now, palette);
-                return;
-            }
-            ui.label(
-                RichText::new(tr::lng_signin_title())
-                    .size(18.0)
-                    .strong()
-                    .color(palette.window_bold_fg),
-            );
-            ui.add_space(8.0);
-
-            let desc = match mode {
-                PasswordCheckMode::Recovery { email_pattern } => {
-                    tr::lng_signin_recover_desc(email_pattern)
-                }
-                _ => tr::lng_signin_desc(),
-            };
-            ui.label(
-                RichText::new(desc)
-                    .size(13.5)
-                    .color(palette.window_sub_text_fg),
-            );
-            ui.add_space(20.0);
-
-            let mut submitted_via_enter = false;
-            match mode {
-                PasswordCheckMode::Password => {
-                    let resp = underline_input(
-                        ui,
-                        "intro_password_field",
-                        &mut self.password_input,
-                        &tr::lng_signin_password(),
-                        width,
-                        !self.show_password,
-                        !error_text.is_empty(),
-                        shake_dx,
-                        palette,
-                    );
-                    if self.request_focus && self.modal.is_none() {
-                        resp.request_focus();
-                        self.request_focus = false;
-                    }
-                    submitted_via_enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-                    ui.add_space(6.0);
-                    if !password_state.hint.is_empty() {
-                        ui.label(
-                            RichText::new(tr::lng_signin_hint(&password_state.hint))
-                                .size(13.0)
-                                .color(palette.window_fg),
-                        );
-                    }
-                    ui.add_space(12.0);
-                    if link_button(ui, &tr::lng_signin_recover(), palette).clicked() {
-                        if password_state.has_recovery {
-                            action = Some(PasswordStepAction::RequestRecovery);
-                        } else {
-                            self.modal = Some(PasswordModal::NoEmailForgot);
-                        }
-                    }
-                }
-                PasswordCheckMode::Recovery { .. } => {
-                    let resp = underline_input(
-                        ui,
-                        "intro_recovery_code_field",
-                        &mut self.recovery_code_input,
-                        &tr::lng_signin_code(),
-                        width,
-                        false,
-                        !error_text.is_empty(),
-                        shake_dx,
-                        palette,
-                    );
-                    tg_ui::widgets::input_field::forget_undo(ui.ctx(), resp.id);
-                    if self.request_focus && self.modal.is_none() {
-                        resp.request_focus();
-                        self.request_focus = false;
-                    }
-                    submitted_via_enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-                    ui.add_space(16.0);
-                    if link_button(ui, &tr::lng_signin_try_password(), palette).clicked() {
-                        self.modal = Some(PasswordModal::CantEmailForgot);
-                    }
-                }
-                PasswordCheckMode::RecoveryVerified { .. } => {}
-            }
-
-            // Error slot
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 20.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    if !error_text.is_empty() {
-                        ui.label(
-                            RichText::new(error_text)
-                                .size(12.5)
-                                .color(palette.attention_fg),
-                        );
-                    }
-                },
-            );
-            ui.add_space(10.0);
-
-            // Submit button (`tr::lng_intro_submit()`)
-            let submit_btn = primary_intro_button(ui, width, &tr::lng_intro_submit(), palette);
-            if submit_btn.clicked() || submitted_via_enter {
-                match mode {
-                    PasswordCheckMode::Password => {
-                        if self.password_input.is_empty() {
-                            self.trigger_error(now);
-                        } else {
-                            action = Some(PasswordStepAction::SubmitPassword(
-                                self.password_input.clone(),
-                            ));
-                        }
-                    }
-                    PasswordCheckMode::Recovery { .. } => {
-                        let code = self.recovery_code_input.trim().to_owned();
-                        if code.is_empty() {
-                            self.trigger_error(now);
-                        } else if password_state.not_empty_passport {
-                            self.modal = Some(PasswordModal::PassportWarning);
-                        } else {
-                            action = Some(PasswordStepAction::SubmitRecoveryCode(code));
-                        }
-                    }
-                    PasswordCheckMode::RecoveryVerified { .. } => {}
-                }
-            }
-
-            // Bottom "Reset your account" button (`Intro::Widget::showResetButton`)
-            if self.reset_button_visible && !in_recovery {
-                ui.add_space(26.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(width, 38.0),
-                    Layout::top_down(Align::Center),
-                    |ui| {
-                        if attention_light_button(ui, &tr::lng_signin_reset_account(), palette)
-                            .clicked()
-                        {
-                            self.modal = Some(PasswordModal::ConfirmReset);
-                        }
-                    },
-                );
-            }
-        });
+        if matches!(mode, PasswordCheckMode::RecoveryVerified { .. }) {
+            action = self.show_new_password(ui, place, error_text, now, palette);
+        } else {
+            action = self
+                .show_password_page(
+                    ui,
+                    place,
+                    password_state,
+                    mode,
+                    error_text,
+                    shake_dx,
+                    now,
+                    palette,
+                )
+                .or(action);
+        }
 
         // Modals
         if let Some(modal) = self.modal.clone() {
@@ -601,8 +572,7 @@ pub(crate) fn show_confirm_modal(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, palette.layer_backdrop);
+            tg_ui::dim::dim(ui.painter(), screen, 1.0);
             if over.beside(resp.clicked()) {
                 result = Some(false);
             }

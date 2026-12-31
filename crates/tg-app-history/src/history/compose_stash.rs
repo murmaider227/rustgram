@@ -20,6 +20,7 @@ use egui::{
 
 use crate::history::backend::{DocumentAttachment, HistoryMedia, PhotoAttachment, VideoAttachment};
 use crate::history::compose_boxes::AttachFilesBoxState;
+use crate::history::look;
 use crate::history::rich_compose::RichThreadDraft;
 use crate::history::theme::HistoryColors;
 
@@ -308,7 +309,11 @@ pub fn paint_stash_corner_button(
     menu_open: &mut bool,
     colors: &HistoryColors,
 ) -> Option<StashMenuAction> {
-    let bottom_offset = if has_scroll_down_btn { 82.0 } else { 32.0 };
+    let counts = tg_app_core::core_types::dto::engagement::UnreadThingsCounts::default();
+    let bottom_offset = super::unread_things::HistoryUnreadThingsWidget::stack_top_offset(
+        has_scroll_down_btn,
+        counts,
+    );
     paint_stash_corner_button_at_offset(ui, list_rect, bottom_offset, stash, menu_open, colors)
 }
 
@@ -322,8 +327,12 @@ pub fn paint_stash_corner_button_at_offset(
     menu_open: &mut bool,
     colors: &HistoryColors,
 ) -> Option<StashMenuAction> {
-    let center = Pos2::new(list_rect.right() - 32.0, list_rect.bottom() - bottom_offset);
-    let btn_rect = Rect::from_center_size(center, Vec2::splat(40.0));
+    let side = super::unread_things::UNREAD_FAB_DIAMETER;
+    let center = Pos2::new(
+        list_rect.right() - super::unread_things::UNREAD_FAB_RIGHT_MARGIN - side / 2.0,
+        list_rect.bottom() - bottom_offset,
+    );
+    let btn_rect = Rect::from_center_size(center, Vec2::splat(side));
     let resp = ui.interact(
         btn_rect,
         Id::unique("tg_hist_compose_stash_fab"),
@@ -331,34 +340,37 @@ pub fn paint_stash_corner_button_at_offset(
     );
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Restore stashed draft"));
 
-    let bg = if resp.hovered() || *menu_open {
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        colors.bar_bg_over
-    } else {
-        colors.bar_bg
-    };
-
-    // Subtle elevation shadow + circular badge
-    ui.painter().circle_filled(
-        center + Vec2::new(0.0, 2.0),
-        20.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 32),
-    );
-    ui.painter().circle_filled(center, 20.0, bg);
-    ui.painter()
-        .circle_stroke(center, 20.0, Stroke::new(1.0, colors.divider));
-
-    // Stash drawer/attachment icon
-    let stash_icon = if stash.has_files() {
-        tg_ui::tg_style::st::history_attach.icon
-    } else {
-        tg_ui::tg_style::st::menu_icon_archive
-    };
-    tg_app_core::ui_icons::paint_style_tinted(
+    }
+    let over = resp.hovered() || *menu_open;
+    let style = &tg_ui::tg_style::st::history_stash;
+    look::paint_corner_button(
         ui.painter(),
-        Rect::from_center_size(center, Vec2::splat(18.0)),
-        stash_icon,
-        colors.accent,
+        btn_rect,
+        style,
+        over,
+        resp.is_pointer_button_down_on(),
+        0,
+        colors,
+    );
+    // The arrow in the bubble (`StashButton`).
+    let area = style.ripple_area_position;
+    let icon_pos = btn_rect.min
+        + Vec2::new(
+            (style.icon_position.x - area.x).raw() as f32,
+            (style.icon_position.y - area.y).raw() as f32,
+        );
+    look::paint_icon(
+        ui.painter(),
+        icon_pos,
+        if over {
+            tg_ui::tg_style::st::history_stash_arrow_over
+        } else {
+            tg_ui::tg_style::st::history_stash_arrow
+        },
+        None,
+        colors,
     );
 
     let mut action = None;

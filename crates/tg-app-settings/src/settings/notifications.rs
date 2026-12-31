@@ -20,9 +20,8 @@ use super::backend::{
 use super::notifications_type::NotifyBox;
 use super::strings;
 use super::widgets::{
-    SETTINGS_LIST_SKIP, SettingsIconKind, settings_checkbox_row, settings_divider_text,
-    settings_row_pad_x, settings_section_divider, settings_split_toggle_row, settings_toggle_row,
-    subsection_title,
+    SETTINGS_LIST_SKIP, SettingsIconKind, settings_divider_text, settings_row_pad_x,
+    settings_section_divider, settings_split_toggle_row, settings_toggle_row, subsection_title,
 };
 use super::work::{self, Page, PageWork, Task};
 
@@ -147,7 +146,11 @@ pub fn render_notifications_section(
     );
     settings_toggle_row(
         ui,
-        &tr::lng_settings_alert_windows(),
+        &(if cfg!(windows) {
+            tr::lng_settings_alert_windows()
+        } else {
+            tr::lng_settings_alert_linux()
+        }),
         None,
         Some(SettingsIconKind::DockBounce),
         &mut core.flash_bounce_notify,
@@ -324,27 +327,23 @@ pub fn render_notifications_section(
     settings_section_divider(ui, colors);
     ui.add_space(SECTION_SKIP);
     subsection_title(ui, &tr::lng_settings_badge_title(), colors);
-    settings_checkbox_row(
-        ui,
+    let mut badge_rows = vec![(
         &mut core.include_muted_counter,
-        &tr::lng_settings_include_muted(),
-        true,
-        colors,
-    );
-    settings_checkbox_row(
-        ui,
-        &mut core.include_muted_counter_folders,
-        &tr::lng_settings_include_muted_folders(),
-        true,
-        colors,
-    );
-    settings_checkbox_row(
-        ui,
+        tr::lng_settings_include_muted(),
+    )];
+    if !backend.folders().is_empty() {
+        badge_rows.push((
+            &mut core.include_muted_counter_folders,
+            tr::lng_settings_include_muted_folders(),
+        ));
+    }
+    badge_rows.push((
         &mut core.count_unread_messages,
-        &tr::lng_settings_count_unread(),
-        true,
-        colors,
-    );
+        tr::lng_settings_count_unread(),
+    ));
+    for (value, title) in badge_rows {
+        settings_toggle_row(ui, &title, None, None, value, true, colors);
+    }
 
     // 8. System integration (`BuildSystemIntegrationAndAdvancedSection`): the native toggle;
     // with native notifications off, focus mode, corner and count.
@@ -355,7 +354,11 @@ pub fn render_notifications_section(
     let mut native = core.native_notifications.unwrap_or(true);
     if settings_toggle_row(
         ui,
-        &tr::lng_settings_use_windows(),
+        &(if cfg!(windows) {
+            tr::lng_settings_use_windows()
+        } else {
+            tr::lng_settings_use_native_notifications()
+        }),
         None,
         None,
         &mut native,
@@ -365,15 +368,17 @@ pub fn render_notifications_section(
         core.native_notifications = Some(native);
     }
     if !native {
-        settings_toggle_row(
-            ui,
-            &tr::lng_settings_skip_in_focus(),
-            None,
-            None,
-            &mut core.skip_toasts_in_focus,
-            true,
-            colors,
-        );
+        if cfg!(windows) {
+            settings_toggle_row(
+                ui,
+                &tr::lng_settings_skip_in_focus(),
+                None,
+                None,
+                &mut core.skip_toasts_in_focus,
+                true,
+                colors,
+            );
+        }
         ui.add_space(SECTION_SKIP);
         settings_section_divider(ui, colors);
         ui.add_space(SECTION_SKIP);
@@ -401,7 +406,6 @@ pub fn render_notifications_section(
         }
     }
 
-    ui.add_space(16.0);
     out.toast = out.toast.or_else(|| work::take_note(state, backend));
     out
 }
@@ -472,21 +476,18 @@ fn labeled_slider_row(
         Pos2::new(row_rect.left() + pad_left, row_rect.top()),
         Vec2::new(slider_w, row_h),
     );
-    let changed = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(slider_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                MediaSlider::new(value, slider_st)
-                    .always_display_marker(true)
-                    .disabled(disabled)
-                    .width(slider_w)
-                    .show(ui)
-                    .changed()
-            },
-        )
-        .inner;
+    // `new_child` leaves the cursor of the page under the row.
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(slider_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let changed = MediaSlider::new(value, slider_st)
+        .always_display_marker(true)
+        .disabled(disabled)
+        .width(slider_w)
+        .show(&mut child)
+        .changed();
     ui.painter().galley(
         Pos2::new(
             row_rect.right() - pad_right - label_galley.size().x,
@@ -528,6 +529,52 @@ fn dino_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     );
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
     Some(tex)
+}
+
+/// `ServiceCheck` when it is on: a white disk with the mark cut out of it.
+fn service_check_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    use resvg::tiny_skia::{
+        BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke,
+        Transform,
+    };
+    let style = &st::background_check;
+    let side = style.diameter.scaled() as f32;
+    let scale = ctx.pixels_per_point();
+    let size = (side * scale).round().max(1.0) as u32;
+    let id = egui::Id::unique(("tg_settings_service_check", size));
+    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(texture);
+    }
+    let mut pixmap = Pixmap::new(size, size)?;
+    let transform = Transform::from_scale(scale, scale);
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(Color::WHITE);
+    let disk = PathBuilder::from_circle(side / 2.0, side / 2.0, side / 2.0)?;
+    pixmap.fill_path(&disk, &paint, FillRule::Winding, transform, None);
+    let (tip_x, tip_y) = (style.tip.x.scaled() as f32, style.tip.y.scaled() as f32);
+    let (small, large) = (style.small.scaled() as f32, style.large.scaled() as f32);
+    let mut mark = PathBuilder::new();
+    mark.move_to(tip_x - small, tip_y - small);
+    mark.line_to(tip_x, tip_y);
+    mark.line_to(tip_x + large, tip_y - large);
+    let mark = mark.finish()?;
+    paint.blend_mode = BlendMode::Clear;
+    let stroke = Stroke {
+        width: style.stroke.scaled() as f32,
+        line_cap: LineCap::Square,
+        line_join: LineJoin::Miter,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&mark, &paint, &stroke, transform, None);
+    let size = [size as usize, size as usize];
+    let image = egui::ColorImage::from_rgba_premultiplied(size, pixmap.data());
+    let name = "tg_settings_service_check";
+    let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    Some(texture)
 }
 
 /// Notification preview card (`NotifyPreview` + `SetupNotifyViewOptions`): the chat wallpaper,
@@ -608,6 +655,10 @@ fn render_notify_preview(ui: &mut Ui, view: &mut NotifyView, colors: &dyn Colors
         tr::lng_notification_show_name(),
         tr::lng_notification_show_text(),
     ];
+    let check = &st::background_check;
+    let check_side = check.diameter.scaled() as f32;
+    let check_left = check.margin.left.scaled() as f32;
+    let check_w = check_left + check_side + check.margin.right.scaled() as f32;
     let widths: Vec<f32> = labels
         .iter()
         .map(|l| {
@@ -615,7 +666,9 @@ fn render_notify_preview(ui: &mut Ui, view: &mut NotifyView, colors: &dyn Colors
                 .layout_no_wrap(l.clone(), pill_font.clone(), Color32::WHITE)
                 .size()
                 .x
-                + 52.0
+                .ceil()
+                + check_w
+                + -(st::background_checkbox.width.scaled() as f32)
         })
         .collect();
     let skip = 12.0_f32;
@@ -650,23 +703,24 @@ fn render_notify_preview(ui: &mut Ui, view: &mut NotifyView, colors: &dyn Colors
         }
         ui.painter()
             .rect_filled(pill, CornerRadius::same((pill_h * 0.5) as u8), service_bg);
-        let check_c = Pos2::new(pill.left() + 18.0, pill.center().y);
-        if checked {
-            ui.painter().circle_filled(check_c, 9.0, service_fg);
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    Pos2::new(check_c.x - 4.0, check_c.y + 0.5),
-                    Pos2::new(check_c.x - 1.0, check_c.y + 3.5),
-                    Pos2::new(check_c.x + 4.5, check_c.y - 3.0),
-                ],
-                Stroke::new(1.8, service_bg),
-            ));
+        let check_rect = Rect::from_min_size(
+            Pos2::new(
+                pill.left() + check_left,
+                pill.top() + check.margin.top.scaled() as f32,
+            ),
+            Vec2::splat(check_side),
+        );
+        if checked && let Some(mark) = service_check_texture(ui.ctx()) {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(mark.id(), check_rect, uv, service_fg);
         } else {
+            let line = check.thickness.scaled() as f32;
+            let radius = (check_side - line) / 2.0;
             ui.painter()
-                .circle_stroke(check_c, 8.0, Stroke::new(1.6, service_fg));
+                .circle_stroke(check_rect.center(), radius, Stroke::new(line, service_fg));
         }
         ui.painter().text(
-            Pos2::new(pill.left() + 36.0, pill.center().y),
+            Pos2::new(pill.left() + check_w, pill.center().y),
             Align2::LEFT_CENTER,
             label,
             pill_font.clone(),

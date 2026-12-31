@@ -9,81 +9,85 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::epaint::Mesh;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, FontId, Frame, Pos2, Rect, Response, RichText, Sense,
-    Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
+    Align, Color32, ColorImage, Pos2, Rect, Response, TextureHandle, TextureOptions, Ui, UiBuilder,
+    Vec2, WidgetInfo,
 };
 use resvg::{tiny_skia, usvg};
+use tg_ui::icons::paint_style_icon;
+use tg_ui::style::{
+    FlatLabelStyle, InputFieldStyle, LinkButtonStyle, RoundButtonStyle, px, resolve_color,
+};
+use tg_ui::tg_style::structs::{
+    FlatLabel, InputField as InputFieldSt, RoundButton as RoundButtonSt,
+};
+use tg_ui::tg_style::types::Pixels;
+use tg_ui::tg_style::{DefaultPaletteResolver, st};
+use tg_ui::theme::Colors as _;
+use tg_ui::widgets::buttons::{LinkButton, RoundButton};
+use tg_ui::widgets::input_field::InputField;
 
 use tg_app_core::stand_in::theme::Palette;
 
-// --- Layout constants from `intro.style` and `basic.style` ---
-
-/// Height of the top welcome cover (`st::introCoverHeight`).
-pub const INTRO_COVER_HEIGHT: f32 = 208.0;
-/// Maximum width of the cover artwork span (`st::introCoverMaxWidth`).
-pub const INTRO_COVER_MAX_WIDTH: f32 = 880.0;
-/// Step content column width (`st::introStepWidth`).
-pub const INTRO_STEP_WIDTH: f32 = 380.0;
-/// Standard primary action button width (`st::introNextButton.width`).
-pub const INTRO_NEXT_BUTTON_WIDTH: f32 = 300.0;
-/// Standard primary action button height (`st::introNextButton.height`).
-pub const INTRO_NEXT_BUTTON_HEIGHT: f32 = 42.0;
-/// Standard primary action button corner radius (`st::introNextButton.radius`).
-pub const INTRO_NEXT_BUTTON_RADIUS: u8 = 6;
-/// Step body vertical span (`st::introStepHeight`).
-pub const INTRO_STEP_HEIGHT: f32 = 384.0;
-/// Total centered intro height (`st::introHeight`).
-pub const INTRO_HEIGHT: f32 = 406.0;
-/// Minimum top offset of step content (`st::introStepTopMin`).
-pub const INTRO_STEP_TOP_MIN: f32 = 76.0;
-/// Vertical offset of Next button from contentTop (`st::introNextTop`).
-pub const INTRO_NEXT_TOP: f32 = 266.0;
-/// Step slide animation duration in milliseconds (`st::introSlideDuration`).
-pub const INTRO_SLIDE_DURATION_MS: u64 = 200;
-/// Cover reveal/hide animation duration in milliseconds (`st::introCoverDuration`).
-pub const INTRO_COVER_DURATION_MS: u64 = 200;
-/// Country selector field width (`st::introCountry.width`).
-pub const INTRO_COUNTRY_WIDTH: f32 = 300.0;
-/// Country calling code field width (`st::introCountryCode.width`).
-pub const INTRO_COUNTRY_CODE_WIDTH: f32 = 64.0;
-/// Local phone number field width (`st::introPhone.width`).
-pub const INTRO_PHONE_WIDTH: f32 = 225.0;
-/// Single code digit box height (`st::introCodeDigitHeight`).
-pub const INTRO_CODE_DIGIT_HEIGHT: f32 = 50.0;
-/// Single code digit box width (`introCodeDigitHeight * 0.8` in `intro_code_input.cpp`).
-pub const INTRO_CODE_DIGIT_WIDTH: f32 = 40.0;
-/// Horizontal gap between code digit boxes (`st::introCodeDigitSkip`).
-pub const INTRO_CODE_DIGIT_SKIP: f32 = 10.0;
 /// Maximum QR image logical size (`st::introQrMaxSize`).
-pub const INTRO_QR_MAX_SIZE: u32 = 180;
-/// Padding around the QR image on its white card (`st::introQrBackgroundSkip`).
-pub const INTRO_QR_BG_SKIP: f32 = 12.0;
-/// Corner radius of the white QR card (`st::introQrBackgroundRadius`).
-pub const INTRO_QR_BG_RADIUS: u8 = 8;
+pub const INTRO_QR_MAX_SIZE: u32 = st::intro_qr_max_size.raw() as u32;
 /// Center logo badge diameter on the QR image (`st::introQrCenterSize`).
-pub const INTRO_QR_CENTER_SIZE: u32 = 44;
+pub const INTRO_QR_CENTER_SIZE: u32 = st::intro_qr_center_size.raw() as u32;
 /// Horizontal shake amplitude in pixels (`st::shakeShift`).
-pub const SHAKE_SHIFT: f32 = 4.0;
+pub const SHAKE_SHIFT: f32 = st::shake_shift.raw() as f32;
 /// Horizontal shake total duration in milliseconds (`st::shakeDuration`).
-pub const SHAKE_DURATION_MS: u64 = 300;
+pub const SHAKE_DURATION_MS: u64 = st::shake_duration as u64;
 
-// --- Palette constants from `resources/colors.palette` ---
+/// Where a step puts its controls: `Step::contentLeft` and `Step::contentTop`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepPlace {
+    /// The whole page of the login.
+    pub page: Rect,
+    left: f32,
+    top: f32,
+}
 
-/// Intro cover gradient top color (`introCoverTopBg`).
-pub const INTRO_COVER_TOP_BG: Color32 = Color32::from_rgb(0x0F, 0x89, 0xD0);
-/// Intro cover gradient bottom color (`introCoverBottomBg`).
-pub const INTRO_COVER_BOTTOM_BG: Color32 = Color32::from_rgb(0x39, 0xB0, 0xF0);
-/// Intro cover decorative silhouette color (`introCoverIconsFg`).
-pub const INTRO_COVER_ICONS_FG: Color32 = Color32::from_rgb(0x5E, 0xC6, 0xFF);
-/// Focused input underline color (`activeLineFg`).
-pub const ACTIVE_LINE_FG: Color32 = Color32::from_rgb(0x37, 0xA1, 0xDE);
-/// Error input underline / digit box border color (`activeLineFgError`).
-pub const ACTIVE_LINE_FG_ERROR: Color32 = Color32::from_rgb(0xE4, 0x83, 0x83);
-/// Neutral code digit border color in Day mode (`windowBgRipple`).
-pub const CODE_DIGIT_BORDER_DAY: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
-/// Attention button hover fill (`attentionButtonBgOver`).
-pub const ATTENTION_BG_OVER: Color32 = Color32::from_rgb(0xFC, 0xDF, 0xDE);
+impl StepPlace {
+    /// The place in `page`; `slide` moves the step sideways while it comes in.
+    #[must_use]
+    pub fn new(page: Rect, has_cover: bool, slide: f32) -> Self {
+        let mut top = ((page.height() - px(st::intro_height)) / 2.0)
+            .floor()
+            .max(px(st::intro_step_top_min));
+        if has_cover {
+            let height_full = top + px(st::intro_next_top) + px(st::intro_content_top_add);
+            let min_height = px(st::window_min_height);
+            let hidden = (height_full - min_height) / (px(st::intro_step_height_full) - min_height);
+            top += ((1.0 - hidden.clamp(0.0, 1.0)) * px(st::intro_content_top_add)).round();
+        }
+        let page = page.translate(Vec2::new(slide, 0.0));
+        let left = ((page.width() - px(st::intro_next_button.width)) / 2.0).floor();
+        Self {
+            page,
+            left: (page.left() + left).round(),
+            top: (page.top() + top).round(),
+        }
+    }
+
+    /// The left edge of the fields and of the button, `top` below the top of the step.
+    #[must_use]
+    pub fn field(&self, top: Pixels) -> Pos2 {
+        Pos2::new(self.left, self.top + px(top))
+    }
+
+    /// The left edge of the labels and links (`contentLeft() + st::buttonRadius`).
+    #[must_use]
+    pub fn label(&self, top: Pixels) -> Pos2 {
+        self.field(top) + Vec2::new(px(st::button_radius), 0.0)
+    }
+
+    /// The middle of the page, `top` below the top of the step.
+    #[must_use]
+    pub fn center(&self, top: Pixels) -> Pos2 {
+        Pos2::new(self.page.center().x.round(), self.top + px(top))
+    }
+}
 
 /// Embedded GPL-compatible Rustgram icon SVG (`assets/icon.svg`).
 pub const TGFORK_ICON_SVG: &[u8] = include_bytes!("../../../../assets/icon.svg");
@@ -170,7 +174,7 @@ impl CoverTransition {
         Self {
             showing,
             started_at: now,
-            duration: Duration::from_millis(INTRO_COVER_DURATION_MS),
+            duration: Duration::from_millis(st::intro_cover_duration as u64),
         }
     }
 
@@ -312,273 +316,318 @@ impl TgforkIconCache {
 /// Paints the top gradient welcome cover (`Step::paintCover` in `intro_step.cpp`) with the
 /// Rustgram icon instead of Telegram's paper-plane trademark.
 pub fn paint_intro_cover(
-    ui: &mut Ui,
-    screen_rect: Rect,
+    ui: &Ui,
+    page: Rect,
     cover_visibility: f32,
     icon_cache: &mut TgforkIconCache,
+    palette: &Palette,
 ) {
-    let vis = cover_visibility.clamp(0.0, 1.0);
-    if vis <= 0.001 {
+    let full_height = px(st::intro_cover_height);
+    let shown = cover_visibility.clamp(0.0, 1.0);
+    let top = (-full_height * (1.0 - shown)).round();
+    let height = top + full_height;
+    if height <= 0.0 {
         return;
     }
+    let cover = Rect::from_min_size(page.min, Vec2::new(page.width(), height));
+    let painter = ui.painter_at(cover);
 
-    let top = -INTRO_COVER_HEIGHT * (1.0 - vis);
-    let cover_height = (top + INTRO_COVER_HEIGHT).max(0.0);
-    if cover_height <= 0.5 {
-        return;
-    }
-
-    let cover_rect = Rect::from_min_size(
-        Pos2::new(screen_rect.left(), screen_rect.top()),
-        Vec2::new(screen_rect.width(), cover_height),
+    // The gradient keeps its full height and moves up with the cover.
+    let gradient = Rect::from_min_size(
+        Pos2::new(page.left(), page.top() + top),
+        Vec2::new(page.width(), full_height),
     );
-    let painter = ui.painter_at(cover_rect);
-
-    // Vertical linear gradient: `introCoverTopBg` (#0f89d0) -> `introCoverBottomBg` (#39b0f0).
+    let (from, to) = (
+        palette.color("introCoverTopBg"),
+        palette.color("introCoverBottomBg"),
+    );
     let mut mesh = Mesh::default();
-    let v0 = mesh.vertices.len() as u32;
-    mesh.colored_vertex(cover_rect.left_top(), INTRO_COVER_TOP_BG);
-    mesh.colored_vertex(cover_rect.right_top(), INTRO_COVER_TOP_BG);
-    mesh.colored_vertex(cover_rect.right_bottom(), INTRO_COVER_BOTTOM_BG);
-    mesh.colored_vertex(cover_rect.left_bottom(), INTRO_COVER_BOTTOM_BG);
-    mesh.add_triangle(v0, v0 + 1, v0 + 2);
-    mesh.add_triangle(v0, v0 + 2, v0 + 3);
+    mesh.colored_vertex(gradient.left_top(), from);
+    mesh.colored_vertex(gradient.right_top(), from);
+    mesh.colored_vertex(gradient.right_bottom(), to);
+    mesh.colored_vertex(gradient.left_bottom(), to);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
     painter.add(egui::Shape::mesh(mesh));
 
-    // Geometric cloud/wave silhouettes on left & right (`introCoverIconsFg`), pure vector art.
-    let cloud_color = Color32::from_rgba_unmultiplied(
-        INTRO_COVER_ICONS_FG.r(),
-        INTRO_COVER_ICONS_FG.g(),
-        INTRO_COVER_ICONS_FG.b(),
-        90,
-    );
-    let base_y = cover_rect.bottom();
-    let span = screen_rect.width().min(INTRO_COVER_MAX_WIDTH);
-    let left_anchor = screen_rect.center().x - span * 0.5;
-    let right_anchor = screen_rect.center().x + span * 0.5;
+    let icon_size = |icon: tg_ui::tg_style::Icon| {
+        icon.scaled_size().map_or(Vec2::ZERO, |size| {
+            Vec2::new(size.width as f32, size.height as f32)
+        })
+    };
+    let left_size = icon_size(st::intro_cover_left);
+    let right_size = icon_size(st::intro_cover_right);
+    let (mut left, mut right) = (0.0, 0.0);
+    let max_width = px(st::intro_cover_max_width);
+    if page.width() < max_width {
+        let min_skip = px(st::intro_cover_icons_min_skip);
+        let max_skip = max_width - left_size.x - right_size.x;
+        let step_width = px(st::intro_step_width);
+        let skip = min_skip
+            + ((max_skip - min_skip) * (page.width() - step_width) / (max_width - step_width))
+                .trunc();
+        let outside = skip + left_size.x + right_size.x - page.width();
+        left = (-outside / 2.0).trunc();
+        right = -outside - left;
+    }
+    if top < 0.0 {
+        let shown = height / full_height;
+        left = (shown * (left + left_size.x)).round() - left_size.x;
+        right = (shown * (right + right_size.x)).round() - right_size.x;
+    }
+    let color = palette.color("introCoverIconsFg");
+    let pictures = [
+        (st::intro_cover_left, cover.left() + left, left_size),
+        (
+            st::intro_cover_right,
+            cover.right() - right - right_size.x,
+            right_size,
+        ),
+    ];
+    for (icon, x, size) in pictures {
+        let rect = Rect::from_min_size(Pos2::new(x, cover.bottom() - size.y), size);
+        paint_style_icon(&painter, rect, icon, &DefaultPaletteResolver, Some(color));
+    }
 
-    // Left cluster
-    painter.circle_filled(
-        Pos2::new(left_anchor + 48.0, base_y - 12.0),
-        54.0,
-        cloud_color,
-    );
-    painter.circle_filled(
-        Pos2::new(left_anchor + 108.0, base_y + 4.0),
-        42.0,
-        cloud_color,
-    );
-    painter.circle_filled(
-        Pos2::new(left_anchor + 158.0, base_y + 16.0),
-        30.0,
-        cloud_color,
-    );
-    // Right cluster
-    painter.circle_filled(
-        Pos2::new(right_anchor - 52.0, base_y - 16.0),
-        58.0,
-        cloud_color,
-    );
-    painter.circle_filled(
-        Pos2::new(right_anchor - 118.0, base_y + 2.0),
-        40.0,
-        cloud_color,
-    );
-    painter.circle_filled(
-        Pos2::new(right_anchor - 168.0, base_y + 18.0),
-        28.0,
-        cloud_color,
-    );
-
-    // Centered Rustgram icon badge (`assets/icon.svg` rasterized with `resvg`).
-    let icon_size = 92.0;
+    // Our icon where the plane is; as high as the plane.
+    let plane = icon_size(st::intro_cover_icon);
     let center = Pos2::new(
-        screen_rect.center().x,
-        screen_rect.top() + top + INTRO_COVER_HEIGHT * 0.5,
+        page.center().x.round(),
+        page.top() + top + px(st::intro_cover_icon_top) + (plane.y / 2.0).round(),
     );
-    let halo_color = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
-    painter.circle_filled(center, icon_size * 0.58, halo_color);
-
-    let tex = icon_cache.texture(ui.ctx(), 184);
-    let icon_rect = Rect::from_center_size(center, Vec2::splat(icon_size));
+    let texture = icon_cache.texture(ui.ctx(), 184);
     painter.image(
-        tex.id(),
-        icon_rect,
+        texture.id(),
+        Rect::from_center_size(center, Vec2::splat(92.0)),
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
 }
 
-/// Primary active action button matching `st::introNextButton` (`300x42`, `r=6`).
-pub fn primary_intro_button(ui: &mut Ui, width: f32, label: &str, palette: &Palette) -> Response {
-    ui.add_sized(
-        Vec2::new(width, INTRO_NEXT_BUTTON_HEIGHT),
-        egui::Button::new(
-            RichText::new(label)
-                .size(14.5)
-                .strong()
-                .color(palette.window_fg_active),
-        )
-        .fill(palette.window_bg_active)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(INTRO_NEXT_BUTTON_RADIUS)),
-    )
+/// How [`step_label`] reads its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelSide {
+    /// The place is the top left corner.
+    Left,
+    /// The place is the middle of the top edge.
+    Center,
 }
 
-/// Text link button matching `st::introLink` (`windowActiveTextFg`).
-pub fn link_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
-    let resp = ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .size(13.5)
-                .color(palette.window_active_text_fg),
-        )
-        .frame(false),
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let underline_y = resp.rect.bottom() - 2.0;
-        ui.painter().line_segment(
-            [
-                Pos2::new(resp.rect.left() + 2.0, underline_y),
-                Pos2::new(resp.rect.right() - 2.0, underline_y),
-            ],
-            Stroke::new(1.0, palette.window_active_text_fg),
-        );
-    }
-    resp
+/// Stands on both sides of a semibold part of a label. Not the `**` of the language file: a hidden
+/// address like `m***@example.org` has them too.
+const BOLD_MARK: &str = "\u{1}";
+
+/// The text of the language file with its `**bold**` parts for [`step_label`] (`tr::rich`).
+pub fn rich_step_text(text: &str) -> String {
+    text.replace("**", BOLD_MARK)
 }
 
-/// Destructive light button matching `st::introResetButton` (`attentionButtonFg`).
-pub fn attention_light_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(220.0, 36.0), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let hover_bg = if palette.window_bg.r() > 128 {
-            ATTENTION_BG_OVER
-        } else {
-            Color32::from_rgba_unmultiplied(0xEC, 0x5B, 0x5B, 36)
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), hover_bg);
-    }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label.to_uppercase(),
-        FontId::proportional(13.0),
-        palette.attention_fg,
-    );
-    resp
-}
-
-/// Draws a tdesktop-style underline input field with optional placeholder, password mask, and error border.
-#[allow(clippy::too_many_arguments)]
-pub fn underline_input(
+/// A `FlatLabel` of a step; parts marked by [`rich_step_text`] are semibold.
+pub fn step_label(
     ui: &mut Ui,
-    id_salt: &str,
-    value: &mut String,
-    placeholder: &str,
-    width: f32,
-    password: bool,
-    has_error: bool,
-    shake_dx: f32,
+    place: Pos2,
+    side: LabelSide,
+    max_width: f32,
+    text: &str,
+    style: &FlatLabel,
+    palette: &Palette,
+) -> Rect {
+    let color = resolve_color(style.text_fg, palette);
+    colored_step_label(ui, place, side, max_width, text, style, color, palette)
+}
+
+/// [`step_label`] in its own color.
+#[allow(clippy::too_many_arguments)]
+pub fn colored_step_label(
+    ui: &mut Ui,
+    place: Pos2,
+    side: LabelSide,
+    max_width: f32,
+    text: &str,
+    style: &FlatLabel,
+    color: Color32,
+    palette: &Palette,
+) -> Rect {
+    let label = FlatLabelStyle::from_tg(style, palette);
+    let normal = TextFormat {
+        font_id: label.style.font.font_id(),
+        color,
+        line_height: (label.style.line_height > 0.0).then_some(label.style.line_height),
+        ..Default::default()
+    };
+    let bold = TextFormat {
+        font_id: tg_ui::style::FontSpec::semibold(label.style.font.size).font_id(),
+        ..normal.clone()
+    };
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width;
+    if side == LabelSide::Center {
+        job.halign = Align::Center;
+    }
+    for (index, part) in text.split(BOLD_MARK).enumerate() {
+        let format = if index % 2 == 1 { &bold } else { &normal };
+        job.append(part, 0.0, format.clone());
+    }
+    let galley = ui.painter().layout_job(job);
+    let rect = galley.rect.translate(place.to_vec2());
+    let name = text.replace(BOLD_MARK, "");
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("step_label", &name)),
+        egui::Sense::hover(),
+    );
+    response.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Label, true, name.clone()));
+    ui.painter().galley(place, galley, color);
+    rect
+}
+
+/// The title and the description of a step without a cover (`Step::updateLabelsPosition`).
+pub fn show_step_head(
+    ui: &mut Ui,
+    place: &StepPlace,
+    title: &str,
+    description: &str,
+    palette: &Palette,
+) {
+    step_label(
+        ui,
+        place.label(st::intro_title_top),
+        LabelSide::Left,
+        place.page.width(),
+        title,
+        &st::intro_title,
+        palette,
+    );
+    step_label(
+        ui,
+        place.label(st::intro_description_top),
+        LabelSide::Left,
+        px(st::intro_description.min_width),
+        description,
+        &st::intro_description,
+        palette,
+    );
+}
+
+/// The error of a step at `place`.
+pub fn step_error(ui: &mut Ui, place: Pos2, side: LabelSide, text: &str, palette: &Palette) {
+    if text.is_empty() {
+        return;
+    }
+    let width = match side {
+        LabelSide::Left => px(st::intro_next_button.width),
+        LabelSide::Center => ui.max_rect().width(),
+    };
+    step_label(ui, place, side, width, text, &st::intro_error, palette);
+}
+
+/// A round button whose left top corner is at `place`.
+pub fn step_button(
+    ui: &mut Ui,
+    place: Pos2,
+    label: &str,
+    style: &RoundButtonSt,
+    is_uppercase: bool,
     palette: &Palette,
 ) -> Response {
-    let mut output_resp: Option<Response> = None;
-    let rect_top = ui.cursor().min;
-    let field_rect = Rect::from_min_size(
-        Pos2::new(rect_top.x + shake_dx, rect_top.y),
-        Vec2::new(width, 38.0),
-    );
-    ui.allocate_space(Vec2::new(width, 40.0));
-
-    let text_rect = Rect::from_min_size(
-        Pos2::new(field_rect.left() + 2.0, field_rect.top() + 6.0),
-        Vec2::new((width - 4.0).max(20.0), 26.0),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-        let resp = ui.add_sized(
-            text_rect.size(),
-            TextEdit::singleline(value)
-                .id_salt(id_salt)
-                .password(password)
-                .frame(Frame::NONE)
-                .font(FontId::proportional(15.5))
-                .text_color(palette.window_fg)
-                .hint_text(
-                    RichText::new(placeholder)
-                        .size(15.0)
-                        .color(palette.window_sub_text_fg),
-                ),
-        );
-        output_resp = Some(resp);
-    });
-
-    let resp = output_resp.expect("underline_input always creates a TextEdit");
-    if password {
-        tg_ui::widgets::input_field::forget_undo(ui.ctx(), resp.id);
-    }
-    let focused = resp.has_focus();
-    let (line_color, line_width) = if has_error {
-        (ACTIVE_LINE_FG_ERROR, 2.0)
-    } else if focused {
-        (ACTIVE_LINE_FG, 2.0)
-    } else {
-        (palette.divider, 1.0)
-    };
-    let y = field_rect.bottom() - 2.0;
-    ui.painter().line_segment(
-        [
-            Pos2::new(field_rect.left(), y),
-            Pos2::new(field_rect.right(), y),
-        ],
-        Stroke::new(line_width, line_color),
-    );
-    resp
+    let style = RoundButtonStyle::from_tg(style, palette);
+    let size = Vec2::new(ui.max_rect().width(), style.height);
+    let rect = Rect::from_min_size(place, size);
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        RoundButton::new(label, style)
+            .uppercase(is_uppercase)
+            .show(ui)
+    })
+    .inner
 }
 
-/// Renders a phrase that may contain `**bold**` markers (as used in `resources/lang.strings`).
-pub fn rich_markdown_label(
-    ui: &mut Ui,
-    text: &str,
-    font_size: f32,
-    normal_color: Color32,
-    bold_color: Color32,
-    centered: bool,
-) {
-    let mut job = egui::text::LayoutJob {
-        halign: if centered { Align::Center } else { Align::LEFT },
-        ..Default::default()
+/// The width of a round button with this text.
+#[must_use]
+pub fn step_button_width(
+    ui: &Ui,
+    label: &str,
+    style: &RoundButtonSt,
+    is_uppercase: bool,
+    palette: &Palette,
+) -> f32 {
+    let style = RoundButtonStyle::from_tg(style, palette);
+    let label = if is_uppercase {
+        label.to_uppercase()
+    } else {
+        label.to_owned()
     };
-    let normal_fmt = egui::TextFormat {
-        font_id: FontId::proportional(font_size),
-        color: normal_color,
-        ..Default::default()
-    };
-    let bold_fmt = egui::TextFormat {
-        font_id: FontId::proportional(font_size),
-        color: bold_color,
-        ..Default::default()
-    };
+    let font = style.style.font.font_id();
+    let text = ui.painter().layout_no_wrap(label, font, style.text_fg);
+    tg_ui::widgets::buttons::compute_round_button_width(text.size().x, &style, None)
+}
 
-    let mut rest = text;
-    while let Some(start) = rest.find("**") {
-        if start > 0 {
-            job.append(&rest[..start], 0.0, normal_fmt.clone());
-        }
-        let after_start = &rest[start + 2..];
-        if let Some(end) = after_start.find("**") {
-            job.append(&after_start[..end], 0.0, bold_fmt.clone());
-            rest = &after_start[end + 2..];
-        } else {
-            job.append(&rest[start..], 0.0, normal_fmt.clone());
-            rest = "";
-            break;
-        }
+/// The main button of the step (`Intro::Widget::_next`).
+pub fn next_button(ui: &mut Ui, place: &StepPlace, label: &str, palette: &Palette) -> Response {
+    let corner = place.field(st::intro_next_top);
+    step_button(ui, corner, label, &st::intro_next_button, false, palette)
+}
+
+/// A link of a step (`st::introLink`) at `place`.
+pub fn step_link(
+    ui: &mut Ui,
+    place: Pos2,
+    side: LabelSide,
+    label: &str,
+    palette: &Palette,
+) -> Response {
+    let style = LinkButtonStyle::from_tg(&st::intro_link, palette);
+    let font = style.font.font_id();
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, style.color);
+    let left = match side {
+        LabelSide::Left => place.x,
+        LabelSide::Center => (place.x - text.size().x / 2.0).round(),
+    };
+    let rect = Rect::from_min_size(Pos2::new(left, place.y), text.size());
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        LinkButton::new(label, style).show(ui)
+    })
+    .inner
+}
+
+/// A link in a row of a box.
+pub fn link_button(ui: &mut Ui, label: &str, palette: &Palette) -> Response {
+    LinkButton::new(label, LinkButtonStyle::from_tg(&st::intro_link, palette)).show(ui)
+}
+
+/// A field of a step with its left top corner at `place`.
+pub struct StepField<'a> {
+    /// Names the field between frames.
+    pub id: &'a str,
+    /// What the person typed.
+    pub value: &'a mut String,
+    /// The hint that floats above the text.
+    pub placeholder: &'a str,
+    /// The style of the field.
+    pub style: &'a InputFieldSt,
+    /// Whether the text is hidden.
+    pub is_password: bool,
+    /// Whether the line is red.
+    pub has_error: bool,
+}
+
+impl StepField<'_> {
+    /// Shows the field, `shake` to the side of `place`.
+    pub fn show(self, ui: &mut Ui, place: Pos2, shake: f32, palette: &Palette) -> Response {
+        let style = InputFieldStyle::from_tg(self.style, palette);
+        let width = px(self.style.width);
+        let rect = Rect::from_min_size(
+            place + Vec2::new(shake, 0.0),
+            Vec2::new(width, px(self.style.height_min)),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(self.id), |ui| {
+            InputField::single_line(self.id, self.value, self.placeholder, style)
+                .password(self.is_password)
+                .error(self.has_error)
+                .width(width)
+                .show(ui)
+        })
+        .inner
     }
-    if !rest.is_empty() {
-        job.append(rest, 0.0, normal_fmt);
-    }
-    ui.label(job);
 }

@@ -48,6 +48,7 @@ mod gift_stickers;
 pub mod history_sections;
 pub mod inline_bot_query;
 pub mod inline_reactions;
+mod joined_line;
 mod kept_sends;
 pub mod langpack;
 pub mod layer233_extras;
@@ -79,14 +80,17 @@ pub mod peer_accent;
 pub mod peer_emoji_status;
 mod peer_gifts;
 pub mod peer_menu_caps;
+mod poll_attachment;
 pub mod polls_stats;
 pub mod preview_text;
 pub mod profile_extras;
 pub mod profile_info_extras;
+mod profile_offers;
 mod profile_photos;
 pub mod proxy;
 mod reaction_notices;
 pub mod read_metrics;
+mod removal_hold;
 pub mod reply_preview;
 pub mod reply_targets;
 pub mod rich_message;
@@ -236,6 +240,8 @@ mod tests_people;
 #[cfg(test)]
 mod tests_place_pages;
 #[cfg(test)]
+mod tests_poll_attachment;
+#[cfg(test)]
 mod tests_preview_spoilers;
 #[cfg(test)]
 mod tests_privacy_rules;
@@ -249,6 +255,8 @@ mod tests_pts_feed_remaining;
 mod tests_public_groups;
 #[cfg(test)]
 mod tests_react_older;
+#[cfg(test)]
+mod tests_removal_hold;
 #[cfg(test)]
 mod tests_reply_preview;
 #[cfg(test)]

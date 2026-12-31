@@ -50,6 +50,8 @@ use tg_app_core::core_types::dto::moderate_messages::{
 };
 use tg_app_core::core_types::dto::welcome_messages::WelcomeMessageItem;
 use tg_app_core::core_types::misc::{CommunityDialogGroup, CommunityUnread};
+use tg_app_core::history::backend::ListState;
+use tg_app_core::info::share_inside::{ShareInside, share_topics};
 use tg_app_core::stand_in::types::PeerId;
 
 /// Default RPC timeout for WP-27 requests.
@@ -391,6 +393,41 @@ pub(crate) fn known_community(
             build_community_details_from_session(s, community_id, None)
         })
     })
+}
+
+pub(crate) fn is_community(live: &LiveSession, peer: PeerId) -> bool {
+    read_session(live, |s| {
+        let channel = s.peer(to_data_peer(peer)).and_then(Peer::as_channel);
+        channel.is_some_and(tg_data::Channel::is_community)
+    })
+}
+
+/// What the share box opens for `peer` (`ShareTopicGrid`).
+pub(crate) fn share_inside(live: &LiveSession, peer: PeerId) -> Option<ShareInside> {
+    if !is_community(live, peer) {
+        let is_forum = read_session(live, |s| {
+            s.peer(to_data_peer(peer)).is_some_and(Peer::is_forum)
+        });
+        return is_forum.then(|| share_topics(live, peer));
+    }
+    let known = known_community(live, peer);
+    let known: Vec<PeerId> = known.map_or_else(Vec::new, |community| {
+        let linked = community.linked_peers.iter();
+        let joined = linked.filter(|linked| linked.joined && !linked.is_bot);
+        joined.map(|linked| linked.peer_id).collect()
+    });
+    let state = if known.is_empty() {
+        live.load_later(format!("community {}", peer.0), move |live| {
+            let found = community_details(live, peer);
+            found
+                .map(drop)
+                .ok_or_else(|| "The community did not come.".to_owned())
+        });
+        ListState::Loading
+    } else {
+        ListState::Ready
+    };
+    Some(ShareInside::Community(known, state))
 }
 
 /// The community `peer_id` says it belongs to.

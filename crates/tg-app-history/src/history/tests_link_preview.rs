@@ -87,6 +87,7 @@ fn the_picture_is_small_or_large_as_the_server_says() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let colors = crate::history::link_preview::PreviewColors {
             accent: egui::Color32::RED,
+            name: egui::Color32::RED,
             text: egui::Color32::BLACK,
         };
         let [small, large] = pages
@@ -176,6 +177,27 @@ fn the_button_and_the_picture_open_the_page() {
             )]
         );
     }
+}
+
+#[test]
+fn the_magnifier_opens_the_picture_and_nothing_else() {
+    let mut view = view(vec![page(true, None), page(false, None)], 560.0);
+    let name = tg_lang::tr::lng_in_dlg_photo();
+    // The small picture of the second page has none.
+    let magnifier = view.get_by_label(&name).rect();
+    assert!(bubble(&view, 1).contains_rect(magnifier));
+    click_at(&mut view, magnifier.center());
+    let picture = InnerEvent::OpenMedia {
+        msg_id: MsgId(1),
+        album_index: None,
+    };
+    assert_eq!(view.state().events, [picture]);
+    view.state_mut().events.clear();
+    click_at(&mut view, magnifier.left_center() - Vec2::new(20.0, 0.0));
+    assert!(matches!(
+        view.state().events.as_slice(),
+        [InnerEvent::OpenLink(_)]
+    ));
 }
 
 #[test]

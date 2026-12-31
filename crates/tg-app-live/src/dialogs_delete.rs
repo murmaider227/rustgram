@@ -68,9 +68,17 @@ pub(crate) fn folders_including_peer(live: &LiveSession, peer_id: PeerId) -> Vec
 /// `RemoveChatFromFilters`: removes `peer_id` from the included chats of every folder of
 /// [`folders_including_peer`] and sends each changed folder (`messages.updateDialogFilter`).
 pub(crate) fn remove_peer_from_all_folders(live: &LiveSession, peer_id: PeerId) {
+    remove_peer_from_folders(live, peer_id, folders_including_peer(live, peer_id));
+}
+
+/// [`remove_peer_from_all_folders`] for folders that were found before.
+pub(crate) fn remove_peer_from_folders(
+    live: &LiveSession,
+    peer_id: PeerId,
+    folders: Vec<FilterId>,
+) {
     let data_peer = to_data_peer(peer_id);
-    let remove_from = folders_including_peer(live, peer_id);
-    for filter_id in remove_from {
+    for filter_id in folders {
         let updated = live.read_session(|s| {
             let mut f = s.filters().get(filter_id.0)?.clone();
             f.always.remove(&data_peer).then_some(())?;

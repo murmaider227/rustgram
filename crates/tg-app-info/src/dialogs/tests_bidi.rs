@@ -107,14 +107,16 @@ fn right_to_left_names_and_previews_start_on_the_right() {
     assert!(preview.right() <= ROW_W);
 }
 
+/// The mute icon is an experimental option of the original that is off: a muted chat looks like
+/// any other (`kOptionDialogsMuteIcon` in `dialogs/ui/dialogs_layout.cpp`).
 #[test]
-fn a_name_with_a_mute_icon_stays_in_front_of_it() {
+fn a_muted_chat_has_its_name_where_others_have() {
     let mut muted = row("سارا", "Hi");
     muted.muted = true;
-    let latin = [row("Sara", "Hi")];
+    let loud = [row("سارا", "Hi")];
     assert_eq!(
-        place_of(&[muted], |text| text == "سارا").left(),
-        place_of(&latin, |text| text == "Sara").left()
+        place_of(&[muted], |text| text == "سارا"),
+        place_of(&loud, |text| text == "سارا")
     );
 }
 
